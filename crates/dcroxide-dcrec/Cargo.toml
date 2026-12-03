@@ -86,7 +86,7 @@ zeroize = { version = "1.9", default-features = false }
 dcroxide-secp256k1-vartime = { path = "../dcroxide-secp256k1-vartime" }
 # Ed25519 group/scalar primitives; dcrd's exact (2017-agl) acceptance
 # behavior is implemented in our edwards module on top of these.
-curve25519-dalek = "5"
+curve25519-dalek = "5.1"
 # BLAKE-256 for the EC-Schnorr-DCRv0 challenge.
 dcroxide-crypto = { path = "../dcroxide-crypto" }
 

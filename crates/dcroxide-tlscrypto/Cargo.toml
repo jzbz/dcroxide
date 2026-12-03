@@ -40,7 +40,7 @@ p521 = { version = "0.14", default-features = false, features = ["ecdsa", "std",
 # prehash trait; the curve crates export only per-curve aliases.  Locked
 # at 0.17.0 already, with these features.
 ecdsa = { version = "0.17", default-features = false, features = ["algorithm", "der"] }
-curve25519-dalek = "5"
+curve25519-dalek = "5.1"
 # X25519's all-zero check, made in constant time.
 subtle = "2.6"
 # ML-DSA-44, -65 and -87, which Go 1.27 signs and verifies with in TLS
