@@ -3796,9 +3796,20 @@ struct RpcClientGuard<'a> {
 }
 
 impl<'a> RpcClientGuard<'a> {
-    fn new(counter: &'a AtomicI32) -> RpcClientGuard<'a> {
-        counter.fetch_add(1, Ordering::SeqCst);
-        RpcClientGuard { counter }
+    /// Atomically claim a standard-client slot if `counter < max_clients`.
+    /// Returns `None` when the cap is reached (including `max_clients == 0`).
+    fn try_acquire(counter: &'a AtomicI32, max_clients: usize) -> Option<RpcClientGuard<'a>> {
+        let cap = i32::try_from(max_clients).unwrap_or(i32::MAX);
+        counter
+            .try_update(Ordering::SeqCst, Ordering::SeqCst, |cur| {
+                if cur < 0 || cur >= cap {
+                    None
+                } else {
+                    cur.checked_add(1)
+                }
+            })
+            .ok()
+            .map(|_| RpcClientGuard { counter })
     }
 }
 
@@ -6185,9 +6196,10 @@ fn serve_rpc_connection<S: Read + Write + SocketTimeout + Send>(
     // cap, before any authentication work (dcrd's `limitConnections`
     // answering 503 when `numClients+1 > RPCMaxClients`).  A cap of zero —
     // including a negative config clamped to zero — rejects every standard
-    // client, exactly as dcrd's `numClients+1 > 0` does.  `load() >= max`
-    // is `load()+1 > max` without the overflow-prone increment.
-    if num_clients.load(Ordering::SeqCst) as usize >= max_clients {
+    // client, exactly as dcrd's `numClients+1 > 0` does.  The check and
+    // increment run as one atomic CAS so concurrent connections cannot
+    // race past the cap.
+    let Some(_client_guard) = RpcClientGuard::try_acquire(num_clients, max_clients) else {
         // dcrd logs this shed unconditionally; the check sits ahead of
         // authentication, so an unauthenticated flood could otherwise
         // drive the log at its own rate — hence the rate limiter, which
@@ -6212,8 +6224,7 @@ fn serve_rpc_connection<S: Read + Write + SocketTimeout + Send>(
         slot.mark_answered();
         drain_declared_body(&mut stream, &head, deadline);
         return;
-    }
-    let _client_guard = RpcClientGuard::new(num_clients);
+    };
 
     // Authenticate before allocating the body (dcrd runs `checkAuth`
     // before `jsonRPCRead`), so an unauthenticated client never drives a
@@ -10633,5 +10644,38 @@ mod tests {
             "{:?}",
             String::from_utf8_lossy(&reply)
         );
+    }
+
+    #[test]
+    fn rpc_client_guard_try_acquire_enforces_cap_atomically() {
+        let counter = Arc::new(AtomicI32::new(0));
+        assert!(RpcClientGuard::try_acquire(&counter, 0).is_none());
+        assert_eq!(counter.load(Ordering::SeqCst), 0);
+
+        let barrier = Arc::new(std::sync::Barrier::new(16));
+        let acquired = Arc::new(AtomicI32::new(0));
+        let peak = Arc::new(AtomicI32::new(0));
+        let mut handles = Vec::new();
+        for _ in 0..16 {
+            let counter = Arc::clone(&counter);
+            let barrier = Arc::clone(&barrier);
+            let acquired = Arc::clone(&acquired);
+            let peak = Arc::clone(&peak);
+            handles.push(thread::spawn(move || {
+                barrier.wait();
+                if let Some(_guard) = RpcClientGuard::try_acquire(&counter, 3) {
+                    let cur = counter.load(Ordering::SeqCst);
+                    peak.fetch_max(cur, Ordering::SeqCst);
+                    acquired.fetch_add(1, Ordering::SeqCst);
+                    thread::sleep(Duration::from_millis(20));
+                }
+            }));
+        }
+        for h in handles {
+            h.join().expect("worker");
+        }
+        assert_eq!(acquired.load(Ordering::SeqCst), 3);
+        assert!(peak.load(Ordering::SeqCst) <= 3);
+        assert_eq!(counter.load(Ordering::SeqCst), 0);
     }
 }
