@@ -526,6 +526,10 @@ pub struct TxPool<C: PoolChain> {
     last_updated_unix: i64,
 
     pool: BTreeMap<[u8; 32], Arc<TxDesc>>,
+    /// Number of votes currently in `pool` spending each ticket outpoint.
+    pool_votes_by_ticket: BTreeMap<OutKey, usize>,
+    /// Number of revocations currently in `pool` spending each ticket outpoint.
+    pool_revocations_by_ticket: BTreeMap<OutKey, usize>,
     orphans: BTreeMap<[u8; 32], OrphanTx>,
     /// The hashes of the orphans in `orphans`, one slot each, so the
     /// random eviction picks its victim by index in constant time where
@@ -574,6 +578,8 @@ impl<C: PoolChain> TxPool<C> {
             subsidy_cache: SubsidyCache::new(params.clone()),
             last_updated_unix: 0,
             pool: BTreeMap::new(),
+            pool_votes_by_ticket: BTreeMap::new(),
+            pool_revocations_by_ticket: BTreeMap::new(),
             orphans: BTreeMap::new(),
             orphan_slots: Vec::new(),
             orphans_by_prev: BTreeMap::new(),
@@ -1246,12 +1252,69 @@ impl<C: PoolChain> TxPool<C> {
         }
     }
 
+    /// Record a vote or revocation's spent ticket outpoint in the secondary
+    /// indices used by `maybe_accept_transaction`.
+    fn index_pool_stake_tx(&mut self, tx_desc: &TxDesc) {
+        match tx_desc.tx_type {
+            TxType::SSGen => {
+                if let Some(ticket_in) = tx_desc.tx.tx_in.get(1) {
+                    let count = self
+                        .pool_votes_by_ticket
+                        .entry(out_key(&ticket_in.previous_out_point))
+                        .or_insert(0);
+                    *count = count.saturating_add(1);
+                }
+            }
+            TxType::SSRtx => {
+                if let Some(ticket_in) = tx_desc.tx.tx_in.first() {
+                    let count = self
+                        .pool_revocations_by_ticket
+                        .entry(out_key(&ticket_in.previous_out_point))
+                        .or_insert(0);
+                    *count = count.saturating_add(1);
+                }
+            }
+            _ => {}
+        }
+    }
+
+    /// Remove a vote or revocation's spent ticket outpoint from the secondary
+    /// indices used by `maybe_accept_transaction`.
+    fn unindex_pool_stake_tx(&mut self, tx_desc: &TxDesc) {
+        match tx_desc.tx_type {
+            TxType::SSGen => {
+                if let Some(ticket_in) = tx_desc.tx.tx_in.get(1) {
+                    let key = out_key(&ticket_in.previous_out_point);
+                    if let Some(count) = self.pool_votes_by_ticket.get_mut(&key) {
+                        *count = count.saturating_sub(1);
+                        if *count == 0 {
+                            self.pool_votes_by_ticket.remove(&key);
+                        }
+                    }
+                }
+            }
+            TxType::SSRtx => {
+                if let Some(ticket_in) = tx_desc.tx.tx_in.first() {
+                    let key = out_key(&ticket_in.previous_out_point);
+                    if let Some(count) = self.pool_revocations_by_ticket.get_mut(&key) {
+                        *count = count.saturating_sub(1);
+                        if *count == 0 {
+                            self.pool_revocations_by_ticket.remove(&key);
+                        }
+                    }
+                }
+            }
+            _ => {}
+        }
+    }
+
     /// Drop the transaction from the main pool and every index that
     /// tracks it, when it is there (the tail of dcrd
     /// `removeTransaction`).
     fn remove_pool_transaction(&mut self, tx_hash: &Hash, update_descendant_stats: bool) {
         // Remove the transaction if needed.
         if let Some(tx_desc) = self.pool.remove(&tx_hash.0) {
+            self.unindex_pool_stake_tx(&tx_desc);
             tracef(
                 self.logger.as_ref(),
                 format_args!("Removing transaction {tx_hash}"),
@@ -1326,7 +1389,10 @@ impl<C: PoolChain> TxPool<C> {
         // outpoints as spent by the pool.  The mining view is updated
         // between the two, matching dcrd's call order, so the
         // redeemer scan sees only previously tracked outpoints.
-        self.pool.insert(tx_desc.tx_hash.0, tx_desc.clone());
+        if let Some(replaced) = self.pool.insert(tx_desc.tx_hash.0, tx_desc.clone()) {
+            self.unindex_pool_stake_tx(&replaced);
+        }
+        self.index_pool_stake_tx(&tx_desc);
         let pool = &self.pool;
         let outpoints = &self.outpoints;
         self.mining_view
@@ -1949,39 +2015,30 @@ impl<C: PoolChain> TxPool<C> {
             // spends the same ticket available.
             self.check_vote_double_spend(tx, &tx_hash)?;
 
-            let mut vote_already_found = 0usize;
-            #[allow(
-                clippy::arithmetic_side_effects,
-                reason = "the loop returns once vote_already_found reaches MAX_VOTE_DOUBLE_SPENDS"
-            )]
-            for pool_desc in self.pool.values() {
-                if pool_desc.tx_type == TxType::SSGen
-                    && pool_desc.tx.tx_in[1].previous_out_point == tx.tx_in[1].previous_out_point
-                {
-                    vote_already_found += 1;
-                }
-                if vote_already_found >= MAX_VOTE_DOUBLE_SPENDS {
-                    let str = format!(
-                        "transaction {} in the pool with more than \
-                         {MAX_VOTE_DOUBLE_SPENDS} votes",
-                        tx.tx_in[1].previous_out_point
-                    );
-                    return Err(tx_rule_error(ErrorKind::TooManyVotes, str).into());
-                }
+            let vote_already_found = self
+                .pool_votes_by_ticket
+                .get(&out_key(&tx.tx_in[1].previous_out_point))
+                .copied()
+                .unwrap_or(0);
+            if vote_already_found >= MAX_VOTE_DOUBLE_SPENDS {
+                let str = format!(
+                    "transaction {} in the pool with more than \
+                     {MAX_VOTE_DOUBLE_SPENDS} votes",
+                    tx.tx_in[1].previous_out_point
+                );
+                return Err(tx_rule_error(ErrorKind::TooManyVotes, str).into());
             }
-        } else if is_revocation {
-            for pool_desc in self.pool.values() {
-                if pool_desc.tx_type == TxType::SSRtx
-                    && pool_desc.tx.tx_in[0].previous_out_point == tx.tx_in[0].previous_out_point
-                {
-                    let str = format!(
-                        "transaction {} in the pool as a revocation. Only one \
-                         revocation is allowed.",
-                        tx.tx_in[0].previous_out_point
-                    );
-                    return Err(tx_rule_error(ErrorKind::DuplicateRevocation, str).into());
-                }
-            }
+        } else if is_revocation
+            && self
+                .pool_revocations_by_ticket
+                .contains_key(&out_key(&tx.tx_in[0].previous_out_point))
+        {
+            let str = format!(
+                "transaction {} in the pool as a revocation. Only one \
+                 revocation is allowed.",
+                tx.tx_in[0].previous_out_point
+            );
+            return Err(tx_rule_error(ErrorKind::DuplicateRevocation, str).into());
         }
 
         // Fetch all of the unspent transaction outputs referenced by
@@ -5063,5 +5120,93 @@ mod vote_check_tests {
             "{at_cutoff:?}"
         );
         assert_eq!(check(None, 3840), Ok(()));
+    }
+
+    #[test]
+    fn ticket_vote_and_revocation_indices_stay_in_sync_with_pool() {
+        let mut p = pool(4090, None, false);
+        let mut added_votes = Vec::new();
+        for bits in 1u16..=(MAX_VOTE_DOUBLE_SPENDS as u16) {
+            let vote = test_vote(BLOCK, 4090, TICKET, bits);
+            let hash = vote.tx_hash();
+            let desc = Arc::new(TxDesc {
+                tx: vote,
+                tx_hash: hash,
+                tx_type: TxType::SSGen,
+                added_unix: 0,
+                height: 4090,
+                fee: 0,
+                tree: dcroxide_wire::TX_TREE_STAKE,
+                total_sig_ops: 0,
+                tx_size: 100,
+            });
+            p.add_transaction(desc);
+            added_votes.push(hash);
+        }
+        let ticket_key = (TICKET, 0, dcroxide_wire::TX_TREE_STAKE);
+        assert_eq!(
+            p.pool_votes_by_ticket.get(&ticket_key).copied(),
+            Some(MAX_VOTE_DOUBLE_SPENDS)
+        );
+        // Re-inserting an existing vote hash must not double-count.
+        let dup_vote = test_vote(BLOCK, 4090, TICKET, 1);
+        p.add_transaction(Arc::new(TxDesc {
+            tx_hash: dup_vote.tx_hash(),
+            tx: dup_vote,
+            tx_type: TxType::SSGen,
+            added_unix: 0,
+            height: 4090,
+            fee: 0,
+            tree: dcroxide_wire::TX_TREE_STAKE,
+            total_sig_ops: 0,
+            tx_size: 100,
+        }));
+        assert_eq!(
+            p.pool_votes_by_ticket.get(&ticket_key).copied(),
+            Some(MAX_VOTE_DOUBLE_SPENDS)
+        );
+        for hash in added_votes {
+            p.remove_pool_transaction(&hash, false);
+        }
+        assert!(p.pool_votes_by_ticket.is_empty());
+
+        // Revocation add/remove tracking.
+        let rev = MsgTx {
+            ser_type: dcroxide_wire::TxSerializeType::Full,
+            version: 1,
+            tx_in: vec![dcroxide_wire::TxIn {
+                previous_out_point: OutPoint {
+                    hash: Hash(TICKET),
+                    index: 0,
+                    tree: dcroxide_wire::TX_TREE_STAKE,
+                },
+                sequence: 0,
+                value_in: 0,
+                block_height: 0,
+                block_index: 0,
+                signature_script: Vec::new(),
+            }],
+            tx_out: Vec::new(),
+            lock_time: 0,
+            expiry: 0,
+        };
+        let rev_hash = rev.tx_hash();
+        p.add_transaction(Arc::new(TxDesc {
+            tx: rev,
+            tx_hash: rev_hash,
+            tx_type: TxType::SSRtx,
+            added_unix: 0,
+            height: 4090,
+            fee: 0,
+            tree: dcroxide_wire::TX_TREE_STAKE,
+            total_sig_ops: 0,
+            tx_size: 100,
+        }));
+        assert_eq!(
+            p.pool_revocations_by_ticket.get(&ticket_key).copied(),
+            Some(1)
+        );
+        p.remove_pool_transaction(&rev_hash, false);
+        assert!(p.pool_revocations_by_ticket.is_empty());
     }
 }
