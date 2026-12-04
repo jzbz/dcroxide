@@ -209,7 +209,12 @@ pub fn decode_block_index_entry(serialized: &[u8]) -> Result<(BlockIndexEntry, u
         ));
     }
     offset += bytes_read;
-    let mut votes = Vec::with_capacity(num_votes as usize);
+    // Bound the pre-allocation by remaining bytes (each vote consumes at
+    // least two VLQ bytes) so a corrupt count reaches the end-of-data
+    // decode error below instead of aborting on allocation.
+    let max_votes = serialized.len().saturating_sub(offset) / 2;
+    let mut votes =
+        Vec::with_capacity(usize::try_from(num_votes).map_or(max_votes, |n| n.min(max_votes)));
     for i in 0..num_votes {
         let (version, bytes_read) = deserialize_vlq(&serialized[offset..]);
         if bytes_read == 0 {
@@ -707,5 +712,18 @@ mod tests {
         let mut serialized = vec![0u8; FIXED_LEN + (1 << 32) - 1];
         serialized[FIXED_LEN - 4..FIXED_LEN].copy_from_slice(&u32::MAX.to_le_bytes());
         let _ = deserialize_best_chain_state(&serialized);
+    }
+
+    #[test]
+    fn huge_block_index_vote_count_is_a_decode_error() {
+        let num_votes = 1u64 << 61;
+        let mut row = vec![0u8; BLOCK_HDR_SIZE + 1 + serialize_size_vlq(num_votes)];
+        put_vlq(&mut row[BLOCK_HDR_SIZE + 1..], num_votes);
+        let err = decode_block_index_entry(&row).expect_err("corrupt vote count must error");
+        assert!(
+            err.to_string()
+                .contains("unexpected end of data while reading vote #0"),
+            "unexpected error: {err}"
+        );
     }
 }
