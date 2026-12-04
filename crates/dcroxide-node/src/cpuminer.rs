@@ -1060,16 +1060,19 @@ fn continuous_solve(job: ContinuousSolve) {
         if submit_block(&shared.sync_manager, &block, is_blake3_pow_active) {
             return;
         }
-        // The solution failed to submit; count it against this parent and
-        // try another (dcrd's `minedOnParents[prevBlock]++`).  The count
-        // saturates rather than wrapping, but the `maxSimnetToMine` cap
-        // above stops the solver long before it could get near the limit.
-        let mut mined = shared
-            .mined_on_parents
-            .lock()
-            .expect("mined-on-parents poisoned");
-        let count = mined.entry(prev).or_insert(0);
-        *count = count.saturating_add(1);
+        // The solution failed to submit; in connectionless mode count it
+        // against this parent and try another (dcrd's
+        // `minedOnParents[prevBlock]++`).  The pruner and `maxSimnetToMine`
+        // cap only run when `permit_connectionless` is set, so skip the
+        // map otherwise.
+        if shared.permit_connectionless {
+            let mut mined = shared
+                .mined_on_parents
+                .lock()
+                .expect("mined-on-parents poisoned");
+            let count = mined.entry(prev).or_insert(0);
+            *count = count.saturating_add(1);
+        }
     }
 }
 
@@ -2221,6 +2224,148 @@ mod tests {
         assert!(landed_max.is_empty());
 
         runtime.stop();
+        drop(generator);
+    }
+
+    #[test]
+    fn failed_submit_does_not_record_mined_on_parents_when_not_connectionless() {
+        let params = dcroxide_chaincfg::simnet_params();
+        let dir = tempfile::tempdir().expect("tempdir");
+        let db = dcroxide_database::Database::create(&dcroxide_database::Options::new(
+            dir.path().join("blocks"),
+            params.net.0,
+        ))
+        .expect("create database");
+        let chain = Arc::new(Mutex::new(
+            Chain::open(db, &params, params.assume_valid, false, 0).expect("open chain"),
+        ));
+        let tx_pool = crate::txmempool::new_shared_tx_pool(
+            Arc::clone(&chain),
+            &params,
+            false,
+            100,
+            10000,
+            false,
+            false,
+        );
+        let sync_manager = Arc::new(Mutex::new(crate::sync::new_sync_manager(
+            Arc::clone(&chain),
+            &params,
+            false,
+            8,
+            1000,
+            Arc::clone(&tx_pool),
+            crate::mixnode::shared_mix_pool(Arc::clone(&chain), params.clone(), &tx_pool),
+        )));
+        let policy = MiningPolicy {
+            block_max_size: params.maximum_block_sizes[0] as u32,
+            tx_min_free_fee: 10000,
+            aggressive_mining: true,
+        };
+        let generator = crate::bgtemplate::start_generator(
+            Arc::clone(&chain),
+            Arc::clone(&tx_pool),
+            params.clone(),
+            Vec::new(),
+            policy.clone(),
+            0,
+            true,
+            crate::sync::SyncGate::always_current(),
+            None,
+            None,
+        );
+
+        let connected = SyncPeers::new();
+        let (queue, _rx) = crate::peerloop::OutboundQueue::channel();
+        let facts = crate::server::RelayPeerFacts {
+            connected: true,
+            services: dcroxide_wire::ServiceFlag(0),
+            wants_headers: false,
+            disable_relay_tx: false,
+            protocol_version: dcroxide_wire::PROTOCOL_VERSION,
+        };
+        let peer = Arc::new(Mutex::new(dcroxide_peer::Peer::new_inbound(
+            dcroxide_peer::Config::default(),
+        )));
+        connected.register(
+            1,
+            queue,
+            None,
+            Arc::new(Mutex::new(crate::dispatch::RelayPeerState::new(facts))),
+            peer,
+            None,
+            false,
+            None,
+            None,
+            None,
+        );
+
+        let mined_on_parents = Arc::new(Mutex::new(HashMap::new()));
+        let quit = Arc::new(AtomicBool::new(false));
+        let shared = SolveShared {
+            current: generator.current_handle(),
+            subscribers: generator.subscribers_handle(),
+            sink: generator.sink(),
+            chain: Arc::clone(&chain),
+            sync_manager,
+            pool: tx_pool,
+            params: params.clone(),
+            policy,
+            mining_time_offset: 0,
+            num_workers: Arc::new(AtomicU32::new(1)),
+            quit: Arc::clone(&quit),
+            speed_stats: Arc::new(Mutex::new(HashMap::new())),
+            mined_on_parents: Arc::clone(&mined_on_parents),
+            connected,
+            permit_connectionless: false,
+        };
+
+        // Construct a trivially solvable simnet template whose prev_block is
+        // unknown to the chain so submit_block fails deterministically.
+        let mut template = params.genesis_block.clone();
+        template.header.prev_block = Hash([0x99; 32]);
+        template.header.height = 1;
+        template.header.bits = params.pow_limit_bits;
+        template.header.extra_data = [0u8; 32];
+
+        let cancel = Arc::new(AtomicBool::new(false));
+        let worker_cancel = Arc::new(AtomicBool::new(false));
+        let stats = Arc::new(SpeedStats::default());
+        let handle = thread::spawn({
+            let cancel = Arc::clone(&cancel);
+            let worker_cancel = Arc::clone(&worker_cancel);
+            let stats = Arc::clone(&stats);
+            move || {
+                continuous_solve(ContinuousSolve {
+                    template,
+                    stats,
+                    is_blake3_pow_active: false,
+                    cancel,
+                    worker_cancel,
+                    shared,
+                });
+            }
+        });
+
+        // Give the solver enough time to find and fail-submit multiple blocks.
+        let deadline = Instant::now() + Duration::from_secs(2);
+        while stats.total_hashes.load(Ordering::Relaxed) < 10 && Instant::now() < deadline {
+            thread::sleep(Duration::from_millis(5));
+        }
+        thread::sleep(Duration::from_millis(10));
+        cancel.store(true, Ordering::Release);
+        handle.join().expect("solver thread panicked");
+
+        assert!(
+            stats.total_hashes.load(Ordering::Relaxed) > 0,
+            "solver did not run"
+        );
+        assert!(
+            mined_on_parents.lock().expect("lock").is_empty(),
+            "mined_on_parents must stay empty when !permit_connectionless, got {:?}",
+            *mined_on_parents.lock().expect("lock")
+        );
+
         drop(generator);
     }
 }
