@@ -904,6 +904,68 @@ fn stall_timeout_disconnects_sync_peer() {
     assert!(!m.peer(7).unwrap().connected());
 }
 
+#[test]
+fn stale_stall_timeout_after_header_sync_is_ignored_and_empty_sync_stops_timer() {
+    let params = regnet_params();
+    let chain = ScriptedHeaderChain {
+        accept: 1,
+        ..Default::default()
+    };
+    let mut m = SyncManager::new(Config {
+        chain,
+        tx_mem_pool: ScriptedTxPool::default(),
+        mix_pool: ScriptedMixPool::default(),
+        min_known_chain_work: params.min_known_chain_work,
+        net: params.net,
+        target_time_per_block_secs: params.target_time_per_block_secs,
+        no_mining_state_sync: false,
+        max_outbound_peers: 8,
+        max_orphan_txs: 100,
+        recently_confirmed_txns: std::sync::Arc::new(std::sync::Mutex::new(apbf::new_filter(
+            62500, 0.0000001,
+        ))),
+    });
+
+    // Peer 7 starts initial header sync and disconnects with no other candidate:
+    // start_initial_header_sync must emit StopHeaderSyncStallTimeout.
+    let _ = m.on_peer_connected(Peer::new(
+        7,
+        "10.0.0.7:9108".to_string(),
+        false,
+        ServiceFlag(1),
+        PROTOCOL_VERSION,
+        50,
+    ));
+    let disc = m.on_peer_disconnected(7);
+    assert!(
+        disc.iter()
+            .any(|a| matches!(a, Action::StopHeaderSyncStallTimeout)),
+        "disconnecting sole header-sync peer must stop stall timer: {disc:?}"
+    );
+
+    // Peer 8 connects at height 1, finishes initial header sync, and becomes
+    // the chain sync peer. A late stall timeout must not disconnect it.
+    let _ = m.on_peer_connected(Peer::new(
+        8,
+        "10.0.0.8:9108".to_string(),
+        false,
+        ServiceFlag(1),
+        PROTOCOL_VERSION,
+        1,
+    ));
+    let (mut hdr, _) = BlockHeader::from_bytes(&[0u8; 180]).expect("zero header");
+    hdr.prev_block = Hash::ZERO;
+    hdr.height = 1;
+    let _ = m.on_headers(8, &MsgHeaders { headers: vec![hdr] });
+    assert!(m.initial_header_sync_done());
+    assert_eq!(m.sync_peer_id(), 8);
+    assert!(
+        m.on_header_sync_stall_timeout().is_empty(),
+        "stale header-sync stall timeout after headers_synced must not disconnect peer"
+    );
+    assert!(m.peer(8).unwrap().connected());
+}
+
 /// A chain stub that accepts a scripted number of headers and then
 /// rejects, for pinning the known-inventory marks dcrd 2.2's headers
 /// processing loop emits (`peer.AddKnownInventory` per accepted

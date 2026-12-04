@@ -942,11 +942,16 @@ impl SyncPeers {
     /// is taken only once the registry lock is released, and every
     /// peer that refuses is excluded from the retries that follow, so
     /// the rounds end once no untried holder remains.
-    fn execute_sync(&self, manager: &Mutex<NodeSyncManager>, actions: Vec<Action>) {
+    fn execute_sync(
+        &self,
+        manager: &Mutex<NodeSyncManager>,
+        actions: Vec<Action>,
+        mut stall_epoch: u64,
+    ) {
         let mut refused_by: BTreeSet<i32> = BTreeSet::new();
         let mut pending = actions;
         loop {
-            let refused = self.execute(pending);
+            let refused = self.execute_with_stall_epoch(pending, stall_epoch);
             if refused.is_empty() {
                 return;
             }
@@ -956,6 +961,7 @@ impl SyncPeers {
             for (peer, message) in &refused {
                 pending.extend(manager.on_request_not_sent(*peer, message, &refused_by));
             }
+            stall_epoch = manager.header_sync_stall_epoch();
         }
     }
 
@@ -969,7 +975,16 @@ impl SyncPeers {
     /// duplicate filter track them, and the once-per-peer initial state
     /// request -- with the peer each was meant for; [`Self::execute_sync`]
     /// hands them back to the manager.
+    #[cfg(test)]
     fn execute(&self, actions: Vec<Action>) -> Vec<(i32, Message)> {
+        self.execute_with_stall_epoch(actions, 0)
+    }
+
+    fn execute_with_stall_epoch(
+        &self,
+        actions: Vec<Action>,
+        stall_epoch: u64,
+    ) -> Vec<(i32, Message)> {
         let mut refused = Vec::new();
         let mut registry = self.inner.lock().expect("sync peers mutex poisoned");
         for action in actions {
@@ -1117,8 +1132,12 @@ impl SyncPeers {
                         }
                     }
                 }
-                Action::ResetHeaderSyncStallTimeout => self.send_stall(StallCommand::Reset),
-                Action::StopHeaderSyncStallTimeout => self.send_stall(StallCommand::Stop),
+                Action::ResetHeaderSyncStallTimeout => {
+                    self.send_stall(StallCommand::Reset(stall_epoch))
+                }
+                Action::StopHeaderSyncStallTimeout => {
+                    self.send_stall(StallCommand::Stop(stall_epoch))
+                }
                 Action::UpdateLastBlockHeight { peer, height } => {
                     // The registry lock is already held and the peer
                     // lock must not be taken under it (see
@@ -1137,10 +1156,12 @@ impl SyncPeers {
 
 /// A command for the header-sync stall timer.
 enum StallCommand {
-    /// (Re)arm the timer (dcrd `headerSyncState.ResetStallTimeout`).
-    Reset,
-    /// Disarm the timer (dcrd `headerSyncState.StopStallTimeout`).
-    Stop,
+    /// (Re)arm the timer for the given manager epoch (dcrd
+    /// `headerSyncState.ResetStallTimeout`).
+    Reset(u64),
+    /// Disarm the timer as of the given manager epoch (dcrd
+    /// `headerSyncState.StopStallTimeout`).
+    Stop(u64),
 }
 
 /// The running header-sync stall timer; dropping it (or calling
@@ -1194,25 +1215,55 @@ pub fn start_stall_timer(
     *peers_stall.lock().expect("stall sender poisoned") = Some(sender.clone());
     let thread = thread::spawn(move || {
         // Parked until a command arrives; armed while a deadline is set.
-        let mut deadline: Option<Instant> = None;
+        let mut deadline: Option<(Instant, u64)> = None;
+        let mut latest_epoch: u64 = 0;
+        let apply_cmd = |cmd: StallCommand,
+                         deadline: &mut Option<(Instant, u64)>,
+                         latest_epoch: &mut u64| match cmd {
+            StallCommand::Reset(epoch) if epoch >= *latest_epoch => {
+                *latest_epoch = epoch;
+                *deadline = Instant::now().checked_add(timeout).map(|at| (at, epoch));
+            }
+            StallCommand::Stop(epoch) if epoch >= *latest_epoch => {
+                *latest_epoch = epoch;
+                *deadline = None;
+            }
+            StallCommand::Reset(_) | StallCommand::Stop(_) => {}
+        };
         loop {
             let wait = match deadline {
-                Some(deadline) => deadline.saturating_duration_since(Instant::now()),
+                Some((at, _)) => at.saturating_duration_since(Instant::now()),
                 None => Duration::from_secs(3600),
             };
             match receiver.recv_timeout(wait) {
-                Ok(StallCommand::Reset) => deadline = Instant::now().checked_add(timeout),
-                Ok(StallCommand::Stop) => deadline = None,
+                Ok(cmd) => apply_cmd(cmd, &mut deadline, &mut latest_epoch),
                 Err(mpsc::RecvTimeoutError::Timeout) => {
-                    // Fire only when actually armed; a parked wait that
-                    // elapses just loops.
-                    if deadline.is_some_and(|deadline| Instant::now() >= deadline) {
+                    // Drain any commands that raced with the timeout before
+                    // firing.
+                    loop {
+                        match receiver.try_recv() {
+                            Ok(cmd) => apply_cmd(cmd, &mut deadline, &mut latest_epoch),
+                            Err(mpsc::TryRecvError::Empty) => break,
+                            Err(mpsc::TryRecvError::Disconnected) => return,
+                        }
+                    }
+                    // Fire only when still armed at the same manager epoch.
+                    if let Some((at, armed_epoch)) = deadline
+                        && Instant::now() >= at
+                    {
                         deadline = None;
-                        let actions = {
+                        let (actions, stall_epoch) = {
                             let mut manager = manager.lock().expect("sync manager poisoned");
-                            manager.on_header_sync_stall_timeout()
+                            if manager.header_sync_stall_epoch() == armed_epoch {
+                                let actions = manager.on_header_sync_stall_timeout();
+                                (actions, manager.header_sync_stall_epoch())
+                            } else {
+                                (Vec::new(), manager.header_sync_stall_epoch())
+                            }
                         };
-                        peers.execute_sync(&manager, actions);
+                        if !actions.is_empty() {
+                            peers.execute_sync(&manager, actions, stall_epoch);
+                        }
                     }
                 }
                 // All senders dropped: the daemon is shutting down.
@@ -2611,20 +2662,21 @@ impl ServerPeerHandler {
                 self.addr_state.peer_label
             ),
         );
-        let actions = {
+        let (actions, stall_epoch) = {
             let mut manager = self.ctx.sync_manager.lock().expect("sync manager poisoned");
-            manager.on_peer_connected(dcroxide_netsync::manager::Peer::new(
+            let actions = manager.on_peer_connected(dcroxide_netsync::manager::Peer::new(
                 id,
                 self.remote_addr.clone(),
                 inbound,
                 services,
                 pver,
                 last_block,
-            ))
+            ));
+            (actions, manager.header_sync_stall_epoch())
         };
         self.ctx
             .sync_peers
-            .execute_sync(&self.ctx.sync_manager, actions);
+            .execute_sync(&self.ctx.sync_manager, actions, stall_epoch);
     }
 
     /// Deregister the departing peer from the sync manager, executing
@@ -2648,14 +2700,15 @@ impl ServerPeerHandler {
             "SRVR",
             &format!("Removed peer {}", self.addr_state.peer_label),
         );
-        let actions = {
+        let (actions, stall_epoch) = {
             let mut manager = self.ctx.sync_manager.lock().expect("sync manager poisoned");
-            manager.on_peer_disconnected(id)
+            let actions = manager.on_peer_disconnected(id);
+            (actions, manager.header_sync_stall_epoch())
         };
         self.ctx.sync_peers.deregister(id);
         self.ctx
             .sync_peers
-            .execute_sync(&self.ctx.sync_manager, actions);
+            .execute_sync(&self.ctx.sync_manager, actions, stall_epoch);
 
         // Evict every orphan the departing peer contributed, freeing its
         // slots in the shared orphan pool immediately rather than leaving
@@ -2703,13 +2756,14 @@ impl ServerPeerHandler {
             return Vec::new();
         };
         let result = pool.process_transaction_accepted(tx, allow_orphans, true, id as u64);
-        let (accepted, actions) = {
+        let (accepted, actions, stall_epoch) = {
             let mut manager = self.ctx.sync_manager.lock().expect("sync manager poisoned");
-            manager.finish_tx(tx_hash, result)
+            let (accepted, actions) = manager.finish_tx(tx_hash, result);
+            (accepted, actions, manager.header_sync_stall_epoch())
         };
         self.ctx
             .sync_peers
-            .execute_sync(&self.ctx.sync_manager, actions);
+            .execute_sync(&self.ctx.sync_manager, actions, stall_epoch);
         accepted
     }
 
@@ -2719,13 +2773,14 @@ impl ServerPeerHandler {
         let Some(id) = self.sync_peer_id else {
             return;
         };
-        let actions = {
+        let (actions, stall_epoch) = {
             let mut manager = self.ctx.sync_manager.lock().expect("sync manager poisoned");
-            intake(&mut manager, id)
+            let actions = intake(&mut manager, id);
+            (actions, manager.header_sync_stall_epoch())
         };
         self.ctx
             .sync_peers
-            .execute_sync(&self.ctx.sync_manager, actions);
+            .execute_sync(&self.ctx.sync_manager, actions, stall_epoch);
     }
 
     /// Hand a block the peer delivered to the sync manager (dcrd
@@ -3767,10 +3822,11 @@ impl ServerPeerHandler {
                     // Request the referenced pair request from the peer
                     // (dcrd `RequestMixMsgFromPeer`); a normal orphan.
                     let actions = manager.request_mix_msg_from_peer(id, &missing);
+                    let stall_epoch = manager.header_sync_stall_epoch();
                     drop(manager);
                     self.ctx
                         .sync_peers
-                        .execute_sync(&self.ctx.sync_manager, actions);
+                        .execute_sync(&self.ctx.sync_manager, actions, stall_epoch);
                     MixOutcome::Nothing
                 }
                 Err(err) => {

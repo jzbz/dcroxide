@@ -991,6 +991,12 @@ pub struct SyncManager<C, T, M: SyncMixPool> {
     /// header carries (zero, and unread, under dcrd's window).
     next_needed_blocks: VecDeque<(Hash, u32)>,
 
+    /// Monotonic generation bumped whenever a header-sync stall timer
+    /// reset or stop action is emitted, so a late stall-timer wakeup
+    /// cannot disconnect a peer after progress, sync-peer handoff, or
+    /// initial header sync completion.
+    header_sync_stall_epoch: u64,
+
     shutdown: bool,
 }
 
@@ -1022,6 +1028,7 @@ impl<C: SyncChain, T: SyncTxPool, M: SyncMixPool> SyncManager<C, T, M> {
             next_blocks_header: Hash([0u8; 32]),
             next_blocks_reach_best_header: false,
             next_needed_blocks: VecDeque::new(),
+            header_sync_stall_epoch: 0,
             shutdown: false,
         }
     }
@@ -1601,6 +1608,8 @@ impl<C: SyncChain, T: SyncTxPool, M: SyncMixPool> SyncManager<C, T, M> {
     fn start_initial_header_sync(&mut self, actions: &mut Vec<Action>) {
         self.update_sync_peer_state(actions);
         let Some(sync_peer) = self.sync_peer else {
+            self.header_sync_stall_epoch = self.header_sync_stall_epoch.wrapping_add(1);
+            actions.push(Action::StopHeaderSyncStallTimeout);
             return;
         };
 
@@ -1645,6 +1654,7 @@ impl<C: SyncChain, T: SyncTxPool, M: SyncMixPool> SyncManager<C, T, M> {
             .store(sync_height.max(best_header_height), Ordering::SeqCst);
 
         // Start the header sync progress stall timeout.
+        self.header_sync_stall_epoch = self.header_sync_stall_epoch.wrapping_add(1);
         actions.push(Action::ResetHeaderSyncStallTimeout);
     }
 
@@ -2463,6 +2473,7 @@ impl<C: SyncChain, T: SyncTxPool, M: SyncMixPool> SyncManager<C, T, M> {
     /// The initial header sync completion transition (dcrd
     /// `onInitialHeaderSyncDone`).
     fn on_initial_header_sync_done(&mut self, hash: &Hash, height: i64, actions: &mut Vec<Action>) {
+        self.header_sync_stall_epoch = self.header_sync_stall_epoch.wrapping_add(1);
         actions.push(Action::StopHeaderSyncStallTimeout);
 
         // Prevent multiple invocations.
@@ -2730,6 +2741,7 @@ impl<C: SyncChain, T: SyncTxPool, M: SyncMixPool> SyncManager<C, T, M> {
         // headers are not already synced and progress was made.
         let (new_best_header_hash, new_best_header_height) = self.cfg.chain.best_header();
         if !headers_synced && is_sync_peer && new_best_header_height > prev_best_header_height {
+            self.header_sync_stall_epoch = self.header_sync_stall_epoch.wrapping_add(1);
             actions.push(Action::ResetHeaderSyncStallTimeout);
         }
 
@@ -3316,12 +3328,22 @@ impl<C: SyncChain, T: SyncTxPool, M: SyncMixPool> SyncManager<C, T, M> {
         actions
     }
 
+    /// Current monotonic header-sync stall timer generation, incremented
+    /// whenever the manager emits [`Action::ResetHeaderSyncStallTimeout`]
+    /// or [`Action::StopHeaderSyncStallTimeout`].
+    pub fn header_sync_stall_epoch(&self) -> u64 {
+        self.header_sync_stall_epoch
+    }
+
     /// The header sync stall timeout firing: disconnect the sync peer
     /// to ensure clean recovery from stalls (the body of dcrd's
     /// `stallHandler` timer case; the daemon invokes this when the
     /// timer armed by [`Action::ResetHeaderSyncStallTimeout`] fires).
     pub fn on_header_sync_stall_timeout(&mut self) -> Vec<Action> {
         let mut actions = Vec::new();
+        if self.shutdown || self.headers_synced {
+            return actions;
+        }
         if let Some(sync_peer) = self.sync_peer {
             if let Some(peer) = self.peers.get_mut(&sync_peer) {
                 peer.connected = false;
