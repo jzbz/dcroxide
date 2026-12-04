@@ -603,23 +603,36 @@ fn base64_decode(s: &str) -> Option<Vec<u8>> {
     const ALPHABET: &[u8; 64] = b"ABCDEFGHIJKLMNOPQRSTUVWXYZabcdefghijklmnopqrstuvwxyz0123456789+/";
     let value = |c: u8| ALPHABET.iter().position(|a| *a == c);
     let bytes = s.as_bytes();
-    if !bytes.len().is_multiple_of(4) {
+    let (chunks, rem) = bytes.as_chunks::<4>();
+    if !rem.is_empty() {
         return None;
     }
-    let mut out = Vec::with_capacity(bytes.len() / 4 * 3);
-    for chunk in bytes.chunks(4) {
-        let pad = chunk.iter().filter(|c| **c == b'=').count();
+    let chunk_count = chunks.len();
+    let mut out = Vec::with_capacity(chunk_count.saturating_mul(3));
+    for (chunk_idx, chunk) in chunks.iter().enumerate() {
+        let pad = match (chunk[2] == b'=', chunk[3] == b'=') {
+            (false, false) => 0,
+            (false, true) => 1,
+            (true, true) => 2,
+            (true, false) => return None,
+        };
+        if pad > 0 && chunk_idx.saturating_add(1) != chunk_count {
+            return None;
+        }
         let mut acc: u32 = 0;
-        for (i, c) in chunk.iter().enumerate() {
-            let v = if *c == b'=' {
+        for (i, &c) in chunk.iter().enumerate() {
+            let v = if c == b'=' {
                 if i < 2 {
                     return None;
                 }
                 0
             } else {
-                value(*c)? as u32
+                value(c)? as u32
             };
             acc = (acc << 6) | v;
+        }
+        if (pad == 1 && (acc & 0xff) != 0) || (pad == 2 && (acc & 0xffff) != 0) {
+            return None;
         }
         out.push((acc >> 16) as u8);
         if pad < 2 {
@@ -962,5 +975,21 @@ mod tests {
             !ca.cert_sign,
             "bit 5 inside declared unused BIT STRING padding must not set cert_sign"
         );
+    }
+
+    #[test]
+    fn base64_decode_rejects_malformed_padding() {
+        assert_eq!(base64_decode(""), Some(Vec::new()));
+        assert_eq!(base64_decode("Zg=="), Some(b"f".to_vec()));
+        assert_eq!(base64_decode("Zm8="), Some(b"fo".to_vec()));
+        assert_eq!(base64_decode("Zm9v"), Some(b"foo".to_vec()));
+
+        for bad in ["AA==AAAA", "AAA=AAAA", "AA=A", "AB==", "AAB="] {
+            assert_eq!(
+                base64_decode(bad),
+                None,
+                "malformed base64 {bad:?} must be rejected"
+            );
+        }
     }
 }
