@@ -348,12 +348,8 @@ impl Proxy {
         let port: u16 = port_str
             .parse::<u16>()
             .map_err(|e| format!("strconv.Atoi: parsing \"{port_str}\": {e}"))?;
-
-        // The deadline is taken before the connect, because Go's is:
-        // `dialer.DialContext` and the handshake that follows share
-        // the one the caller's context carries.
-        let deadline = Deadline::after(timeout);
-        let mut conn = connect_proxy(&self.addr, deadline)?;
+        let host_len =
+            u8::try_from(host.len()).map_err(|_| "hostname too long for SOCKS5".to_string())?;
 
         // Tor isolation overrides the credentials with random ones.
         let (user, pass) = if self.tor_isolation {
@@ -363,6 +359,16 @@ impl Proxy {
         } else {
             (self.username.clone(), self.password.clone())
         };
+        let user_len = u8::try_from(user.len())
+            .map_err(|_| "proxy username too long for SOCKS5".to_string())?;
+        let pass_len = u8::try_from(pass.len())
+            .map_err(|_| "proxy password too long for SOCKS5".to_string())?;
+
+        // The deadline is taken before the connect, because Go's is:
+        // `dialer.DialContext` and the handshake that follows share
+        // the one the caller's context carries.
+        let deadline = Deadline::after(timeout);
+        let mut conn = connect_proxy(&self.addr, deadline)?;
 
         // Initial greeting: authNone always, plus username/password
         // when credentials are present.
@@ -385,9 +391,9 @@ impl Proxy {
                 // RFC 1929 sub-negotiation.
                 let mut auth = Vec::with_capacity(3 + user.len() + pass.len());
                 auth.push(1);
-                auth.push(user.len() as u8);
+                auth.push(user_len);
                 auth.extend_from_slice(user.as_bytes());
-                auth.push(pass.len() as u8);
+                auth.push(pass_len);
                 auth.extend_from_slice(pass.as_bytes());
                 write_full(&mut conn, &auth, deadline)?;
                 let mut status = [0u8; 2];
@@ -412,7 +418,7 @@ impl Proxy {
         request.push(COMMAND_TCP_CONNECT);
         request.push(0); // reserved
         request.push(ADDRESS_TYPE_DOMAIN);
-        request.push(host.len() as u8);
+        request.push(host_len);
         request.extend_from_slice(host.as_bytes());
         request.push((port >> 8) as u8);
         request.push((port & 0xff) as u8);
@@ -482,6 +488,8 @@ pub fn tor_lookup_ip(
     proxy: &str,
     timeout: Duration,
 ) -> Result<Vec<std::net::IpAddr>, String> {
+    let host_len =
+        u8::try_from(host.len()).map_err(|_| "hostname too long for Tor RESOLVE".to_string())?;
     let deadline = Deadline::after(timeout);
     let mut conn = connect_proxy(proxy, deadline)?;
 
@@ -502,7 +510,7 @@ pub fn tor_lookup_ip(
     request.push(240); // torCmdResolve
     request.push(0); // reserved
     request.push(3); // torATypeDomainName
-    request.push(host.len() as u8);
+    request.push(host_len);
     request.extend_from_slice(host.as_bytes());
     request.push(0); // port 0 high
     request.push(0); // port 0 low (Go writes one zero into a zeroed buffer)
@@ -955,5 +963,56 @@ mod tests {
                 addr("[2001:db8::2]:9050"),
             ]
         );
+    }
+
+    #[test]
+    fn rejects_overlong_socks5_fields_instead_of_truncating() {
+        let listener = std::net::TcpListener::bind("127.0.0.1:0").expect("bind mock proxy");
+        let proxy_addr = listener.local_addr().expect("addr").to_string();
+        let server = std::thread::spawn(move || {
+            // Accept up to 3 connections and answer SOCKS5 success if reached.
+            for _ in 0..3 {
+                let Ok((mut s, _)) = listener.accept() else {
+                    break;
+                };
+                let _ = s.set_read_timeout(Some(Duration::from_millis(500)));
+                let mut buf = [0u8; 512];
+                let _ = s.read(&mut buf);
+                let _ = s.write_all(&[0x05, 0x00]);
+                let _ = s.read(&mut buf);
+                let _ = s.write_all(&[0x05, 0x00, 0x00, 0x01, 127, 0, 0, 1, 0, 80]);
+            }
+        });
+
+        let long_host = "a".repeat(260);
+        let proxy = Proxy {
+            addr: proxy_addr.clone(),
+            username: String::new(),
+            password: String::new(),
+            tor_isolation: false,
+        };
+        assert!(
+            proxy
+                .dial(&format!("{long_host}:9108"), Duration::from_secs(2))
+                .is_err(),
+            "Proxy::dial must reject hostnames longer than 255 bytes"
+        );
+        let proxy_long_auth = Proxy {
+            addr: proxy_addr.clone(),
+            username: "u".repeat(260),
+            password: "p".to_string(),
+            tor_isolation: false,
+        };
+        assert!(
+            proxy_long_auth
+                .dial("example.com:9108", Duration::from_secs(2))
+                .is_err(),
+            "Proxy::dial must reject usernames longer than 255 bytes"
+        );
+        assert!(
+            tor_lookup_ip(&long_host, &proxy_addr, Duration::from_secs(2)).is_err(),
+            "tor_lookup_ip must reject hostnames longer than 255 bytes"
+        );
+        drop(server);
     }
 }
