@@ -598,7 +598,10 @@ fn pem_decode(data: &[u8], types: &[&str]) -> Option<(String, Vec<u8>)> {
     None
 }
 
-/// Strict standard base64 decoding.
+/// Standard base64 decoding as Go's `base64.StdEncoding` does it (what
+/// `pem.Decode` uses): `=` padding only at the end of the final chunk and
+/// never as `XX=X`, while non-zero unused bits in the final quantum are
+/// accepted, since that strictness is only `Encoding.Strict()`'s.
 fn base64_decode(s: &str) -> Option<Vec<u8>> {
     const ALPHABET: &[u8; 64] = b"ABCDEFGHIJKLMNOPQRSTUVWXYZabcdefghijklmnopqrstuvwxyz0123456789+/";
     let value = |c: u8| ALPHABET.iter().position(|a| *a == c);
@@ -630,9 +633,6 @@ fn base64_decode(s: &str) -> Option<Vec<u8>> {
                 value(c)? as u32
             };
             acc = (acc << 6) | v;
-        }
-        if (pad == 1 && (acc & 0xff) != 0) || (pad == 2 && (acc & 0xffff) != 0) {
-            return None;
         }
         out.push((acc >> 16) as u8);
         if pad < 2 {
@@ -884,14 +884,22 @@ fn parse_certificate(cert_der: &[u8]) -> Result<(LoadedCa, Vec<u8>), String> {
             let skid_oid = &der::oid(&[2, 5, 29, 14])[2..];
             if oid == key_usage_oid {
                 // BIT STRING: unused-bits byte then the bits; bit 5
-                // is keyCertSign.
+                // is keyCertSign.  Go's `parseKeyUsageExtension` reads it
+                // with cryptobyte's `ReadASN1BitString`, which refuses an
+                // unused-bits count over 7, a count with no bits, and
+                // non-zero padding bits, as "x509: invalid key usage".
+                let invalid_key_usage = |_| "x509: invalid key usage".to_string();
                 let mut b = Reader::new(value);
-                let (bits, _) = b.expect(0x03).map_err(malformed)?;
+                let (bits, _) = b.expect(0x03).map_err(invalid_key_usage)?;
                 let Some((&unused, payload)) = bits.split_first() else {
-                    return Err(malformed(String::new()));
+                    return Err(invalid_key_usage(String::new()));
                 };
-                if unused > 7 || (payload.is_empty() && unused != 0) {
-                    return Err(malformed(String::new()));
+                let padding_mask = 1u8.checked_shl(u32::from(unused)).map_or(0, |b| b - 1);
+                if unused > 7
+                    || (payload.is_empty() && unused != 0)
+                    || payload.last().is_some_and(|last| last & padding_mask != 0)
+                {
+                    return Err(invalid_key_usage(String::new()));
                 }
                 let bit_len = payload
                     .len()
@@ -926,14 +934,13 @@ fn parse_certificate(cert_der: &[u8]) -> Result<(LoadedCa, Vec<u8>), String> {
 mod tests {
     use super::*;
 
-    #[test]
-    fn key_usage_ignores_bit_in_unused_padding() {
-        // Build a minimal certificate with KeyUsage BIT STRING = [3, 0x04]
-        // (only 5 valid bits: bits 0..=4; bit 5 (0x04 = keyCertSign) is in unused padding).
+    /// A minimal certificate whose KeyUsage extension value is the BIT
+    /// STRING with the given content (unused-bits byte, then the bits).
+    fn cert_with_key_usage(bit_string: &[u8]) -> Vec<u8> {
         let ku_ext = der::sequence(
             &[
                 der::oid(&[2, 5, 29, 15]),
-                der::octet_string(&der::tlv(0x03, &[3, 0x04])),
+                der::octet_string(&der::tlv(0x03, bit_string)),
             ]
             .concat(),
         );
@@ -962,29 +969,51 @@ mod tests {
             ]
             .concat(),
         );
-        let cert_der = der::sequence(
+        der::sequence(
             &[
                 tbs,
                 der::sequence(&der::oid(&[1, 3, 101, 112])),
                 der::bit_string(&[0u8; 64]),
             ]
             .concat(),
-        );
-        let (ca, _) = parse_certificate(&cert_der).expect("parse cert");
-        assert!(
-            !ca.cert_sign,
-            "bit 5 inside declared unused BIT STRING padding must not set cert_sign"
-        );
+        )
     }
 
+    /// KeyUsage BIT STRINGs load as Go's `x509.ParseCertificate` loads
+    /// them (checked against Go 1.27): bit 5 is keyCertSign only when it
+    /// lies inside the declared bit length, and a malformed BIT STRING,
+    /// including one with a bit set in its padding, is refused with Go's
+    /// "x509: invalid key usage".
     #[test]
-    fn base64_decode_rejects_malformed_padding() {
+    fn key_usage_bit_strings_load_as_go_loads_them() {
+        let load =
+            |bits: &[u8]| parse_certificate(&cert_with_key_usage(bits)).map(|(ca, _)| ca.cert_sign);
+        // digitalSignature and keyCertSign, six bits with zero padding.
+        assert_eq!(load(&[2, 0x84]), Ok(true));
+        // digitalSignature alone.
+        assert_eq!(load(&[7, 0x80]), Ok(false));
+        // keyCertSign set in the padding of a five-bit string.
+        assert_eq!(load(&[3, 0x04]), Err("x509: invalid key usage".to_string()));
+        // An unused-bits count over 7, one with no bits, and no content.
+        assert_eq!(load(&[8, 0x00]), Err("x509: invalid key usage".to_string()));
+        assert_eq!(load(&[1]), Err("x509: invalid key usage".to_string()));
+        assert_eq!(load(&[]), Err("x509: invalid key usage".to_string()));
+    }
+
+    /// Padding is checked as Go's `base64.StdEncoding.DecodeString` checks
+    /// it (checked against Go 1.27): only at the end and never as `XX=X`,
+    /// while non-zero unused bits in the last quantum decode, since only
+    /// `Encoding.Strict()` refuses them.
+    #[test]
+    fn base64_decode_checks_padding_as_go_does() {
         assert_eq!(base64_decode(""), Some(Vec::new()));
         assert_eq!(base64_decode("Zg=="), Some(b"f".to_vec()));
         assert_eq!(base64_decode("Zm8="), Some(b"fo".to_vec()));
         assert_eq!(base64_decode("Zm9v"), Some(b"foo".to_vec()));
+        assert_eq!(base64_decode("AB=="), Some(vec![0x00]));
+        assert_eq!(base64_decode("AAB="), Some(vec![0x00, 0x00]));
 
-        for bad in ["AA==AAAA", "AAA=AAAA", "AA=A", "AB==", "AAB="] {
+        for bad in ["AA==AAAA", "AAA=AAAA", "AA=A", "AB=C", "A==="] {
             assert_eq!(
                 base64_decode(bad),
                 None,
