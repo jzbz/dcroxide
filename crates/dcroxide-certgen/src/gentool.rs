@@ -979,7 +979,7 @@ mod tests {
         )
     }
 
-    /// KeyUsage BIT STRINGs load as Go's `x509.ParseCertificate` loads
+    /// KeyUsage BIT STRING values load as Go's `x509.ParseCertificate` loads
     /// them (checked against Go 1.27): bit 5 is keyCertSign only when it
     /// lies inside the declared bit length, and a malformed BIT STRING,
     /// including one with a bit set in its padding, is refused with Go's
@@ -1007,9 +1007,9 @@ mod tests {
     #[test]
     fn base64_decode_checks_padding_as_go_does() {
         assert_eq!(base64_decode(""), Some(Vec::new()));
-        assert_eq!(base64_decode("Zg=="), Some(b"f".to_vec()));
-        assert_eq!(base64_decode("Zm8="), Some(b"fo".to_vec()));
-        assert_eq!(base64_decode("Zm9v"), Some(b"foo".to_vec()));
+        assert_eq!(base64_decode("YQ=="), Some(b"a".to_vec()));
+        assert_eq!(base64_decode("YWI="), Some(b"ab".to_vec()));
+        assert_eq!(base64_decode("YWJj"), Some(b"abc".to_vec()));
         assert_eq!(base64_decode("AB=="), Some(vec![0x00]));
         assert_eq!(base64_decode("AAB="), Some(vec![0x00, 0x00]));
 

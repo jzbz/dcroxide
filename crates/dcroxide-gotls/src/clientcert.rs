@@ -3558,7 +3558,7 @@ pub fn clear_client_refusal() {
 
 /// Go's text for a handshake rustls refused with `err`, when `err` is the
 /// error of a client refusal this thread noted in Go's words
-/// ([`ClientRefusal`]); the note is taken either way.  A certificate Go
+/// (`ClientRefusal`); the note is taken either way.  A certificate Go
 /// fails to parse is `tls: failed to parse client certificate: ` and the
 /// parser's error (`handshake_server.go:947-951`), refused with rustls's
 /// bad encoding, which rustls answers with `bad_certificate`, where Go
