@@ -675,8 +675,9 @@ impl<'a> Reader<'a> {
             }
             len
         };
-        let content = self.data.get(self.pos..self.pos + len).ok_or_else(err)?;
-        self.pos += len;
+        let end = self.pos.checked_add(len).ok_or_else(err)?;
+        let content = self.data.get(self.pos..end).ok_or_else(err)?;
+        self.pos = end;
         Ok((tag, content, &self.data[start..self.pos]))
     }
 
@@ -873,7 +874,19 @@ fn parse_certificate(cert_der: &[u8]) -> Result<(LoadedCa, Vec<u8>), String> {
                 // is keyCertSign.
                 let mut b = Reader::new(value);
                 let (bits, _) = b.expect(0x03).map_err(malformed)?;
-                if let Some(byte) = bits.get(1) {
+                let Some((&unused, payload)) = bits.split_first() else {
+                    return Err(malformed(String::new()));
+                };
+                if unused > 7 || (payload.is_empty() && unused != 0) {
+                    return Err(malformed(String::new()));
+                }
+                let bit_len = payload
+                    .len()
+                    .saturating_mul(8)
+                    .saturating_sub(usize::from(unused));
+                if bit_len > 5
+                    && let Some(&byte) = payload.first()
+                {
                     cert_sign = byte & 0x04 != 0;
                 }
             } else if oid == skid_oid {
@@ -894,4 +907,60 @@ fn parse_certificate(cert_der: &[u8]) -> Result<(LoadedCa, Vec<u8>), String> {
         },
         algorithm.to_vec(),
     ))
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn key_usage_ignores_bit_in_unused_padding() {
+        // Build a minimal certificate with KeyUsage BIT STRING = [3, 0x04]
+        // (only 5 valid bits: bits 0..=4; bit 5 (0x04 = keyCertSign) is in unused padding).
+        let ku_ext = der::sequence(
+            &[
+                der::oid(&[2, 5, 29, 15]),
+                der::octet_string(&der::tlv(0x03, &[3, 0x04])),
+            ]
+            .concat(),
+        );
+        let tbs = der::sequence(
+            &[
+                der::context(0, &der::integer_u64(2)), // v3
+                der::integer_u64(1),                   // serial
+                der::sequence(&der::oid(&[1, 3, 101, 112])),
+                der::sequence(&[]), // issuer
+                der::sequence(
+                    &[
+                        der::tlv(0x17, b"250101000000Z"),
+                        der::tlv(0x17, b"350101000000Z"),
+                    ]
+                    .concat(),
+                ),
+                der::sequence(&[]), // subject
+                der::sequence(
+                    &[
+                        der::sequence(&der::oid(&[1, 3, 101, 112])),
+                        der::bit_string(&[0u8; 32]),
+                    ]
+                    .concat(),
+                ),
+                der::context(3, &der::sequence(&ku_ext)),
+            ]
+            .concat(),
+        );
+        let cert_der = der::sequence(
+            &[
+                tbs,
+                der::sequence(&der::oid(&[1, 3, 101, 112])),
+                der::bit_string(&[0u8; 64]),
+            ]
+            .concat(),
+        );
+        let (ca, _) = parse_certificate(&cert_der).expect("parse cert");
+        assert!(
+            !ca.cert_sign,
+            "bit 5 inside declared unused BIT STRING padding must not set cert_sign"
+        );
+    }
 }
