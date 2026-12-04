@@ -1445,6 +1445,40 @@ fn request_from_peer_stops_at_the_pending_request_caps() {
     );
 }
 
+#[test]
+fn request_mix_msg_from_peer_stops_at_max_requested_mix_msgs() {
+    let params = regnet_params();
+    let chain = ChainAdapter {
+        chain: Chain::new(&params, Hash::ZERO, false),
+        params: params.clone(),
+        now: 0,
+    };
+    let mut m = SyncManager::new(config(&params, chain));
+    m.on_peer_connected(Peer::new(
+        3,
+        "10.0.0.3:9108".to_string(),
+        false,
+        ServiceFlag(1),
+        PROTOCOL_VERSION,
+        50,
+    ));
+
+    let cap = dcroxide_netsync::manager::MAX_REQUESTED_MIX_MSGS;
+    let mut queued = 0usize;
+    for i in 0..(cap + 10) {
+        let mut h = [0u8; 32];
+        h[..8].copy_from_slice(&(i as u64).to_le_bytes());
+        let actions = m.request_mix_msg_from_peer(3, &Hash(h));
+        if !actions.is_empty() {
+            queued += 1;
+        }
+    }
+    assert_eq!(
+        queued, cap,
+        "request_mix_msg_from_peer must stop queueing at MAX_REQUESTED_MIX_MSGS ({cap})"
+    );
+}
+
 /// A peer is known to hold what it sent us, not only what it announced
 /// (RVW-064).
 ///

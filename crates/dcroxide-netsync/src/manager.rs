@@ -3409,6 +3409,12 @@ impl<C: SyncChain, T: SyncTxPool, M: SyncMixPool> SyncManager<C, T, M> {
             return actions;
         }
 
+        // Enforce the same pending-request cap as `on_inv` and
+        // `request_from_peer`.
+        if self.requested_mix_msgs.len() >= MAX_REQUESTED_MIX_MSGS {
+            return actions;
+        }
+
         // Skip mix messages that have already been requested or are
         // otherwise not needed.
         if self.requested_mix_msgs.contains_key(mix_hash) || !self.need_mix_msg(mix_hash) {
