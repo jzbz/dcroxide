@@ -765,3 +765,50 @@ fn a_laid_out_record_is_refused_as_mismatched_bytes_are() {
     assert_eq!(Arc::strong_count(&other_record), 1);
     assert_eq!(db.records_written_as_laid_out(), 1);
 }
+
+#[test]
+fn truncated_block_index_row_returns_corruption() {
+    let dir = TempDir::new().expect("tempdir");
+    let opts = Options::new(dir.path().join("db"), NET);
+    let db = Database::create(&opts).expect("create");
+    let hash = Hash([0xAB; 32]);
+    let height = 7u32;
+    let mut key = Vec::with_capacity(36);
+    key.extend_from_slice(&height.to_be_bytes());
+    key.extend_from_slice(&hash.0);
+
+    db.update(|tx| {
+        let b = tx
+            .metadata()
+            .bucket(b"ffldb-blockidx")
+            .expect("ffldb-blockidx bucket");
+        b.put(&key, &[1, 2, 3, 4])
+    })
+    .expect("write truncated row");
+
+    db.view(|tx| {
+        let hdr_err = tx
+            .fetch_block_header(&hash, height)
+            .expect_err("truncated header row");
+        assert_eq!(hdr_err.kind, ErrorKind::Corruption);
+
+        let blk_err = tx
+            .fetch_block(&hash, height)
+            .expect_err("truncated block row");
+        assert_eq!(blk_err.kind, ErrorKind::Corruption);
+
+        let reg_err = tx
+            .fetch_block_region(
+                &BlockRegion {
+                    hash,
+                    offset: 0,
+                    len: 4,
+                },
+                height,
+            )
+            .expect_err("truncated block region row");
+        assert_eq!(reg_err.kind, ErrorKind::Corruption);
+        Ok(())
+    })
+    .expect("view");
+}

@@ -1133,6 +1133,9 @@ impl Transaction {
             return Ok(bytes);
         }
         let row = self.fetch_block_row(hash, height)?;
+        if row.len() < BLOCK_LOC_SIZE {
+            return Err(db_error(ErrorKind::Corruption, "corrupt block index row"));
+        }
         let loc = BlockLocation::deserialize(&row[..BLOCK_LOC_SIZE]);
         // Only the handle is taken under the store lock; the read runs
         // after it is released, as dcrd's `ReadAt` runs under the file's
@@ -1189,6 +1192,9 @@ impl Transaction {
         }
 
         let row = self.fetch_block_row(&region.hash, height)?;
+        if row.len() < BLOCK_LOC_SIZE {
+            return Err(db_error(ErrorKind::Corruption, "corrupt block index row"));
+        }
         let loc = BlockLocation::deserialize(&row[..BLOCK_LOC_SIZE]);
 
         // Ensure the region is within the bounds of the block.  dcrd
