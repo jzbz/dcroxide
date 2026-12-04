@@ -387,7 +387,7 @@ impl Proxy {
         }
         match reply[1] {
             AUTH_NONE => {}
-            AUTH_USERNAME_PASSWORD => {
+            AUTH_USERNAME_PASSWORD if !user.is_empty() => {
                 // RFC 1929 sub-negotiation.
                 let mut auth = Vec::with_capacity(3 + user.len() + pass.len());
                 auth.push(1);
@@ -1014,5 +1014,44 @@ mod tests {
             "tor_lookup_ip must reject hostnames longer than 255 bytes"
         );
         drop(server);
+    }
+
+    #[test]
+    fn rejects_unoffered_username_password_auth() {
+        let listener = std::net::TcpListener::bind("127.0.0.1:0").expect("bind mock proxy");
+        let proxy_addr = listener.local_addr().expect("addr").to_string();
+        let leaked = std::sync::Arc::new(std::sync::atomic::AtomicBool::new(false));
+        let leaked_srv = std::sync::Arc::clone(&leaked);
+        let server = std::thread::spawn(move || {
+            let (mut s, _) = listener.accept().expect("accept");
+            let _ = s.set_read_timeout(Some(Duration::from_millis(500)));
+            let mut greeting = [0u8; 3];
+            s.read_exact(&mut greeting).expect("greeting");
+            assert_eq!(greeting, [0x05, 0x01, 0x00]);
+            // Reply with unoffered AUTH_USERNAME_PASSWORD (0x02).
+            s.write_all(&[0x05, 0x02]).expect("reply");
+            let mut buf = [0u8; 64];
+            if let Ok(n) = s.read(&mut buf)
+                && n > 0
+            {
+                leaked_srv.store(true, std::sync::atomic::Ordering::SeqCst);
+            }
+        });
+
+        let proxy = Proxy {
+            addr: proxy_addr,
+            username: String::new(),
+            password: "secret-password".to_string(),
+            tor_isolation: false,
+        };
+        let err = proxy
+            .dial("example.com:9108", Duration::from_secs(2))
+            .expect_err("unoffered auth method must be rejected");
+        server.join().expect("server thread");
+        assert!(
+            !leaked.load(std::sync::atomic::Ordering::SeqCst),
+            "client must not send credentials after an unoffered AUTH_USERNAME_PASSWORD reply"
+        );
+        assert_eq!(err, ERR_INVALID_PROXY_RESPONSE);
     }
 }
