@@ -1792,27 +1792,60 @@ impl<C: SyncChain, T: SyncTxPool, M: SyncMixPool> SyncManager<C, T, M> {
         // are in deterministic order (the request map's entry order for
         // the requests, ascending id for the peers).
         let mut request_queues: BTreeMap<i32, Vec<InvVect>> = BTreeMap::new();
-        let mut requeue =
-            |requested: &mut RequestMap, peers: &mut BTreeMap<i32, Peer>, inv_type: InvType| {
-                let hashes: Vec<Hash> = requested
-                    .iter()
-                    .filter(|&(_, from)| *from == peer_id)
-                    .map(|(h, _)| *h)
-                    .collect();
-                'hashes: for hash in hashes {
-                    let inv = InvVect { inv_type, hash };
-                    for (id, pp) in peers.iter_mut() {
-                        if !pp.is_known_inventory(&inv) {
-                            continue;
+        let mut requeue = |requested: &mut RequestMap,
+                           peers: &mut BTreeMap<i32, Peer>,
+                           inv_type: InvType| {
+            let hashes: Vec<Hash> = requested
+                .iter()
+                .filter(|&(_, from)| *from == peer_id)
+                .map(|(h, _)| *h)
+                .collect();
+            // Same trade-off as `on_request_not_sent`: when a peer leaves
+            // with more in-flight items than one known-inventory cache
+            // holds, walk each remaining peer's cache once to find the
+            // first holder in ascending peer-id order instead of probing
+            // every peer for every hash.
+            let walked: Option<HashMap<Hash, i32>> = (hashes.len() > MAX_KNOWN_INVENTORY as usize)
+                .then(|| {
+                    let pending: std::collections::HashSet<Hash> = hashes.iter().copied().collect();
+                    let mut first_holders = HashMap::new();
+                    for (id, pp) in peers.iter() {
+                        for inv in pp.known_inventory.items() {
+                            if inv.inv_type == inv_type && pending.contains(&inv.hash) {
+                                first_holders.entry(inv.hash).or_insert(*id);
+                            }
                         }
-                        request_queues.entry(*id).or_default().push(inv);
-                        requested.insert(hash, *id);
-                        continue 'hashes;
                     }
-                    // No peers found that have announced this data.
-                    requested.remove(&hash);
+                    first_holders
+                });
+            for hash in hashes {
+                let inv = InvVect { inv_type, hash };
+                let holder = match walked.as_ref().map(|first| first.get(&hash).copied()) {
+                    // No remaining peer's cache holds it.
+                    Some(None) => None,
+                    Some(Some(id))
+                        if peers
+                            .get_mut(&id)
+                            .is_some_and(|pp| pp.is_known_inventory(&inv)) =>
+                    {
+                        Some(id)
+                    }
+                    _ => peers
+                        .iter_mut()
+                        .find_map(|(id, pp)| pp.is_known_inventory(&inv).then_some(*id)),
+                };
+                match holder {
+                    Some(id) => {
+                        request_queues.entry(id).or_default().push(inv);
+                        requested.insert(hash, id);
+                    }
+                    None => {
+                        // No peers found that have announced this data.
+                        requested.remove(&hash);
+                    }
                 }
-            };
+            }
+        };
         requeue(&mut self.requested_txns, &mut self.peers, InvType::TX);
         let num_requested_blocks = self.requested_blocks.len();
         requeue(&mut self.requested_blocks, &mut self.peers, InvType::BLOCK);

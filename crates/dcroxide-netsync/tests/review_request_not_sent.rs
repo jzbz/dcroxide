@@ -649,3 +649,64 @@ fn a_large_refusal_picks_the_holders_the_probe_picks() {
     want.sort_unstable_by_key(|e| e.0.0);
     assert_eq!(txns, want);
 }
+
+#[test]
+fn on_peer_disconnected_large_sweep_avoids_quadratic_probe() {
+    let mut m = manager(StubChain {
+        current: true,
+        best: (Hash::ZERO, 0),
+        next_blocks: Vec::new(),
+    });
+    connect(&mut m, 1, 1);
+    let _ = m.on_headers(
+        1,
+        &MsgHeaders {
+            headers: vec![connecting_header(1)],
+        },
+    );
+    assert!(m.initial_header_sync_done());
+    for id in 2..=100 {
+        connect(&mut m, id, 1);
+    }
+    let cap = dcroxide_netsync::manager::MAX_REQUESTED_TXNS as u32;
+    let txs = tx_invs(cap);
+    let _ = m.on_inv(
+        1,
+        &MsgInv {
+            inv_list: txs.clone(),
+        },
+    );
+    // Give each peer a known entry plus make peers 50 and 75 hold txs[10].
+    for id in 2..=100 {
+        let mut h = [0x99u8; 32];
+        h[0] = id as u8;
+        m.peer_mut(id)
+            .expect("connected")
+            .add_known_inventory(InvVect {
+                inv_type: InvType::TX,
+                hash: Hash(h),
+            });
+    }
+    m.peer_mut(50)
+        .expect("connected")
+        .add_known_inventory(txs[10]);
+    m.peer_mut(75)
+        .expect("connected")
+        .add_known_inventory(txs[10]);
+
+    let started = std::time::Instant::now();
+    let actions = m.on_peer_disconnected(1);
+    let elapsed = started.elapsed();
+
+    let (_, moved_50) = get_data(&queued_to(&actions, 50));
+    assert_eq!(
+        moved_50,
+        vec![txs[10]],
+        "lowest-id holder peer 50 must receive txs[10]"
+    );
+    assert!(queued_to(&actions, 75).is_empty());
+    assert!(
+        elapsed < std::time::Duration::from_millis(120),
+        "on_peer_disconnected with {cap} requested txns and 99 peers took {elapsed:?}, expected < 120ms"
+    );
+}

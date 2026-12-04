@@ -266,3 +266,23 @@ fn lru_containers_are_send_when_contents_are() {
     assert_send::<Map<u64, ()>>();
     assert_send::<Set<u64>>();
 }
+
+/// Looking up an absent key with `Map::get` must not consult the clock.
+#[test]
+fn get_miss_does_not_consult_clock() {
+    let calls = Arc::new(AtomicI64::new(0));
+    let now_fn: Clock = {
+        let calls = Arc::clone(&calls);
+        Arc::new(move || {
+            calls.fetch_add(1, Ordering::Relaxed);
+            1_000
+        })
+    };
+    let mut m: Map<u64, u64> = Map::new_with_clock(16, now_fn);
+    m.put(1, 10);
+    let after_put = calls.load(Ordering::Relaxed);
+    assert_eq!(m.get(&2), None);
+    assert_eq!(calls.load(Ordering::Relaxed), after_put);
+    assert_eq!(m.get(&1), Some(10));
+    assert_eq!(calls.load(Ordering::Relaxed), after_put + 1);
+}

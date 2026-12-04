@@ -339,9 +339,8 @@ impl<K: Eq + Hash + Clone, V: Clone> Map<K, V> {
     /// See [`peek`](Map::peek) for a variant that does not modify the
     /// priority or update the hit ratio.
     pub fn get(&mut self, key: &K) -> Option<V> {
-        let now = (self.now_fn)();
         match self.items.get(key) {
-            Some(&idx) if !self.is_elem_expired(idx, now) => {
+            Some(&idx) if !self.is_elem_expired(idx, (self.now_fn)()) => {
                 self.hits = self.hits.wrapping_add(1);
                 self.move_elem_to_front(idx);
                 self.arena[idx].value.clone()
