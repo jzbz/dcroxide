@@ -48,6 +48,7 @@
 //! and the work sink (dcrd's send on `notifySubscribers`).
 
 use std::collections::HashMap;
+use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::mpsc;
 use std::sync::{Arc, Condvar, Mutex, MutexGuard};
 use std::thread::JoinHandle;
@@ -128,6 +129,7 @@ enum GenCommand {
 #[derive(Clone)]
 pub struct GeneratorSink {
     sender: mpsc::Sender<GenCommand>,
+    force_regen_pending: Arc<AtomicBool>,
 }
 
 impl GeneratorSink {
@@ -179,7 +181,9 @@ impl GeneratorSink {
 
     /// Generate a new template immediately (dcrd `ForceRegen`).
     pub fn force_regen(&self) {
-        let _ = self.sender.send(GenCommand::ForceRegen);
+        if !self.force_regen_pending.swap(true, Ordering::AcqRel) {
+            let _ = self.sender.send(GenCommand::ForceRegen);
+        }
     }
 }
 
@@ -486,6 +490,10 @@ struct BuildCtx {
     /// The chain handler's deferred-maintenance drain (see
     /// [`start_generator`]).
     drain_hook: Option<Box<dyn Fn() + Send>>,
+    /// Coalescing latch shared with [`GeneratorSink::force_regen`].
+    force_regen_pending: Arc<AtomicBool>,
+    /// Immediate shutdown flag set by [`Generator::stop`].
+    stop_requested: Arc<AtomicBool>,
 }
 
 impl BuildCtx {
@@ -713,6 +721,9 @@ fn service_pending(
     receiver: &mpsc::Receiver<GenCommand>,
 ) -> bool {
     loop {
+        if ctx.stop_requested.load(Ordering::Acquire) {
+            return false;
+        }
         match receiver.try_recv() {
             Ok(GenCommand::Event(event)) => step_event(ctx, g, state, deadlines, event.as_ref()),
             Ok(GenCommand::ForceRegen) => step_force_regen(ctx, g, state, deadlines),
@@ -792,6 +803,7 @@ fn step_force_regen(
     state: &mut BgTemplateState,
     deadlines: &mut TimerDeadlines,
 ) {
+    ctx.force_regen_pending.store(false, Ordering::Release);
     let now = now_unix();
     let is_current = ctx.allow_unsynced_mining || ctx.sync_is_current();
     {
@@ -881,6 +893,7 @@ pub struct Generator {
     sink: GeneratorSink,
     current: Arc<Mutex<SharedTemplate>>,
     subscribers: Arc<Mutex<SubscriberRegistry>>,
+    stop_requested: Arc<AtomicBool>,
     thread: Option<JoinHandle<()>>,
 }
 
@@ -908,6 +921,7 @@ impl Generator {
     }
 
     fn stop(&mut self) {
+        self.stop_requested.store(true, Ordering::Release);
         let _ = self.sink.sender.send(GenCommand::Stop);
         if let Some(thread) = self.thread.take() {
             let _ = thread.join();
@@ -990,9 +1004,13 @@ pub fn start_generator(
     let (sender, receiver) = mpsc::channel();
     let current = Arc::new(Mutex::new(SharedTemplate::default()));
     let subscribers = Arc::new(Mutex::new(SubscriberRegistry::default()));
+    let force_regen_pending = Arc::new(AtomicBool::new(false));
+    let stop_requested = Arc::new(AtomicBool::new(false));
 
     let thread_current = Arc::clone(&current);
     let thread_subscribers = Arc::clone(&subscribers);
+    let thread_force_regen_pending = Arc::clone(&force_regen_pending);
+    let thread_stop_requested = Arc::clone(&stop_requested);
     let thread = std::thread::spawn(move || {
         // However the thread ends, retrieval must stop waiting on it.
         let _close_on_exit = CloseOnExit(Arc::clone(&thread_current));
@@ -1016,6 +1034,8 @@ pub fn start_generator(
             subscribers: thread_subscribers,
             ntfn,
             drain_hook,
+            force_regen_pending: thread_force_regen_pending,
+            stop_requested: thread_stop_requested,
         };
 
         // dcrd's initial startup handler waits for the chain to be
@@ -1023,6 +1043,9 @@ pub fn start_generator(
         // a synthetic block-connected event to prime the state machine.
         if !allow_unsynced_mining {
             loop {
+                if ctx.stop_requested.load(Ordering::Acquire) {
+                    return;
+                }
                 if ctx.sync_is_current() {
                     break;
                 }
@@ -1054,6 +1077,9 @@ pub fn start_generator(
                         ) {
                             return;
                         }
+                    }
+                    Ok(GenCommand::ForceRegen) => {
+                        ctx.force_regen_pending.store(false, Ordering::Release);
                     }
                     // Other events before the chain is current are
                     // dropped; the tip inject below reflects the current
@@ -1107,6 +1133,9 @@ pub fn start_generator(
         reconcile_timers(&mut deadlines, &state);
 
         loop {
+            if ctx.stop_requested.load(Ordering::Acquire) {
+                return;
+            }
             let wait = match nearest_deadline(&deadlines) {
                 Some((at, _)) => at.saturating_duration_since(Instant::now()),
                 None => IDLE_WAIT,
@@ -1149,9 +1178,13 @@ pub fn start_generator(
     });
 
     Generator {
-        sink: GeneratorSink { sender },
+        sink: GeneratorSink {
+            sender,
+            force_regen_pending,
+        },
         current,
         subscribers,
+        stop_requested,
         thread: Some(thread),
     }
 }
@@ -1782,6 +1815,10 @@ mod tests {
 
     impl LiveGenerator {
         fn start() -> LiveGenerator {
+            Self::start_with_drain(None)
+        }
+
+        fn start_with_drain(drain_hook: Option<Box<dyn Fn() + Send>>) -> LiveGenerator {
             let params = dcroxide_chaincfg::regnet_params();
             let (now, blocks) = crate::txmempool::test_support::accepted_prefix(2);
             let (dir, chain) = crate::txmempool::test_support::regnet_chain(now, &blocks, 2);
@@ -1810,7 +1847,7 @@ mod tests {
                 true,
                 crate::sync::SyncGate::always_current(),
                 None,
-                None,
+                drain_hook,
             );
             LiveGenerator {
                 _dir: dir,
@@ -2056,5 +2093,51 @@ mod tests {
         rx.recv_timeout(Duration::from_secs(10))
             .expect("closing the mirror releases the wait");
         waiter.join().expect("waiter thread");
+    }
+
+    #[test]
+    fn concurrent_force_regens_are_coalesced() {
+        let drain_calls = Arc::new(std::sync::atomic::AtomicUsize::new(0));
+        let counter = Arc::clone(&drain_calls);
+        let live = LiveGenerator::start_with_drain(Some(Box::new(move || {
+            counter.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
+        })));
+        let before = live.startup_template();
+        drain_calls.store(0, std::sync::atomic::Ordering::SeqCst);
+
+        let gate = live.pool.lock().expect("pool");
+        live.reconnect_tip();
+        live.await_mirror("the build's stale hold", |m| m.stale);
+        let sink = live.generator.sink();
+        for _ in 0..200 {
+            sink.force_regen();
+        }
+        drop(gate);
+
+        live.await_mirror("coalesced rebuild published", |m| {
+            !m.stale
+                && m.block
+                    .as_ref()
+                    .is_some_and(|block| block_id(block) != block_id(&before))
+        });
+        let calls = drain_calls.load(std::sync::atomic::Ordering::SeqCst);
+        assert!(
+            calls < 20,
+            "expected 200 queued force_regen calls to coalesce, but drain hook ran {calls} times"
+        );
+
+        // Subsequent force_regen after coalescing still builds a fresh template.
+        let after_first = live
+            .templater()
+            .current_template()
+            .expect("no error")
+            .expect("template");
+        sink.force_regen();
+        live.await_mirror("follow-up force_regen published", |m| {
+            !m.stale
+                && m.block
+                    .as_ref()
+                    .is_some_and(|block| block_id(block) != block_id(&after_first))
+        });
     }
 }
