@@ -94,92 +94,16 @@ fn parse_args(args: &[String]) -> ParsedArgs {
 }
 
 /// Go `strconv.ParseInt(s, 0, 64)` as the `flag` package surfaces it:
-/// one leading sign, base prefixes, Go's underscore placement rules
-/// (between digits, or between the base prefix and a digit), and
-/// `parse error` / `value out of range` as the normalized messages.
+/// delegates to [`dcroxide_node::go_parse_int`] and normalizes its
+/// `strconv.NumError` messages to `parse error` / `value out of range`.
 fn parse_go_flag_int(s: &str) -> Result<i64, &'static str> {
-    let (neg, rest) = match s.strip_prefix('-') {
-        Some(rest) => (true, rest),
-        None => (false, s.strip_prefix('+').unwrap_or(s)),
-    };
-    // Go's underscoreOK runs over the unsigned remainder before the
-    // prefix is stripped, so the prefix counts as digits.
-    if !underscore_ok(rest) {
-        return Err("parse error");
-    }
-    let (radix, digits) =
-        if let Some(hex) = rest.strip_prefix("0x").or_else(|| rest.strip_prefix("0X")) {
-            (16, hex)
-        } else if let Some(bin) = rest.strip_prefix("0b").or_else(|| rest.strip_prefix("0B")) {
-            (2, bin)
-        } else if let Some(oct) = rest.strip_prefix("0o").or_else(|| rest.strip_prefix("0O")) {
-            (8, oct)
-        } else if rest.len() > 1 && rest.starts_with('0') {
-            (8, &rest[1..])
+    dcroxide_node::go_parse_int(s, 64).map_err(|e| {
+        if e.ends_with("value out of range") {
+            "value out of range"
         } else {
-            (10, rest)
-        };
-    let cleaned: String = digits.chars().filter(|c| *c != '_').collect();
-    // Go's ParseUint over the remainder rejects any interior sign
-    // (from_str_radix would accept one), and requires digits.
-    if cleaned.is_empty() || cleaned.starts_with('-') || cleaned.starts_with('+') {
-        return Err("parse error");
-    }
-    // Parse with the sign attached so i64::MIN round-trips exactly.
-    let signed = if neg { format!("-{cleaned}") } else { cleaned };
-    match i64::from_str_radix(&signed, radix) {
-        Ok(v) => Ok(v),
-        Err(e) => match e.kind() {
-            std::num::IntErrorKind::PosOverflow | std::num::IntErrorKind::NegOverflow => {
-                Err("value out of range")
-            }
-            _ => Err("parse error"),
-        },
-    }
-}
-
-/// Go `strconv`'s `underscoreOK` over an unsigned numeric literal:
-/// underscores may only sit between digits, counting a base prefix's
-/// characters as digits (so `0x_1` and `0_1` are fine while `_1`,
-/// `1_`, and `1__2` are not).
-fn underscore_ok(s: &str) -> bool {
-    // saw tracks the previous character class: '^' start, '0' digit
-    // (or prefix), '_' underscore, '!' anything else.
-    let mut saw = '^';
-    let bytes = s.as_bytes();
-    let mut i = 0;
-    let mut hex = false;
-    if bytes.len() >= 2
-        && bytes[0] == b'0'
-        && matches!(bytes[1].to_ascii_lowercase(), b'b' | b'o' | b'x')
-    {
-        saw = '0';
-        hex = bytes[1].eq_ignore_ascii_case(&b'x');
-        i = 2;
-    }
-    #[allow(
-        clippy::arithmetic_side_effects,
-        reason = "i < bytes.len() <= isize::MAX by the loop condition, so i + 1 fits usize"
-    )]
-    while i < bytes.len() {
-        let c = bytes[i];
-        let digit = c.is_ascii_digit() || (hex && c.to_ascii_lowercase().is_ascii_hexdigit());
-        if digit {
-            saw = '0';
-        } else if c == b'_' {
-            if saw != '0' {
-                return false;
-            }
-            saw = '_';
-        } else {
-            if saw == '_' {
-                return false;
-            }
-            saw = '!';
+            "parse error"
         }
-        i += 1;
-    }
-    saw != '_'
+    })
 }
 
 /// Snapshot the terminal state and enter the password-reading mode
@@ -374,5 +298,31 @@ fn main() {
 
     for _ in 0..n {
         prompt();
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::parse_go_flag_int;
+
+    #[test]
+    fn parse_go_flag_int_matches_go_flag_semantics() {
+        assert_eq!(parse_go_flag_int("42"), Ok(42));
+        assert_eq!(parse_go_flag_int("-9223372036854775808"), Ok(i64::MIN));
+        assert_eq!(parse_go_flag_int("0x_10"), Ok(16));
+        assert_eq!(parse_go_flag_int("0_10"), Ok(8));
+        assert_eq!(parse_go_flag_int("0b1010"), Ok(10));
+        assert_eq!(parse_go_flag_int("abc"), Err("parse error"));
+        assert_eq!(parse_go_flag_int("1__2"), Err("parse error"));
+        assert_eq!(
+            parse_go_flag_int("9223372036854775808"),
+            Err("value out of range")
+        );
+        // Go's strconv.ParseInt reports range overflow as soon as accumulation
+        // overflows, even when a trailing misplaced underscore follows.
+        assert_eq!(
+            parse_go_flag_int("99999999999999999999_"),
+            Err("value out of range")
+        );
     }
 }
