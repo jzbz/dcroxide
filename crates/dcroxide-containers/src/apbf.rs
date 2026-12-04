@@ -501,16 +501,14 @@ pub fn new_filter_kl(min_capacity: u32, k: u8, l: u8) -> Filter {
         .wrapping_add(7)
         / 8;
 
-    // The key does not need to be cryptographically secure since its
-    // purpose is only to ensure filters created at different times
-    // produce a different set of false positives.
-    let s0 = std::time::SystemTime::now()
-        .duration_since(std::time::UNIX_EPOCH)
-        .map(|d| d.as_nanos() as u64)
-        .unwrap_or_default();
-    let s1 = s0 ^ 0xa5a5a5a5a5a5a5a5;
-    let seed = (s0 ^ 0x5a5a5a5a5a5a5a5a).to_be_bytes();
-    let (key0, key1) = siphash128(s0, s1, &seed);
+    // Seed each filter's 128-bit SipHash key from std's OS-seeded
+    // `RandomState` so filters created in the same clock tick do not
+    // share keys and remote peers cannot predict collisions from wall
+    // clock time.
+    let rs0 = std::collections::hash_map::RandomState::new();
+    let rs1 = std::collections::hash_map::RandomState::new();
+    let key0 = std::hash::BuildHasher::hash_one(&rs0, 0u64);
+    let key1 = std::hash::BuildHasher::hash_one(&rs1, 1u64);
     Filter {
         key0,
         key1,
@@ -636,5 +634,34 @@ mod tests {
             bitless.add(&i.to_be_bytes());
         }
         assert_eq!(passes_of_a_reset(&mut bitless), 0, "no bit to set");
+    }
+
+    #[test]
+    fn new_filter_keys_are_not_derived_from_system_time() {
+        let before = std::time::SystemTime::now()
+            .duration_since(std::time::UNIX_EPOCH)
+            .expect("after epoch")
+            .as_nanos() as u64;
+        let f = new_filter_kl(10, 2, 2);
+        let after = std::time::SystemTime::now()
+            .duration_since(std::time::UNIX_EPOCH)
+            .expect("after epoch")
+            .as_nanos() as u64;
+        let mut matched_clock = false;
+        for s0 in before..=after {
+            let s1 = s0 ^ 0xa5a5a5a5a5a5a5a5;
+            let seed = (s0 ^ 0x5a5a5a5a5a5a5a5a).to_be_bytes();
+            if super::siphash128(s0, s1, &seed) == (f.key0, f.key1) {
+                matched_clock = true;
+                break;
+            }
+        }
+        assert!(
+            !matched_clock,
+            "APBF SipHash key must not be deterministically derivable from SystemTime::now()"
+        );
+        // Distinct calls produce distinct keys even back-to-back.
+        let f2 = new_filter_kl(10, 2, 2);
+        assert_ne!((f.key0, f.key1), (f2.key0, f2.key1));
     }
 }
