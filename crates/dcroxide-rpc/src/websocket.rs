@@ -19,31 +19,10 @@ use dcroxide_txscript::{stdaddr, stdscript};
 use dcroxide_wire::{Message, MsgBlock, MsgTx, OutPoint};
 
 use crate::dispatch::{create_marshalled_reply, standard_cmd_result};
+pub use crate::help::WS_HANDLER_METHODS;
 use crate::rpcerrors::rpc_internal_err;
 use crate::server::{RpcChain, Server};
 use crate::txresults;
-
-/// The websocket extension command methods (dcrd
-/// `wsHandlersBeforeInit`).
-pub static WS_HANDLER_METHODS: &[&str] = &[
-    "help",
-    "loadtxfilter",
-    "notifyblocks",
-    "notifywork",
-    "notifytspend",
-    "notifywinningtickets",
-    "notifynewtickets",
-    "notifynewtransactions",
-    "notifymixmessages",
-    "rebroadcastwinners",
-    "rescan",
-    "session",
-    "stopnotifyblocks",
-    "stopnotifywork",
-    "stopnotifytspend",
-    "stopnotifynewtransactions",
-    "stopnotifymixmessages",
-];
 
 /// The notification manager operations the websocket handlers perform
 /// (the registration surface of dcrd's `wsNotificationManager`; the
