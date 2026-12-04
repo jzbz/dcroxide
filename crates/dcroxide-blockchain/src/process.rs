@@ -955,6 +955,11 @@ impl Chain {
             }
         }
 
+        let mut stake_undo = BTreeMap::new();
+        stake_undo.insert(0, Vec::new());
+        let mut stake_new_tickets = BTreeMap::new();
+        stake_new_tickets.insert(0, Vec::new());
+
         Chain {
             store,
             index,
@@ -965,8 +970,8 @@ impl Chain {
             expected_blocks_in_two_weeks,
             best_chain,
             blocks,
-            stake_undo: BTreeMap::new(),
-            stake_new_tickets: BTreeMap::new(),
+            stake_undo,
+            stake_new_tickets,
             ticket_purchases: BTreeMap::new(),
             ticket_purchase_order: VecDeque::new(),
             ticket_purchase_misses: 0,
@@ -14794,6 +14799,41 @@ mod tests {
         assert!(errs.is_empty(), "{errs:?}");
         let tip = chain.best_chain.tip().expect("tip");
         assert_eq!(chain.store.node(tip).hash, bf4.header.block_hash());
+    }
+
+    #[test]
+    fn pruning_memory_only_chain_still_regenerates_genesis_stake_node() {
+        let params = dcroxide_chaincfg::regnet_params();
+        let mut chain = Chain::new(&params, Hash::ZERO, false);
+        let mut now = 0;
+        let mut accepted = 0;
+        for line in include_str!("../tests/data/fullblock_vectors.txt").lines() {
+            let f: Vec<&str> = line.split(' ').collect();
+            match f[0] {
+                "now" => now = f[1].parse().expect("now"),
+                "accept" => {
+                    let (block, _) =
+                        MsgBlock::from_bytes(&dcroxide_testutil::unhex(f[4])).expect("block");
+                    let (_, errs) = chain.process_block(&block, now, &params);
+                    assert!(errs.is_empty(), "{}: {errs:?}", f[1]);
+                    accepted += 1;
+                    if accepted == 2 {
+                        break;
+                    }
+                }
+                _ => {}
+            }
+        }
+        assert_eq!(accepted, 2);
+
+        chain.prune_chain_memory(1);
+        let genesis = chain.best_chain.node_by_height(0).expect("genesis");
+        assert!(chain.store.node(genesis).stake_node.is_none());
+
+        let sn = chain
+            .fetch_stake_node(genesis, &params)
+            .expect("genesis stake node should regenerate on memory-only chain");
+        assert_eq!(sn.height(), 0);
     }
 
     /// `height_range` is dcrd's half-open `[start, end)` range capped at
