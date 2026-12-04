@@ -900,8 +900,9 @@ The workspace forbids `unsafe_code` and denies `missing_docs`
 everywhere, with one audited exception: `dcroxide-winsvc` denies rather
 than forbids unsafe code. The `windows-service` entry macro expands an
 FFI shim into it, and it calls Windows directly for the console control
-handler and for adopting inherited `--piperx`/`--pipetx` handles, which
-std does not wrap. Each of those unsafe blocks is Windows-only, allowed
+handler, adopting inherited `--piperx`/`--pipetx` handles, and reading
+Windows time zone settings (`GetTimeZoneInformation`), which std does
+not wrap. Each of those four unsafe blocks is Windows-only, allowed
 individually, and carries a `SAFETY` comment; the crate documentation
 lists them.
 

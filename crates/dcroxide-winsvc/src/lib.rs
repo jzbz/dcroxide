@@ -18,11 +18,11 @@
 //! as a service logs to its log file alone, and under `--nofilelogging`
 //! keeps no log at all.
 //!
-//! It also carries the two Windows pieces of dcrd's process plumbing
+//! It also carries the three Windows pieces of dcrd's process plumbing
 //! that Go's runtime and `os` package give dcrd for free and std does
 //! not: the console control handler that holds a console close, logoff
 //! or shutdown until the daemon has shut down ([`install_console_handler`],
-//! [`shutdown_complete`]), and the adoption of an inherited
+//! [`shutdown_complete`]), the adoption of an inherited
 //! `--piperx`/`--pipetx` pipe handle ([`adopt_inherited_handle`], dcrd's
 //! `os.NewFile`), and the time zone settings Go's `time` package asks
 //! Windows for when it builds `time.Local` ([`time_zone_information`]).
