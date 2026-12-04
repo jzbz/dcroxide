@@ -2491,7 +2491,8 @@ impl BucketStats {
 pub struct RawStats {
     /// redb's page size, the unit every page count below is in.
     pub page_size: u64,
-    /// Pages the allocator holds, live or free.
+    /// Live (currently allocated) pages held by redb's allocator, excluding
+    /// free pages (`redb::DatabaseStats::allocated_pages`).
     pub allocated_pages: u64,
     /// Traversal depth to the deepest pair.
     pub tree_height: u32,
@@ -2569,7 +2570,7 @@ impl RawStats {
             .saturating_add(self.free_page_bytes())
     }
 
-    /// Total bytes the allocator holds.
+    /// Total bytes in live (currently allocated) pages, excluding free pages.
     pub fn allocated_bytes(&self) -> u64 {
         self.allocated_pages.saturating_mul(self.page_size)
     }
