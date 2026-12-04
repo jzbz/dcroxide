@@ -176,7 +176,17 @@ impl redb::StorageBackend for PowerLossBackend {
 
     fn set_len(&self, len: u64) -> Result<(), redb::BackendError> {
         self.admit()?;
-        Ok(self.file.lock().expect("file lock").set_len(len)?)
+        let mut file = self.file.lock().expect("file lock");
+        let cur_len = file.metadata()?.len();
+        if len < cur_len {
+            let cut = usize::try_from(cur_len.saturating_sub(len))
+                .map_err(|_| std::io::Error::other("truncated range exceeds addressable memory"))?;
+            let mut previous = vec![0u8; cut];
+            file.seek(SeekFrom::Start(len))?;
+            file.read_exact(&mut previous)?;
+            self.undo.lock().expect("undo lock").push((len, previous));
+        }
+        Ok(file.set_len(len)?)
     }
 
     fn sync_data(&self) -> Result<(), redb::BackendError> {
@@ -214,5 +224,54 @@ impl redb::StorageBackend for PowerLossBackend {
         }
         file.seek(SeekFrom::Start(offset))?;
         Ok(file.write_all(data)?)
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::PowerLossBackend;
+    use redb::StorageBackend;
+
+    #[test]
+    fn cut_power_restores_bytes_truncated_by_set_len() {
+        let path = std::env::temp_dir().join(format!(
+            "dcroxide-powerloss-set-len-{}.bin",
+            std::process::id()
+        ));
+        let _ = std::fs::remove_file(&path);
+        let backend = PowerLossBackend::create(&path, true);
+
+        let durable: Vec<u8> = (0u8..128)
+            .map(|i| i.wrapping_mul(7).wrapping_add(1))
+            .collect();
+        backend.write(0, &durable).expect("write durable data");
+        backend.sync_data().expect("sync durable data");
+
+        // Shrink unsynced, then cut power.
+        backend.set_len(32).expect("shrink");
+        backend.cut_power();
+
+        assert_eq!(backend.len().expect("len"), durable.len() as u64);
+        let mut got = vec![0u8; durable.len()];
+        backend.read(0, &mut got).expect("read after cut_power");
+        assert_eq!(
+            got, durable,
+            "truncated bytes must be restored, not zero-filled"
+        );
+
+        // Shrink, write past the shrunk end, then cut power.
+        backend.set_len(40).expect("shrink");
+        backend
+            .write(20, &[0xee; 30])
+            .expect("write across shrunk end");
+        backend.cut_power();
+
+        backend
+            .read(0, &mut got)
+            .expect("read after second cut_power");
+        assert_eq!(got, durable);
+
+        drop(backend);
+        let _ = std::fs::remove_file(&path);
     }
 }
