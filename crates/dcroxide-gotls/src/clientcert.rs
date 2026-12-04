@@ -1043,7 +1043,7 @@ impl CertFacts {
             return Some((facts, policies, identity, links));
         }
         let mut extensions = DerReader::new(DerReader::new(tbs.read()?.1).read_tag(0x30)?);
-        let mut seen: Vec<&[u8]> = Vec::new();
+        let mut seen: std::collections::HashSet<&[u8]> = std::collections::HashSet::new();
         while !extensions.is_empty() {
             let mut extension = DerReader::new(extensions.read_tag(0x30)?);
             // Go's `parseExtension`: an OID cryptobyte reads, a critical
@@ -1052,10 +1052,9 @@ impl CertFacts {
             // cryptobyte reads has one encoding, so comparing the bytes
             // compares the OIDs.
             let oid = extension.read_tag(0x06)?;
-            if !go_oid_ok(oid) || seen.contains(&oid) {
+            if !go_oid_ok(oid) || !seen.insert(oid) {
                 return None;
             }
-            seen.push(oid);
             let critical = if extension.peek_tag() == Some(0x01) {
                 match extension.read_tag(0x01)? {
                     [0x00] => false,
@@ -1179,15 +1178,12 @@ impl CertFacts {
                 // `parseCertificatePoliciesExtension`: each policy's
                 // identifier, its qualifiers unread, none twice.
                 let mut infos = DerReader::new(DerReader::new(value).read_tag(0x30)?);
+                let mut seen_policies: std::collections::HashSet<&[u8]> =
+                    std::collections::HashSet::new();
                 while !infos.is_empty() {
                     let mut info = DerReader::new(infos.read_tag(0x30)?);
                     let policy = info.read_tag(0x06)?;
-                    if policies
-                        .policies
-                        .iter()
-                        .any(|seen| seen.as_slice() == policy)
-                        || !go_new_oid_from_der(policy)
-                    {
+                    if !seen_policies.insert(policy) || !go_new_oid_from_der(policy) {
                         return None;
                     }
                     policies.policies.push(policy.to_vec());
@@ -10917,6 +10913,40 @@ mod tests {
                 rustls::Error::InvalidCertificate(rustls::CertificateError::ExpiredContext { .. })
             ),
             "{err:?}"
+        );
+    }
+
+    #[test]
+    fn many_policy_oids_parse_linearly_and_detect_duplicates() {
+        const POLICIES_OID: &[u8] = &[0x55, 0x1d, 32];
+        let key = dcroxide_certgen::gentool::generate_key("P-256").expect("key");
+        let mut policy_infos = Vec::new();
+        for i in 128u32..5_128 {
+            let mut oid = vec![0x2b, 0x06, 0x01, 0x04, 0x01];
+            oid.push(0x80 | ((i >> 7) as u8 & 0x7f));
+            oid.push((i & 0x7f) as u8);
+            policy_infos.extend_from_slice(&der_tlv(0x30, &der_tlv(0x06, &oid)));
+        }
+        let ext_ok = der_extension(POLICIES_OID, false, &der_tlv(0x30, &policy_infos));
+        let cert_ok = signed_p256_certificate(1, "client", &key, "client", &key, &[ext_ok]);
+
+        let started = std::time::Instant::now();
+        let parsed = CertFacts::parse_full(&cert_ok);
+        let elapsed = started.elapsed();
+        assert!(parsed.is_some(), "5000 unique policy OIDs must parse");
+        assert!(
+            elapsed < std::time::Duration::from_millis(80),
+            "parsing 5000 unique policy OIDs took {elapsed:?}, expected linear time (< 80ms)"
+        );
+
+        // Appending a duplicate of the first OID must still be rejected.
+        let dup_oid = vec![0x2b, 0x06, 0x01, 0x04, 0x01, 0x81, 0x00];
+        policy_infos.extend_from_slice(&der_tlv(0x30, &der_tlv(0x06, &dup_oid)));
+        let ext_dup = der_extension(POLICIES_OID, false, &der_tlv(0x30, &policy_infos));
+        let cert_dup = signed_p256_certificate(1, "client", &key, "client", &key, &[ext_dup]);
+        assert!(
+            CertFacts::parse_full(&cert_dup).is_none(),
+            "duplicate policy OID must be rejected"
         );
     }
 }
