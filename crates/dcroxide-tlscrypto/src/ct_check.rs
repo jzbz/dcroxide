@@ -899,7 +899,6 @@ mod tests {
     use curve25519_dalek::edwards::EdwardsPoint;
     use curve25519_dalek::montgomery::MontgomeryPoint;
     use dcroxide_testutil::ct::bit;
-    use ecdsa::signature::Verifier;
     use rustls::Error;
     use sha2::{Digest, Sha256, Sha384, Sha512};
 
@@ -1044,9 +1043,8 @@ mod tests {
 
     /// Whether `signature` of `message`, r and s at the field's length
     /// each as the timing hooks give it, verifies under the uncompressed
-    /// point `public` on the curve of `scheme`: in DER by the provider's
-    /// verifier for P-256 and P-384, and by the `p521` crate's for P-521,
-    /// which the provider does not verify.  The signature has exactly the
+    /// point `public` on the curve of `scheme`, in DER by the provider's
+    /// verifier for P-256, P-384, and P-521.  The signature has exactly the
     /// field's length twice, and the curve crate reads it as r and s.
     fn ecdsa_verifies(scheme: SignatureScheme, public: &[u8], signature: &[u8]) -> bool {
         match scheme {
@@ -1067,10 +1065,12 @@ mod tests {
                     .is_ok()
             }
             SignatureScheme::ECDSA_NISTP521_SHA512 => {
-                let key = p521::ecdsa::VerifyingKey::from_sec1_bytes(public).expect("a point");
-                let signature = p521::ecdsa::Signature::from_slice(signature)
-                    .expect("r and s at 66 bytes each");
-                key.verify(MESSAGE, &signature).is_ok()
+                let der = p521::ecdsa::Signature::from_slice(signature)
+                    .expect("r and s at 66 bytes each")
+                    .to_der();
+                verify::ECDSA_P521_SHA512
+                    .verify_signature(public, MESSAGE, der.as_bytes())
+                    .is_ok()
             }
             other => panic!("{other:?}"),
         }

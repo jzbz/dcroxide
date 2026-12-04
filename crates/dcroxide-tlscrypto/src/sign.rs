@@ -763,13 +763,12 @@ impl TryCryptoRng for Rnd<'_> {}
 /// The body of the `tlscrypto_key_parse` fuzz target, not part of the API:
 /// [`load_der`] on `der`, which must not panic and must agree with
 /// [`key_algorithm`].  A key it loads is of the type that names, signs
-/// `der` with that type's scheme, and, for the types this provider
-/// verifies, P-256, P-384, Ed25519 and ML-DSA's three, gives a signature
-/// the provider's own verifier takes under the key's public key; a key it
-/// refuses as RSA is RSA, and any other it refuses has no type, and is
-/// refused with Go's "tls: failed to parse private key: " and a cause of
-/// one line, or with one of the fixed texts for the X25519 and P-224 keys
-/// Go reads.
+/// `der` with that type's scheme, and gives a signature the provider's own
+/// verifier takes under the key's public key (P-256, P-384, P-521, Ed25519
+/// and ML-DSA's three); a key it refuses as RSA is RSA, and any other it
+/// refuses has no type, and is refused with Go's "tls: failed to parse
+/// private key: " and a cause of one line, or with one of the fixed texts
+/// for the X25519 and P-224 keys Go reads.
 /// Returns whether the key loaded.
 #[doc(hidden)]
 pub fn fuzz_key_parse(der: &[u8]) -> bool {
@@ -796,39 +795,29 @@ pub fn fuzz_key_parse(der: &[u8]) -> bool {
         }
         Err(other) => panic!("load_der refused with {other:?}"),
     };
-    let (scheme, verify, public_len): (_, Option<&dyn SignatureVerificationAlgorithm>, _) =
-        match algorithm {
-            Some(KeyAlgorithm::EcdsaP256) => (
-                SignatureScheme::ECDSA_NISTP256_SHA256,
-                Some(crate::verify::ECDSA_P256_SHA256),
-                65,
-            ),
-            Some(KeyAlgorithm::EcdsaP384) => (
-                SignatureScheme::ECDSA_NISTP384_SHA384,
-                Some(crate::verify::ECDSA_P384_SHA384),
-                97,
-            ),
-            Some(KeyAlgorithm::EcdsaP521) => (SignatureScheme::ECDSA_NISTP521_SHA512, None, 133),
-            Some(KeyAlgorithm::Ed25519) => {
-                (SignatureScheme::ED25519, Some(crate::verify::ED25519), 32)
-            }
-            Some(KeyAlgorithm::MlDsa44) => (
-                SignatureScheme::ML_DSA_44,
-                Some(crate::verify::ML_DSA_44),
-                1312,
-            ),
-            Some(KeyAlgorithm::MlDsa65) => (
-                SignatureScheme::ML_DSA_65,
-                Some(crate::verify::ML_DSA_65),
-                1952,
-            ),
-            Some(KeyAlgorithm::MlDsa87) => (
-                SignatureScheme::ML_DSA_87,
-                Some(crate::verify::ML_DSA_87),
-                2592,
-            ),
-            other => panic!("load_der loaded a key key_algorithm reads as {other:?}"),
-        };
+    let (scheme, verify, public_len): (_, &dyn SignatureVerificationAlgorithm, _) = match algorithm
+    {
+        Some(KeyAlgorithm::EcdsaP256) => (
+            SignatureScheme::ECDSA_NISTP256_SHA256,
+            crate::verify::ECDSA_P256_SHA256,
+            65,
+        ),
+        Some(KeyAlgorithm::EcdsaP384) => (
+            SignatureScheme::ECDSA_NISTP384_SHA384,
+            crate::verify::ECDSA_P384_SHA384,
+            97,
+        ),
+        Some(KeyAlgorithm::EcdsaP521) => (
+            SignatureScheme::ECDSA_NISTP521_SHA512,
+            crate::verify::ECDSA_P521_SHA512,
+            133,
+        ),
+        Some(KeyAlgorithm::Ed25519) => (SignatureScheme::ED25519, crate::verify::ED25519, 32),
+        Some(KeyAlgorithm::MlDsa44) => (SignatureScheme::ML_DSA_44, crate::verify::ML_DSA_44, 1312),
+        Some(KeyAlgorithm::MlDsa65) => (SignatureScheme::ML_DSA_65, crate::verify::ML_DSA_65, 1952),
+        Some(KeyAlgorithm::MlDsa87) => (SignatureScheme::ML_DSA_87, crate::verify::ML_DSA_87, 2592),
+        other => panic!("load_der loaded a key key_algorithm reads as {other:?}"),
+    };
     let signature = key
         .choose_scheme(&[scheme])
         .expect("the key's own scheme")
@@ -843,12 +832,10 @@ pub fn fuzz_key_parse(der: &[u8]) -> bool {
         .checked_sub(public_len)
         .and_then(|start| spki.get(start..))
         .expect("a SubjectPublicKeyInfo longer than its key");
-    if let Some(verify) = verify {
-        assert!(
-            verify.verify_signature(public, der, &signature).is_ok(),
-            "{scheme:?}: the key's own signature"
-        );
-    }
+    assert!(
+        verify.verify_signature(public, der, &signature).is_ok(),
+        "{scheme:?}: the key's own signature"
+    );
     true
 }
 
@@ -1652,7 +1639,7 @@ mod tests {
 
     /// The fuzz target's body loads and signs with each key type, ML-DSA's
     /// three among them, its signature verified by the provider's own
-    /// verifier but for P-521's,
+    /// verifier,
     /// refuses an RSA key as RSA, and over every truncation of each key, a
     /// bit flipped in every byte, and inputs from a fixed generator, never
     /// panics.
