@@ -79,6 +79,27 @@ struct TreapNode {
     right: Option<Arc<TreapNode>>,
 }
 
+impl Drop for TreapNode {
+    fn drop(&mut self) {
+        if self.left.is_none() && self.right.is_none() {
+            return;
+        }
+        let mut stack = Vec::new();
+        for child in [self.left.take(), self.right.take()].into_iter().flatten() {
+            if let Some(node) = Arc::into_inner(child) {
+                stack.push(node);
+            }
+        }
+        while let Some(mut node) = stack.pop() {
+            for child in [node.left.take(), node.right.take()].into_iter().flatten() {
+                if let Some(inner) = Arc::into_inner(child) {
+                    stack.push(inner);
+                }
+            }
+        }
+    }
+}
+
 fn subtree_size(node: &Option<Arc<TreapNode>>) -> u32 {
     node.as_ref().map_or(0, |n| n.size)
 }
@@ -813,12 +834,9 @@ impl Immutable {
         }
         // The removed node's own allocation goes with it when this
         // version held it alone; its subtrees move out as they are.
-        let removed = slot.take().expect("the node the descent found");
-        let TreapNode {
-            value, left, right, ..
-        } = Arc::unwrap_or_clone(removed);
-
-        let (mut left, mut right) = (left, right);
+        let mut removed = Arc::unwrap_or_clone(slot.take().expect("the node the descent found"));
+        let value = removed.value;
+        let (mut left, mut right) = (removed.left.take(), removed.right.take());
         #[allow(
             clippy::arithmetic_side_effects,
             reason = "the merged sizes sum disjoint subtrees of the removed node, so each is at \
@@ -937,18 +955,25 @@ impl Immutable {
     /// Whether every node satisfies the min-heap priority invariant;
     /// a test aid mirroring the `isHeap` helper in dcrd's treap tests.
     pub fn heap_invariant_ok(&self) -> bool {
-        fn is_heap(node: &TreapNode) -> bool {
-            let left_ok = node
-                .left
-                .as_deref()
-                .is_none_or(|l| l.priority >= node.priority && is_heap(l));
-            let right_ok = node
-                .right
-                .as_deref()
-                .is_none_or(|r| r.priority >= node.priority && is_heap(r));
-            left_ok && right_ok
+        let mut stack: Vec<&TreapNode> = Vec::new();
+        if let Some(root) = self.root.as_deref() {
+            stack.push(root);
         }
-        self.root.as_deref().is_none_or(is_heap)
+        while let Some(node) = stack.pop() {
+            if let Some(l) = node.left.as_deref() {
+                if l.priority < node.priority {
+                    return false;
+                }
+                stack.push(l);
+            }
+            if let Some(r) = node.right.as_deref() {
+                if r.priority < node.priority {
+                    return false;
+                }
+                stack.push(r);
+            }
+        }
+        true
     }
 
     /// The winning ticket keys for the given sorted-or-not indexes and
@@ -2111,5 +2136,23 @@ mod tests {
         for version in &made {
             assert_indexes_match(version, "the root removed");
         }
+    }
+
+    #[test]
+    fn dropping_deep_spine_does_not_overflow_stack() {
+        let handle = std::thread::Builder::new()
+            .stack_size(256 * 1024)
+            .spawn(|| {
+                let mut treap = Immutable::new();
+                for i in (1u32..=20_000).rev() {
+                    treap.put_new_in_place(counter_key(i), Value::new(i));
+                }
+                assert!(treap.heap_invariant_ok());
+                drop(treap);
+            })
+            .expect("spawn thread");
+        handle
+            .join()
+            .expect("deep spine drop must not overflow stack");
     }
 }
