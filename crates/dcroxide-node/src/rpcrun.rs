@@ -3519,6 +3519,7 @@ fn accept_loop(
                                 max_clients,
                                 &num_clients,
                                 &stop,
+                                deadline,
                                 watchdog,
                                 peer,
                                 slot,
@@ -3554,6 +3555,7 @@ fn accept_loop(
                                 max_clients,
                                 &num_clients,
                                 &stop,
+                                deadline,
                                 watchdog,
                                 peer,
                                 slot,
@@ -6017,6 +6019,10 @@ fn serve_rpc_connection<S: Read + Write + SocketTimeout + Send>(
     max_clients: usize,
     num_clients: &Arc<AtomicI32>,
     shutdown: &Arc<AtomicBool>,
+    // Accept-time absolute deadline shared with the TLS handshake and
+    // `watchdog` (dcrd's HTTP `ReadTimeout`), applied per read so a
+    // byte-dribbling client cannot stretch the pre-request window past it.
+    deadline: Instant,
     watchdog: HandshakeWatchdog,
     peer: SocketAddr,
     slot: PreAuthSlot,
@@ -6025,11 +6031,6 @@ fn serve_rpc_connection<S: Read + Write + SocketTimeout + Send>(
     // `try_clone`) degrades to shutdown-only cancellation.
     cancel_sock: Option<TcpStream>,
 ) {
-    // The absolute deadline for the whole handshake (dcrd's HTTP
-    // `ReadTimeout`), applied per read so a byte-dribbling client cannot
-    // hold the connection open past it.
-    let now = Instant::now();
-    let deadline = now.checked_add(RPC_AUTH_TIMEOUT).unwrap_or(now);
     let head = match read_http_head(&mut stream, deadline) {
         Ok(head) => {
             // This connection is no longer a stalled arrival, so the
