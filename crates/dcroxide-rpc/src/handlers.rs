@@ -3567,13 +3567,10 @@ pub fn handle_tx_fee_info<C: RpcChain>(
 /// feeds the boolean result.
 fn verify_chain<C: RpcChain>(server: &Server<C>, level: i64, depth: i64) -> Result<(), ()> {
     let best = server.cfg.chain.best_snapshot();
-    let mut finish_height = best.height - depth;
-    if finish_height < 0 {
-        finish_height = 0;
-    }
+    let finish_height = best.height.saturating_sub(depth).max(0);
     crate::log::info(&format!(
         "Verifying chain for {} blocks at level {level}",
-        best.height - finish_height
+        best.height.saturating_sub(finish_height).max(0)
     ));
 
     let mut height = best.height;

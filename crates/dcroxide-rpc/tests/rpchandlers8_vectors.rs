@@ -443,3 +443,74 @@ fn fee_and_node_info_handler_slice_matches_dcrd() {
     }
     assert_eq!(cases, 39, "unexpected case count");
 }
+
+#[test]
+fn verify_chain_extreme_negative_depth_does_not_overflow() {
+    let params = mainnet_params();
+    let block: MsgBlock = VECTORS
+        .lines()
+        .find_map(|line| {
+            let f: Vec<&str> = line.split('|').collect();
+            (f[0] == "blk").then(|| {
+                let (blk, _) = MsgBlock::from_bytes(&unhex(f[1])).unwrap();
+                blk
+            })
+        })
+        .expect("block fixture");
+    let chain = MockChain8 {
+        header: block.header,
+        block,
+        best_height: 10,
+        block_by_height: Ok(()),
+        height_range: Ok(()),
+        header_by_height: Ok(()),
+        header_by_hash: Ok(()),
+        utxo: Ok(None),
+        auto_rev: Ok(false),
+    };
+    let server = Server::new(Config {
+        chain,
+        chain_params: params.clone(),
+        subsidy_cache: std::sync::Mutex::new(SubsidyCache::new(params)),
+        min_relay_tx_fee: 10000,
+        max_protocol_version: ADDR_V2_VERSION,
+        sync_mgr: Box::new(()),
+        conn_mgr: Box::new(MockConnMgr8),
+        client_cert_auth: false,
+        tx_mempooler: Box::new(MockMempool8 { descs: Vec::new() }),
+        clock: Box::new(()),
+        interfaces: Box::new(NoInterfaces),
+        rand_u64: Box::new(|| 0),
+        tx_indexer: None,
+        db: Box::new(()),
+        filterer_v2: Box::new(()),
+        exists_addresser: None,
+        log_manager: Box::new(()),
+        fee_estimator: Box::new(()),
+        block_templater: None,
+        sanity_checker: Box::new(MockSanity8 { err: None }),
+        time_source: Box::new(MockTime8 { nanos: 0 }),
+        proxy: String::new(),
+        test_net: false,
+        runtime_version: String::new(),
+        cpu_miner: Box::new(()),
+        mix_pooler: Box::new(()),
+        profiler_mgr: Box::new(()),
+        addr_manager: Box::new(()),
+        mining_addrs: Vec::new(),
+        user_agent_version: String::new(),
+        net_info: Vec::new(),
+        services: 0,
+        request_shutdown: Box::new(|| {}),
+        allow_unsynced_mining: false,
+        rpc_user: String::new(),
+        rpc_pass: String::new(),
+        rpc_limit_user: String::new(),
+        rpc_limit_pass: String::new(),
+    });
+    for depth in [i64::MIN, i64::MIN + 1, -100, i64::MAX] {
+        let cmd = GoValue::Struct(vec![GoValue::Int(0), GoValue::Int(depth)]);
+        let got = handlers::handle_verify_chain(&server, &cmd).expect("verifychain should succeed");
+        assert_eq!(got, GoValue::Bool(true), "depth {depth}");
+    }
+}
