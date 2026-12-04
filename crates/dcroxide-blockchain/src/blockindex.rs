@@ -893,7 +893,7 @@ impl BlockIndex {
             reason = "node heights come from the u32 header height (new_node is the only constructor), so height - 12 >= -12"
         )]
         let height = store.node(best_node).height - CACHED_TIPS_PRUNE_DEPTH;
-        if height <= 0 {
+        if height <= self.cached_tips_start {
             return;
         }
         self.cached_tips
@@ -1273,5 +1273,51 @@ mod tests {
             let bits = rng.next_u64() as u32;
             assert_eq!(calc_work_uint256(bits), big_work(bits), "bits {bits:#010x}");
         }
+    }
+
+    #[test]
+    fn prune_cached_tips_does_not_lose_evicted_tips_after_height_drop() {
+        let mut store = NodeStore::new();
+        let mut index = BlockIndex::new();
+
+        let make_header = |height: u32, prev: Hash, nonce: u32| BlockHeader {
+            height,
+            prev_block: prev,
+            nonce,
+            bits: 0x207fffff,
+            ..BlockHeader::from_bytes(&[0u8; 180]).expect("zero header").0
+        };
+
+        let mut prev_id: Option<NodeId> = None;
+        let mut prev_hash = Hash::ZERO;
+        let mut nodes = Vec::new();
+        for h in 0u32..=30 {
+            let hdr = make_header(h, prev_hash, 1);
+            let id = store.new_node(&hdr, prev_id);
+            index.add_node(&store, id);
+            prev_hash = store.node(id).hash;
+            prev_id = Some(id);
+            nodes.push(id);
+        }
+
+        // Add a side-chain tip at height 16 branching off height 15.
+        let side_hdr = make_header(16, store.node(nodes[15]).hash, 2);
+        let side_tip = store.new_node(&side_hdr, Some(nodes[15]));
+        index.add_node(&store, side_tip);
+
+        // Prune relative to height 30 (cached_tips_start becomes 18, evicting side_tip at 16).
+        index.prune_cached_tips(&store, nodes[30]);
+        // Now prune relative to a lower height (e.g., after invalidation/reorg to height 25).
+        index.prune_cached_tips(&store, nodes[25]);
+
+        let mut seen = Vec::new();
+        let _ = index.for_each_chain_tip_after_height::<()>(&store, nodes[14], |tip| {
+            seen.push(tip);
+            Ok(())
+        });
+        assert!(
+            seen.contains(&side_tip),
+            "side tip at height 16 must still be visited after prune at lower best height"
+        );
     }
 }
