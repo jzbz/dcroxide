@@ -3075,10 +3075,10 @@ closing it would cost.
   one whose domain holds `@` among them since Go 1.27
   (`crypto/x509/verify.go:394-401`). Go's remaining parse checks are not
   ported: the serial number, the subject and issuer names, the other names in
-  those two extensions, the public key, an ML-DSA key's parameters and length
-  aside, and the contents of other extensions. A certificate malformed only
-  there stays in the pool where dcrd skips it, and only the operator can place
-  one there. Of the subject and issuer names, Go 1.27 reads an attribute value
+  those two extensions, and the contents of other extensions (public key parse
+  checks are ported via `go_public_key_refusal`, described below). A
+  certificate malformed only there stays in the pool where dcrd skips it, and
+  only the operator can place one there. Of the subject and issuer names, Go 1.27 reads an attribute value
   of any ASN.1 type (`readASN1Any`, `crypto/x509/parser.go:142-204`,
   `:229-233`), where Go 1.26 refused one that was not a string, so an
   attribute value Go refuses is now a malformed one: a string
