@@ -2371,13 +2371,20 @@ fn load_config_impl(
                 ));
             }
         };
-        cfg.proxy = normalize_addresses(
+        let Some(normalized) = normalize_addresses(
             &[host],
             &port,
             NORMALIZE_INTERFACE_FIRST_ADDR,
             &env.interface_by_name,
-        )[0]
-        .clone();
+        )
+        .into_iter()
+        .next() else {
+            return Err(format!(
+                "{func_name}: proxy address '{}' is invalid: interface has no addresses",
+                cfg.proxy
+            ));
+        };
+        cfg.proxy = normalized;
 
         if cfg.tor_isolation && (!cfg.proxy_user.is_empty() || !cfg.proxy_pass.is_empty()) {
             notices("Tor isolation set -- overriding specified proxy user credentials");
@@ -2401,13 +2408,20 @@ fn load_config_impl(
                 ));
             }
         };
-        cfg.onion_proxy = normalize_addresses(
+        let Some(normalized) = normalize_addresses(
             &[host],
             &port,
             NORMALIZE_INTERFACE_FIRST_ADDR,
             &env.interface_by_name,
-        )[0]
-        .clone();
+        )
+        .into_iter()
+        .next() else {
+            return Err(format!(
+                "{func_name}: Onion proxy address '{}' is invalid: interface has no addresses",
+                cfg.onion_proxy
+            ));
+        };
+        cfg.onion_proxy = normalized;
 
         if cfg.tor_isolation
             && (!cfg.onion_proxy_user.is_empty() || !cfg.onion_proxy_pass.is_empty())
@@ -2539,5 +2553,49 @@ mod tests {
         // The 16-byte mapped form still does.
         mapped[15] = 1;
         assert!(mapped_net.contains(&mapped));
+    }
+
+    #[test]
+    fn proxy_and_onion_on_empty_interface_return_error_instead_of_panicking() {
+        use super::{ConfigEnv, IfaceAddrs, load_config_from_argv};
+        let dir = tempfile::tempdir().expect("tempdir");
+        let home = dir.path().to_string_lossy().into_owned();
+        let env = ConfigEnv {
+            default_home_dir: home.clone(),
+            lookup_localhost: Box::new(|| Ok(vec!["127.0.0.1".to_string()])),
+            interface_by_name: Box::new(|name| {
+                (name == "empty0").then(|| IfaceAddrs {
+                    index: 1,
+                    addrs: Vec::new(),
+                })
+            }),
+            getenv: Box::new(|_| None),
+            user_home: Box::new(move |_| Some(home.clone())),
+            rand_bytes: Box::new(|buf| buf.fill(0x42)),
+        };
+
+        let proxy_args = vec![
+            "--configfile=/nonexistent/dcrd.conf".to_string(),
+            "--proxy=empty0:9050".to_string(),
+        ];
+        let err = load_config_from_argv(&proxy_args, &env)
+            .err()
+            .expect("proxy on addressless interface must return an error");
+        assert!(
+            err.contains("proxy address 'empty0:9050' is invalid"),
+            "unexpected proxy error: {err}"
+        );
+
+        let onion_args = vec![
+            "--configfile=/nonexistent/dcrd.conf".to_string(),
+            "--onion=empty0:9050".to_string(),
+        ];
+        let err = load_config_from_argv(&onion_args, &env)
+            .err()
+            .expect("onion proxy on addressless interface must return an error");
+        assert!(
+            err.contains("Onion proxy address 'empty0:9050' is invalid"),
+            "unexpected onion error: {err}"
+        );
     }
 }
