@@ -196,10 +196,9 @@ fn real_main() -> ExitCode {
                 Err(e) => Err(e.to_string()),
             }
         }),
-        // Network interface enumeration is not yet wired, so
-        // interface-name listeners do not expand; IP listeners are
-        // unaffected.
-        interface_by_name: Box::new(|_name| None),
+        // Resolve interface names via route netlink on Linux (and return
+        // `None` on platforms without safe interface enumeration).
+        interface_by_name: Box::new(dcroxide_node::rpcrun::system_interface_by_name),
         getenv: Box::new(getenv),
         user_home: Box::new(|name| {
             if name.is_empty() {
