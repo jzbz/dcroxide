@@ -2302,6 +2302,9 @@ mod tests {
 
         let mined_on_parents = Arc::new(Mutex::new(HashMap::new()));
         let quit = Arc::new(AtomicBool::new(false));
+        // Held across the solver's first solution so that solution's
+        // submit (and only that one) runs after the cancel below.
+        let submit_gate = Arc::clone(&sync_manager);
         let shared = SolveShared {
             current: generator.current_handle(),
             subscribers: generator.subscribers_handle(),
@@ -2331,6 +2334,7 @@ mod tests {
         let cancel = Arc::new(AtomicBool::new(false));
         let worker_cancel = Arc::new(AtomicBool::new(false));
         let stats = Arc::new(SpeedStats::default());
+        let gate = submit_gate.lock().expect("sync manager");
         let handle = thread::spawn({
             let cancel = Arc::clone(&cancel);
             let worker_cancel = Arc::clone(&worker_cancel);
@@ -2347,18 +2351,23 @@ mod tests {
             }
         });
 
-        // Give the solver enough time to find and fail-submit multiple blocks.
-        let deadline = Instant::now() + Duration::from_secs(2);
-        while stats.total_hashes.load(Ordering::Relaxed) < 10 && Instant::now() < deadline {
-            thread::sleep(Duration::from_millis(5));
+        // A solve at the proof-of-work limit takes a hash or so and folds it
+        // into the stats when it finds the solution.  The solver then blocks
+        // submitting it, on the sync manager held above; cancel while it
+        // waits and release it, so exactly one solution is submitted (and
+        // refused, logging one error line) before the solver stops.
+        let deadline = Instant::now() + Duration::from_secs(5);
+        while stats.total_hashes.load(Ordering::Relaxed) == 0 && Instant::now() < deadline {
+            thread::sleep(Duration::from_millis(1));
         }
-        thread::sleep(Duration::from_millis(10));
+        thread::sleep(Duration::from_millis(50));
         cancel.store(true, Ordering::Release);
+        drop(gate);
         handle.join().expect("solver thread panicked");
 
         assert!(
             stats.total_hashes.load(Ordering::Relaxed) > 0,
-            "solver did not run"
+            "solver did not find a solution"
         );
         assert!(
             mined_on_parents.lock().expect("lock").is_empty(),

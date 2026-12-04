@@ -705,8 +705,11 @@ fn on_peer_disconnected_large_sweep_avoids_quadratic_probe() {
         "lowest-id holder peer 50 must receive txs[10]"
     );
     assert!(queued_to(&actions, 75).is_empty());
+    // About 50ms in a debug build on a desktop, against about 1.7s for
+    // the per-item probe this replaced, so 600ms leaves slow CI runners
+    // room while still catching the quadratic version.
     assert!(
-        elapsed < std::time::Duration::from_millis(120),
-        "on_peer_disconnected with {cap} requested txns and 99 peers took {elapsed:?}, expected < 120ms"
+        elapsed < std::time::Duration::from_millis(600),
+        "on_peer_disconnected with {cap} requested txns and 99 peers took {elapsed:?}, expected < 600ms"
     );
 }

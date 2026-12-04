@@ -10930,13 +10930,20 @@ mod tests {
         let ext_ok = der_extension(POLICIES_OID, false, &der_tlv(0x30, &policy_infos));
         let cert_ok = signed_p256_certificate(1, "client", &key, "client", &key, &[ext_ok]);
 
-        let started = std::time::Instant::now();
-        let parsed = CertFacts::parse_full(&cert_ok);
-        let elapsed = started.elapsed();
-        assert!(parsed.is_some(), "5000 unique policy OIDs must parse");
+        // The fastest of three parses, so one preempted run does not decide.
+        // The linear check takes about 3ms in a debug build on a desktop and
+        // the quadratic scans it replaced about 90ms, so 50ms leaves slow CI
+        // runners room while still catching the quadratic version.
+        let mut elapsed = std::time::Duration::MAX;
+        for _ in 0..3 {
+            let started = std::time::Instant::now();
+            let parsed = CertFacts::parse_full(&cert_ok);
+            elapsed = elapsed.min(started.elapsed());
+            assert!(parsed.is_some(), "5000 unique policy OIDs must parse");
+        }
         assert!(
-            elapsed < std::time::Duration::from_millis(80),
-            "parsing 5000 unique policy OIDs took {elapsed:?}, expected linear time (< 80ms)"
+            elapsed < std::time::Duration::from_millis(50),
+            "parsing 5000 unique policy OIDs took {elapsed:?}, expected linear time (< 50ms)"
         );
 
         // Appending a duplicate of the first OID must still be rejected.
