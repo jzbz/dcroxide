@@ -314,3 +314,127 @@ fn a_missing_toolchain_fails_when_fault_injection_is_required() {
     );
     let _ = fs::remove_dir(&empty);
 }
+
+#[test]
+fn pwritev_on_untracked_fd_with_null_iov_and_multithreaded_io_succeed() {
+    if std::env::var_os(DRIVER).is_some() {
+        return;
+    }
+    if !available("cc") {
+        skip("needs cc");
+        return;
+    }
+
+    let work = Path::new(env!("CARGO_TARGET_TMPDIR"))
+        .join(format!("review_powerloss_shim-mt-{}", std::process::id()));
+    let _ = fs::remove_dir_all(&work);
+    let store = work.join("store");
+    fs::create_dir_all(&store).expect("store dir");
+    let lib = work.join("libpowerloss.so");
+    let log = work.join("undo.log");
+
+    let shim = repo_root().join("tools/powerloss/shim.c");
+    let built = Command::new("cc")
+        .args(["-shared", "-O2", "-Wall", "-Wextra", "-fPIC", "-o"])
+        .arg(&lib)
+        .arg(&shim)
+        .arg("-ldl")
+        .output()
+        .expect("run cc on shim");
+    assert!(
+        built.status.success(),
+        "building {}: {}",
+        shim.display(),
+        String::from_utf8_lossy(&built.stderr)
+    );
+
+    let probe_src = work.join("probe.c");
+    let probe_bin = work.join("probe");
+    fs::write(
+        &probe_src,
+        r#"#define _GNU_SOURCE
+#include <errno.h>
+#include <fcntl.h>
+#include <pthread.h>
+#include <stdio.h>
+#include <stdlib.h>
+#include <string.h>
+#include <sys/uio.h>
+#include <unistd.h>
+
+static const char *dir;
+
+static void *worker(void *arg) {
+    int id = *(int *)arg;
+    char path[512];
+    snprintf(path, sizeof path, "%s/t%d.bin", dir, id);
+    for (int i = 0; i < 64; i++) {
+        int fd = open(path, O_RDWR | O_CREAT, 0644);
+        if (fd < 0) return (void *)1;
+        char buf[32];
+        memset(buf, (char)(id + i), sizeof buf);
+        if (pwrite(fd, buf, sizeof buf, 0) != (ssize_t)sizeof buf) {
+            close(fd);
+            return (void *)2;
+        }
+        fsync(fd);
+        close(fd);
+    }
+    return NULL;
+}
+
+int main(int argc, char **argv) {
+    if (argc < 2) return 10;
+    dir = argv[1];
+    // Untracked fd with NULL iov must forward to libc instead of crashing in the shim.
+    errno = 0;
+    ssize_t rc = pwritev(-1, NULL, 1, 0);
+    if (rc != -1 || (errno != EBADF && errno != EFAULT)) {
+        fprintf(stderr, "unexpected pwritev rc=%zd errno=%d\n", rc, errno);
+        return 11;
+    }
+    pthread_t th[4];
+    int ids[4] = {0, 1, 2, 3};
+    for (int i = 0; i < 4; i++) {
+        if (pthread_create(&th[i], NULL, worker, &ids[i]) != 0) return 12;
+    }
+    for (int i = 0; i < 4; i++) {
+        void *ret = NULL;
+        pthread_join(th[i], &ret);
+        if (ret != NULL) return 13;
+    }
+    return 0;
+}
+"#,
+    )
+    .expect("write probe.c");
+
+    let built_probe = Command::new("cc")
+        .args(["-O2", "-Wall", "-Wextra", "-o"])
+        .arg(&probe_bin)
+        .arg(&probe_src)
+        .arg("-lpthread")
+        .output()
+        .expect("run cc on probe");
+    assert!(
+        built_probe.status.success(),
+        "building probe: {}",
+        String::from_utf8_lossy(&built_probe.stderr)
+    );
+
+    let out = Command::new(&probe_bin)
+        .arg(&store)
+        .env("LD_PRELOAD", &lib)
+        .env("POWERLOSS_DIR", &store)
+        .env("POWERLOSS_LOG", &log)
+        .output()
+        .expect("run probe under shim");
+    assert!(
+        out.status.success(),
+        "probe under shim failed (status {:?}): {}{}",
+        out.status,
+        String::from_utf8_lossy(&out.stdout),
+        String::from_utf8_lossy(&out.stderr)
+    );
+    let _ = fs::remove_dir_all(&work);
+}

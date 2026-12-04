@@ -76,6 +76,7 @@
 #include <errno.h>
 #include <fcntl.h>
 #include <limits.h>
+#include <pthread.h>
 #include <stdarg.h>
 #include <stdint.h>
 #include <stdio.h>
@@ -107,6 +108,8 @@ static int (*real_fallocate64)(int, int, off64_t, off64_t);
 static int (*real_close)(int);
 
 // Path per tracked fd; NULL means "not tracked".
+// Guarded together with fail_seen and failed_so_far by state_lock.
+static pthread_mutex_t state_lock = PTHREAD_MUTEX_INITIALIZER;
 static char *fd_path[MAXFD];
 static int log_fd = -1;
 static char track_dir[PATH_MAX];
@@ -123,11 +126,9 @@ static long fail_count = -1; // how many writes to fail; -1 = all of them
 static long fail_seen;
 static long failed_so_far;
 static __thread int in_shim; // re-entrancy guard: our own IO must not recurse
+static pthread_once_t init_control = PTHREAD_ONCE_INIT;
 
-static void init(void) {
-    static int done;
-    if (done) return;
-    done = 1;
+static void do_init(void) {
     real_open = dlsym(RTLD_NEXT, "open");
     real_open64 = dlsym(RTLD_NEXT, "open64");
     real_openat = dlsym(RTLD_NEXT, "openat");
@@ -149,7 +150,11 @@ static void init(void) {
     const char *d = getenv("POWERLOSS_DIR");
     const char *l = getenv("POWERLOSS_LOG");
     if (d) { snprintf(track_dir, sizeof track_dir, "%s", d); track_len = strlen(track_dir); }
-    if (l) log_fd = real_open64(l, O_WRONLY | O_CREAT | O_TRUNC, 0644);
+    if (l) {
+        in_shim = 1;
+        log_fd = real_open64(l, O_WRONLY | O_CREAT | O_TRUNC | O_APPEND, 0644);
+        in_shim = 0;
+    }
     const char *fm = getenv("POWERLOSS_FAIL_MATCH");
     const char *fa = getenv("POWERLOSS_FAIL_AFTER");
     if (fm) { snprintf(fail_match, sizeof fail_match, "%s", fm); fail_match_len = strlen(fail_match); }
@@ -158,25 +163,60 @@ static void init(void) {
     if (fc) fail_count = atol(fc);
 }
 
+static __attribute__((constructor)) void init(void) {
+    pthread_once(&init_control, do_init);
+}
+
 static int tracked(const char *path) {
     return track_len && path && strncmp(path, track_dir, track_len) == 0;
+}
+
+static int is_fd_tracked(int fd) {
+    if (fd < 0 || fd >= MAXFD) return 0;
+    pthread_mutex_lock(&state_lock);
+    int ok = fd_path[fd] != NULL;
+    pthread_mutex_unlock(&state_lock);
+    return ok;
+}
+
+static int copy_fd_path(int fd, char *out, size_t cap) {
+    if (fd < 0 || fd >= MAXFD) return 0;
+    pthread_mutex_lock(&state_lock);
+    const char *p = fd_path[fd];
+    int ok = 0;
+    if (p) {
+        size_t len = strlen(p);
+        if (len < cap) {
+            memcpy(out, p, len + 1);
+            ok = 1;
+        }
+    }
+    pthread_mutex_unlock(&state_lock);
+    return ok;
 }
 
 // Should this write be failed? Counts matching writes first, so the target
 // gets a working store before the fault lands mid-stream.
 static int should_fail(int fd) {
     if (fail_after < 0 || !fail_match_len) return 0;
-    if (fd < 0 || fd >= MAXFD || !fd_path[fd]) return 0;
-    if (!strstr(fd_path[fd], fail_match)) return 0;
-    if (fail_seen++ < fail_after) return 0;
-    // A TRANSIENT fault is the interesting one: fjall #308 is about a
-    // journal write failing and writes then RESUMING, so a later commit
-    // lands after an unterminated record and still reports success. A
-    // permanent fault only shows that every subsequent commit errors,
-    // which is the engine behaving correctly and not the bug.
-    if (fail_count >= 0 && failed_so_far >= fail_count) return 0;
-    failed_so_far++;
-    return 1;
+    if (fd < 0 || fd >= MAXFD) return 0;
+    pthread_mutex_lock(&state_lock);
+    int fail = 0;
+    if (fd_path[fd] && strstr(fd_path[fd], fail_match)) {
+        if (fail_seen++ >= fail_after) {
+            // A TRANSIENT fault is the interesting one: fjall #308 is about a
+            // journal write failing and writes then RESUMING, so a later commit
+            // lands after an unterminated record and still reports success. A
+            // permanent fault only shows that every subsequent commit errors,
+            // which is the engine behaving correctly and not the bug.
+            if (fail_count < 0 || failed_so_far < fail_count) {
+                failed_so_far++;
+                fail = 1;
+            }
+        }
+    }
+    pthread_mutex_unlock(&state_lock);
+    return fail;
 }
 
 // Record layout: [type u8][pathlen u16][path][off u64][len u32][prevlen u64][data]
@@ -209,10 +249,10 @@ static void emit(char type, const char *path, uint64_t off, const void *data,
 // bytes and then the length, which undoes a shrink as well as a write
 // provided the bytes the shrink cut off were saved here first.
 static void save_range(char type, int fd, uint64_t off, uint64_t len) {
-    if (fd < 0 || fd >= MAXFD || !fd_path[fd]) return;
+    static __thread char path[PATH_MAX];
+    if (!copy_fd_path(fd, path, sizeof path)) return;
     struct stat st;
     if (fstat(fd, &st) != 0) return;
-    const char *path = fd_path[fd];
     uint64_t prevlen = (uint64_t)st.st_size;
     size_t pl = strlen(path);
     if (REC_HDR + pl >= REC_MAX) return;
@@ -252,6 +292,7 @@ static void save_before(int fd, uint64_t off, size_t len) {
 }
 
 static size_t iov_total(const struct iovec *iov, int cnt) {
+    if (!iov || cnt <= 0) return 0;
     size_t n = 0;
     for (int i = 0; i < cnt; i++) n += iov[i].iov_len;
     return n;
@@ -275,8 +316,12 @@ static int creates(const char *path, int flags) {
 
 static void note_open(int fd, const char *path, int created) {
     if (fd < 0 || fd >= MAXFD || !tracked(path)) return;
-    free(fd_path[fd]);
-    fd_path[fd] = strdup(path);
+    char *dup = strdup(path);
+    pthread_mutex_lock(&state_lock);
+    char *prev = fd_path[fd];
+    fd_path[fd] = dup;
+    pthread_mutex_unlock(&state_lock);
+    free(prev);
     if (created) emit('C', path, 0, NULL, 0, 0);
 }
 
@@ -313,7 +358,7 @@ int openat(int dirfd, const char *path, int flags, ...) {
 
 ssize_t write(int fd, const void *buf, size_t n) {
     init();
-    if (!in_shim && fd < MAXFD && fd >= 0 && fd_path[fd]) {
+    if (!in_shim && is_fd_tracked(fd)) {
         in_shim = 1;
         off_t cur = lseek(fd, 0, SEEK_CUR);
         if (cur >= 0) save_before(fd, (uint64_t)cur, n);
@@ -339,7 +384,7 @@ ssize_t pwrite64(int fd, const void *buf, size_t n, off64_t off) {
 
 ssize_t writev(int fd, const struct iovec *iov, int cnt) {
     init();
-    if (!in_shim && fd < MAXFD && fd >= 0 && fd_path[fd]) {
+    if (!in_shim && is_fd_tracked(fd)) {
         in_shim = 1;
         off_t cur = lseek(fd, 0, SEEK_CUR);
         if (cur >= 0) save_before(fd, (uint64_t)cur, iov_total(iov, cnt));
@@ -351,28 +396,44 @@ ssize_t writev(int fd, const struct iovec *iov, int cnt) {
 
 ssize_t pwritev(int fd, const struct iovec *iov, int cnt, off_t off) {
     init();
-    if (!in_shim) { in_shim = 1; save_before(fd, (uint64_t)off, iov_total(iov, cnt)); in_shim = 0; }
+    if (!in_shim && is_fd_tracked(fd)) {
+        in_shim = 1;
+        save_before(fd, (uint64_t)off, iov_total(iov, cnt));
+        in_shim = 0;
+    }
     if (should_fail(fd)) { errno = EIO; return -1; }
     return real_pwritev(fd, iov, cnt, off);
 }
 
 ssize_t pwritev64(int fd, const struct iovec *iov, int cnt, off64_t off) {
     init();
-    if (!in_shim) { in_shim = 1; save_before(fd, (uint64_t)off, iov_total(iov, cnt)); in_shim = 0; }
+    if (!in_shim && is_fd_tracked(fd)) {
+        in_shim = 1;
+        save_before(fd, (uint64_t)off, iov_total(iov, cnt));
+        in_shim = 0;
+    }
     if (should_fail(fd)) { errno = EIO; return -1; }
     return real_pwritev64 ? real_pwritev64(fd, iov, cnt, off) : real_pwritev(fd, iov, cnt, (off_t)off);
 }
 
 ssize_t pwritev2(int fd, const struct iovec *iov, int cnt, off_t off, int flags) {
     init();
-    if (!in_shim) { in_shim = 1; save_before(fd, pos_or_cur(fd, off), iov_total(iov, cnt)); in_shim = 0; }
+    if (!in_shim && is_fd_tracked(fd)) {
+        in_shim = 1;
+        save_before(fd, pos_or_cur(fd, off), iov_total(iov, cnt));
+        in_shim = 0;
+    }
     if (should_fail(fd)) { errno = EIO; return -1; }
     return real_pwritev2(fd, iov, cnt, off, flags);
 }
 
 ssize_t pwritev64v2(int fd, const struct iovec *iov, int cnt, off64_t off, int flags) {
     init();
-    if (!in_shim) { in_shim = 1; save_before(fd, pos_or_cur(fd, off), iov_total(iov, cnt)); in_shim = 0; }
+    if (!in_shim && is_fd_tracked(fd)) {
+        in_shim = 1;
+        save_before(fd, pos_or_cur(fd, off), iov_total(iov, cnt));
+        in_shim = 0;
+    }
     if (should_fail(fd)) { errno = EIO; return -1; }
     return real_pwritev64v2 ? real_pwritev64v2(fd, iov, cnt, off, flags)
                             : real_pwritev2(fd, iov, cnt, (off_t)off, flags);
@@ -425,10 +486,13 @@ int fallocate64(int fd, int mode, off64_t off, off64_t len) {
 // A successful sync makes this file's pending records unnecessary: those
 // bytes survive a power cut, so the replay must not undo them.
 static int after_sync(int fd, int rc) {
-    if (rc == 0 && !in_shim && fd < MAXFD && fd >= 0 && fd_path[fd]) {
-        in_shim = 1;
-        emit('S', fd_path[fd], 0, NULL, 0, 0);
-        in_shim = 0;
+    if (rc == 0 && !in_shim) {
+        static __thread char path[PATH_MAX];
+        if (copy_fd_path(fd, path, sizeof path)) {
+            in_shim = 1;
+            emit('S', path, 0, NULL, 0, 0);
+            in_shim = 0;
+        }
     }
     return rc;
 }
@@ -438,6 +502,12 @@ int fdatasync(int fd) { init(); return after_sync(fd, real_fdatasync(fd)); }
 
 int close(int fd) {
     init();
-    if (fd >= 0 && fd < MAXFD && fd_path[fd]) { free(fd_path[fd]); fd_path[fd] = NULL; }
+    if (fd >= 0 && fd < MAXFD) {
+        pthread_mutex_lock(&state_lock);
+        char *prev = fd_path[fd];
+        fd_path[fd] = NULL;
+        pthread_mutex_unlock(&state_lock);
+        free(prev);
+    }
     return real_close(fd);
 }
