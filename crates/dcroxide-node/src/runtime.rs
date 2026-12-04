@@ -665,12 +665,23 @@ fn serve_connection(
     conn_req_id: Option<u64>,
 ) {
     // Register a socket handle so a shutdown can interrupt this peer's
-    // blocking read; a failed clone just leaves it unregistered.  The
-    // guard deregisters on every exit path, panics included.
-    let _guard = conn.try_clone().ok().map(|h| DeregisterGuard {
+    // blocking read; fail closed if duplicating the handle fails so we
+    // never serve an un-disconnectable peer.  The guard deregisters on
+    // every exit path, panics included.
+    let shutdown_handle = match conn.try_clone() {
+        Ok(h) => h,
+        Err(err) => {
+            crate::logging::debug(
+                "SRVR",
+                &format!("Failed to clone socket handle for peer {addr}: {err}"),
+            );
+            return;
+        }
+    };
+    let _guard = DeregisterGuard {
         connected,
-        id: connected.register(h),
-    });
+        id: connected.register(shutdown_handle),
+    };
 
     // The per-peer server state and dispatch (dcrd `newServerPeer` and
     // the message listeners it registers).  The socket handle lets the
@@ -680,11 +691,21 @@ fn serve_connection(
         .map(|ctx| std::sync::Arc::clone(&ctx.net_totals));
     let hooks = match server {
         Some(ctx) => {
+            let disconnect_handle = match conn.try_clone() {
+                Ok(h) => h,
+                Err(err) => {
+                    crate::logging::debug(
+                        "SRVR",
+                        &format!("Failed to clone disconnect handle for peer {addr}: {err}"),
+                    );
+                    return;
+                }
+            };
             let whitelisted = is_whitelisted(&ctx.whitelists, addr);
             InboundHooks::Server(ServerPeerHandler::new(
                 ctx,
                 whitelisted,
-                conn.try_clone().ok(),
+                Some(disconnect_handle),
                 permanent,
                 conn_req_id,
                 addr.to_string(),
