@@ -93,3 +93,30 @@ fn an_extreme_stored_timestamp_does_not_overflow() {
     // release, which is worse.
     let _ = am.deserialize_peers(&blob("1.2.3.4:9108", "1.2.3.4:9108", i64::MAX));
 }
+
+#[test]
+fn duplicate_bucket_entries_are_rejected() {
+    let dir = tempfile::tempdir().expect("tempdir");
+    let key = (0..32).map(|_| "0").collect::<Vec<_>>().join(",");
+    let dup_new = format!(
+        r#"{{"Version":1,"Key":[{key}],"Addresses":[{{"Addr":"1.2.3.4:9108","Src":"1.2.3.4:9108",
+           "Attempts":0,"TimeStamp":1700000000,"LastAttempt":1700000000,
+           "LastSuccess":1700000000}}],"NewBuckets":[["1.2.3.4:9108","1.2.3.4:9108"]],"TriedBuckets":[]}}"#,
+    );
+    let mut am = manager(&dir);
+    assert!(
+        am.deserialize_peers(&dup_new).is_err(),
+        "duplicate address in a NewBucket must be rejected to keep bucket stats consistent"
+    );
+
+    let dup_tried = format!(
+        r#"{{"Version":1,"Key":[{key}],"Addresses":[{{"Addr":"1.2.3.4:9108","Src":"1.2.3.4:9108",
+           "Attempts":0,"TimeStamp":1700000000,"LastAttempt":1700000000,
+           "LastSuccess":1700000000}}],"NewBuckets":[],"TriedBuckets":[["1.2.3.4:9108","1.2.3.4:9108"]]}}"#,
+    );
+    let mut am = manager(&dir);
+    assert!(
+        am.deserialize_peers(&dup_tried).is_err(),
+        "duplicate address in TriedBuckets must be rejected to keep tried counts consistent"
+    );
+}

@@ -1538,6 +1538,9 @@ impl AddrManager {
                         "new buckets contains {val} but none in address list"
                     ));
                 };
+                if self.addr_new[i].contains_key(val) {
+                    return Err(format!("new bucket {i} contains duplicate address {val}"));
+                }
                 let refs = {
                     let mut ka_mut = ka.lock().expect("addrmgr lock poisoned");
                     let prev = ka_mut.refs;
@@ -1566,6 +1569,9 @@ impl AddrManager {
                 };
                 let ka_type = {
                     let mut ka_mut = ka.lock().expect("addrmgr lock poisoned");
+                    if ka_mut.tried {
+                        return Err(format!("tried buckets contains duplicate address {val}"));
+                    }
                     ka_mut.tried = true;
                     ka_mut.na.addr_type
                 };
