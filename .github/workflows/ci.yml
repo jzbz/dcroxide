@@ -49,14 +49,14 @@ jobs:
     name: rustfmt + clippy
     runs-on: ubuntu-latest
     steps:
-      - uses: actions/checkout@v7
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
         with:
           persist-credentials: false
       # No toolchain action: rust-toolchain.toml names the version and its
       # components, and duplicating it here is how the two drift apart.
       # Installing before the cache step keeps the cache key on the right rustc.
       - run: rustup toolchain install
-      - uses: Swatinem/rust-cache@v2
+      - uses: Swatinem/rust-cache@d1527c8f67ef9af357290475d4af4b0fab8f12e0 # v2.9.3
       - run: cargo fmt --all --check
       - run: cargo clippy --workspace --all-targets -- -D warnings
       # fuzz/ is a workspace of its own, and the fuzz jobs' `cargo fuzz
@@ -76,13 +76,13 @@ jobs:
     env:
       RUSTUP_TOOLCHAIN: stable
     steps:
-      - uses: actions/checkout@v7
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
         with:
           persist-credentials: false
-      - uses: dtolnay/rust-toolchain@stable
+      - uses: dtolnay/rust-toolchain@39008827e6b4319a349e9a42dfc90579dd25f1ca # stable
         with:
           components: clippy
-      - uses: Swatinem/rust-cache@v2
+      - uses: Swatinem/rust-cache@d1527c8f67ef9af357290475d4af4b0fab8f12e0 # v2.9.3
       - run: cargo clippy --workspace --all-targets -- -D warnings
 
   test:
@@ -99,16 +99,16 @@ jobs:
         os: [ubuntu-latest, ubuntu-24.04-arm, macos-latest, windows-latest]
     runs-on: ${{ matrix.os }}
     steps:
-      - uses: actions/checkout@v7
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
         with:
           persist-credentials: false
       # Toolchain comes from rust-toolchain.toml (see the lint job).
       - run: rustup toolchain install
-      - uses: actions/setup-go@v7
+      - uses: actions/setup-go@d8cbb8045d7f43706b9177cceb36c1f91a6644d5 # v7.1.0
         with:
           go-version: ${{ env.GO_VERSION }}
           cache-dependency-path: tools/oracle/go.sum
-      - uses: Swatinem/rust-cache@v2
+      - uses: Swatinem/rust-cache@d1527c8f67ef9af357290475d4af4b0fab8f12e0 # v2.9.3
       - run: cargo test --workspace
 
   test-wrapping:
@@ -123,15 +123,15 @@ jobs:
     env:
       CARGO_PROFILE_DEV_OVERFLOW_CHECKS: "false"
     steps:
-      - uses: actions/checkout@v7
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
         with:
           persist-credentials: false
       - run: rustup toolchain install
-      - uses: actions/setup-go@v7
+      - uses: actions/setup-go@d8cbb8045d7f43706b9177cceb36c1f91a6644d5 # v7.1.0
         with:
           go-version: ${{ env.GO_VERSION }}
           cache-dependency-path: tools/oracle/go.sum
-      - uses: Swatinem/rust-cache@v2
+      - uses: Swatinem/rust-cache@d1527c8f67ef9af357290475d4af4b0fab8f12e0 # v2.9.3
       - run: cargo test --workspace
       # The script engine and the block script check once more with debug
       # assertions off as well, which no other run does. Under them the
@@ -160,15 +160,15 @@ jobs:
     # and its unit tests' release arms (the seam's fallbacks) run here only,
     # as does its whole suite without its default `precomputed-tables`.
     steps:
-      - uses: actions/checkout@v7
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
         with:
           persist-credentials: false
       - run: rustup toolchain install
-      - uses: actions/setup-go@v7
+      - uses: actions/setup-go@d8cbb8045d7f43706b9177cceb36c1f91a6644d5 # v7.1.0
         with:
           go-version: ${{ env.GO_VERSION }}
           cache-dependency-path: tools/oracle/go.sum
-      - uses: Swatinem/rust-cache@v2
+      - uses: Swatinem/rust-cache@d1527c8f67ef9af357290475d4af4b0fab8f12e0 # v2.9.3
       - run: cargo test --release -p dcroxide-secp256k1-vartime
       - run: cargo test --profile soak-asserts -p dcroxide-secp256k1-vartime
         env:
@@ -205,7 +205,7 @@ jobs:
     # Wycheproof's vectors and the signature parity corpus among them, on
     # them (ADR-0015 T10).
     steps:
-      - uses: actions/checkout@v7
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
         with:
           persist-credentials: false
       - run: rustup toolchain install
@@ -213,11 +213,11 @@ jobs:
       # into a failure, and the crate's key exchange and signature verdicts
       # are checked against Go's through the oracle, under it on the
       # reference Go alone, so the reference Go is installed as in the test job.
-      - uses: actions/setup-go@v7
+      - uses: actions/setup-go@d8cbb8045d7f43706b9177cceb36c1f91a6644d5 # v7.1.0
         with:
           go-version: ${{ env.GO_VERSION }}
           cache-dependency-path: tools/oracle/go.sum
-      - uses: Swatinem/rust-cache@v2
+      - uses: Swatinem/rust-cache@d1527c8f67ef9af357290475d4af4b0fab8f12e0 # v2.9.3
       - run: cargo test -p dcroxide-tlscrypto
         env:
           RUSTFLAGS: >-
@@ -277,7 +277,7 @@ jobs:
       # A missing binary must fail this job rather than skip its tests.
       DCROXIDE_REQUIRE_DCRD: "1"
     steps:
-      - uses: actions/checkout@v7
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
         with:
           persist-credentials: false
       - run: rustup toolchain install
@@ -289,12 +289,12 @@ jobs:
       # still runs with Go 1.26's settings through that line. The build
       # flags stay `go build`'s defaults, not the release image's
       # (ADR-0001's 2026-10-26 addendum on the reference Go).
-      - uses: actions/setup-go@v7
+      - uses: actions/setup-go@d8cbb8045d7f43706b9177cceb36c1f91a6644d5 # v7.1.0
         with:
           go-version: ${{ env.GO_VERSION }}
       - name: Cache the dcrd binary
         id: dcrd-cache
-        uses: actions/cache@v6
+        uses: actions/cache@55cc8345863c7cc4c66a329aec7e433d2d1c52a9 # v6.1.0
         with:
           path: ~/dcrd-bin
           # The Go release is part of the key: a binary built with another
@@ -312,7 +312,7 @@ jobs:
           mkdir -p ~/dcrd-bin
           (cd /tmp/dcrd-src && go build -buildvcs=true -o ~/dcrd-bin/dcrd .)
           ~/dcrd-bin/dcrd --version
-      - uses: Swatinem/rust-cache@v2
+      - uses: Swatinem/rust-cache@d1527c8f67ef9af357290475d4af4b0fab8f12e0 # v2.9.3
       - name: Interop tests against a live dcrd
         run: |
           export DCROXIDE_DCRD_BIN="$HOME/dcrd-bin/dcrd"
@@ -332,10 +332,10 @@ jobs:
     # overlays that compile only inside a dcrd checkout's packages, so
     # they are left out.
     steps:
-      - uses: actions/checkout@v7
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
         with:
           persist-credentials: false
-      - uses: actions/setup-go@v7
+      - uses: actions/setup-go@d8cbb8045d7f43706b9177cceb36c1f91a6644d5 # v7.1.0
         with:
           go-version: ${{ env.GO_VERSION }}
           cache-dependency-path: tools/oracle/go.sum
@@ -349,10 +349,10 @@ jobs:
     name: cargo-deny (licenses, advisories, sources, bans)
     runs-on: ubuntu-latest
     steps:
-      - uses: actions/checkout@v7
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
         with:
           persist-credentials: false
-      - uses: EmbarkStudios/cargo-deny-action@v2
+      - uses: EmbarkStudios/cargo-deny-action@bb119f768ea239e765aeaef5769558d4f21213aa # v2.1.5
 
   docs:
     name: cargo doc (-D warnings)
@@ -363,11 +363,11 @@ jobs:
     env:
       RUSTDOCFLAGS: "-D warnings"
     steps:
-      - uses: actions/checkout@v7
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
         with:
           persist-credentials: false
       - run: rustup toolchain install
-      - uses: Swatinem/rust-cache@v2
+      - uses: Swatinem/rust-cache@d1527c8f67ef9af357290475d4af4b0fab8f12e0 # v2.9.3
       - run: cargo doc --workspace --no-deps
 
   typos:
@@ -377,10 +377,10 @@ jobs:
     # spec artifacts. _typos.toml carries the deliberate exceptions —
     # dcrd's own typos are reproduced, not corrected.
     steps:
-      - uses: actions/checkout@v7
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
         with:
           persist-credentials: false
-      - uses: crate-ci/typos@v1.50.3
+      - uses: crate-ci/typos@00f422f3b19c57bc6338715ebfe3316d38768461 # v1.50.3
 
   no-std:
     name: no_std check (x86_64-unknown-none)
@@ -437,12 +437,12 @@ jobs:
     # `calc_eviction_height`). It needs a core-only form before it can be
     # listed.
     steps:
-      - uses: actions/checkout@v7
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
         with:
           persist-credentials: false
       - run: rustup toolchain install
       - run: rustup target add x86_64-unknown-none
-      - uses: Swatinem/rust-cache@v2
+      - uses: Swatinem/rust-cache@d1527c8f67ef9af357290475d4af4b0fab8f12e0 # v2.9.3
       - name: Check the no_std crates on a no-OS target
         run: |
           for c in base58 chaincfg chainhash crypto dcrec fees gcs secp256k1-vartime stake standalone txscript uint256 wire; do
@@ -472,11 +472,11 @@ jobs:
     # every test build, where `cfg(test)` drops `no_std`. Only the no_std job above catches
     # that, and only for the crates it lists.
     steps:
-      - uses: actions/checkout@v7
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
         with:
           persist-credentials: false
       - run: rustup toolchain install
-      - uses: Swatinem/rust-cache@v2
+      - uses: Swatinem/rust-cache@d1527c8f67ef9af357290475d4af4b0fab8f12e0 # v2.9.3
       - name: Build each workspace crate alone
         run: |
           set -euo pipefail
@@ -538,15 +538,15 @@ jobs:
     # renamed package, a bad flag) fails the step under `set -e` rather
     # than reading as a graph with no storage in it.
     steps:
-      - uses: actions/checkout@v7
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
         with:
           persist-credentials: false
       - run: rustup toolchain install
-      - uses: actions/setup-go@v7
+      - uses: actions/setup-go@d8cbb8045d7f43706b9177cceb36c1f91a6644d5 # v7.1.0
         with:
           go-version: ${{ env.GO_VERSION }}
           cache-dependency-path: tools/oracle/go.sum
-      - uses: Swatinem/rust-cache@v2
+      - uses: Swatinem/rust-cache@d1527c8f67ef9af357290475d4af4b0fab8f12e0 # v2.9.3
       - name: No dcroxide-database or redb below the gate
         run: |
           set -euo pipefail
@@ -635,7 +635,7 @@ jobs:
     # whose libFuzzer is C++, one of ADR-0012's two exceptions, is outside
     # the check.
     steps:
-      - uses: actions/checkout@v7
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
         with:
           persist-credentials: false
       # Toolchain comes from rust-toolchain.toml (see the lint job).
@@ -815,11 +815,11 @@ jobs:
       # the build would fail on nightly-only flags.
       RUSTUP_TOOLCHAIN: nightly
     steps:
-      - uses: actions/checkout@v7
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
         with:
           persist-credentials: false
-      - uses: dtolnay/rust-toolchain@nightly
-      - uses: Swatinem/rust-cache@v2
+      - uses: dtolnay/rust-toolchain@6a52aad76a94a5fbc50d567bb5be24419801c1fb # nightly
+      - uses: Swatinem/rust-cache@d1527c8f67ef9af357290475d4af4b0fab8f12e0 # v2.9.3
         with:
           workspaces: fuzz
       # The oracle, for the fuzz targets that ask dcrd's own code through
@@ -827,7 +827,7 @@ jobs:
       # this workflow fails rather than skips under DCROXIDE_REQUIRE_ORACLE.
       # It is built once, with the reference Go, and named to the targets by
       # DCROXIDE_ORACLE_BIN.
-      - uses: actions/setup-go@v7
+      - uses: actions/setup-go@d8cbb8045d7f43706b9177cceb36c1f91a6644d5 # v7.1.0
         with:
           go-version: ${{ env.GO_VERSION }}
           cache-dependency-path: tools/oracle/go.sum
@@ -836,12 +836,12 @@ jobs:
         run: |
           go build -o "$RUNNER_TEMP/dcrd-oracle" .
           echo "DCROXIDE_ORACLE_BIN=$RUNNER_TEMP/dcrd-oracle" >> "$GITHUB_ENV"
-      - run: cargo install cargo-fuzz --locked
+      - run: cargo install cargo-fuzz --version 0.13.2 --locked
       # The corpus the nightly fuzz jobs keep (nightly-fuzz-corpus saves
       # it), restored and never saved from here: every target starts from
       # what the nightly runs found.
       - name: Restore the nightly corpus
-        uses: actions/cache/restore@v6
+        uses: actions/cache/restore@55cc8345863c7cc4c66a329aec7e433d2d1c52a9 # v6.1.0
         with:
           path: fuzz/corpus
           key: fuzz-corpus-${{ github.run_id }}-${{ github.run_attempt }}
@@ -913,7 +913,7 @@ jobs:
       # timeout cancels keeps what earlier targets wrote, too.
       - name: Upload crash artifacts
         if: failure() || cancelled()
-        uses: actions/upload-artifact@v7
+        uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
         with:
           name: fuzz-artifacts-smoke
           path: fuzz/artifacts/
@@ -940,11 +940,11 @@ jobs:
       shards: ${{ steps.plan.outputs.shards }}
       targets: ${{ steps.plan.outputs.targets }}
     steps:
-      - uses: actions/checkout@v7
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
         with:
           persist-credentials: false
-      - uses: dtolnay/rust-toolchain@nightly
-      - run: cargo install cargo-fuzz --locked
+      - uses: dtolnay/rust-toolchain@6a52aad76a94a5fbc50d567bb5be24419801c1fb # nightly
+      - run: cargo install cargo-fuzz --version 0.13.2 --locked
       - name: Share the targets out
         id: plan
         run: |
@@ -992,12 +992,12 @@ jobs:
       # This shard's share of the targets, from nightly-fuzz-plan.
       FUZZ_TARGETS: ${{ matrix.targets }}
     steps:
-      - uses: actions/checkout@v7
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
         with:
           persist-credentials: false
-      - uses: dtolnay/rust-toolchain@nightly
+      - uses: dtolnay/rust-toolchain@6a52aad76a94a5fbc50d567bb5be24419801c1fb # nightly
       # See fuzz-smoke.
-      - uses: actions/setup-go@v7
+      - uses: actions/setup-go@d8cbb8045d7f43706b9177cceb36c1f91a6644d5 # v7.1.0
         with:
           go-version: ${{ env.GO_VERSION }}
           cache-dependency-path: tools/oracle/go.sum
@@ -1006,13 +1006,13 @@ jobs:
         run: |
           go build -o "$RUNNER_TEMP/dcrd-oracle" .
           echo "DCROXIDE_ORACLE_BIN=$RUNNER_TEMP/dcrd-oracle" >> "$GITHUB_ENV"
-      - run: cargo install cargo-fuzz --locked
+      - run: cargo install cargo-fuzz --version 0.13.2 --locked
       # Each night starts from the corpus the last one saved, so coverage
       # accumulates instead of every run starting cold. Every shard
       # restores the whole of it, about 15 MB compressed, since a target
       # changes shard whenever a target is added before it.
       - name: Restore the corpus
-        uses: actions/cache/restore@v6
+        uses: actions/cache/restore@55cc8345863c7cc4c66a329aec7e433d2d1c52a9 # v6.1.0
         with:
           path: fuzz/corpus
           key: fuzz-corpus-${{ github.run_id }}-${{ github.run_attempt }}
@@ -1133,7 +1133,7 @@ jobs:
           tar -cf "$RUNNER_TEMP/fuzz-shard/corpus.tar" -C fuzz/corpus -T /dev/null "${dirs[@]}"
       - name: Upload this shard's corpus
         if: always()
-        uses: actions/upload-artifact@v7
+        uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
         with:
           name: fuzz-corpus-shard-${{ matrix.shard }}
           path: ${{ runner.temp }}/fuzz-shard/
@@ -1145,7 +1145,7 @@ jobs:
       # noticed hours later, so the reproducer has to outlive the runner.
       - name: Upload crash artifacts
         if: failure() || cancelled()
-        uses: actions/upload-artifact@v7
+        uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
         with:
           name: fuzz-artifacts-nightly-${{ matrix.shard }}
           path: fuzz/artifacts/
@@ -1164,13 +1164,13 @@ jobs:
       # The base the shards' directories go over: a target whose shard
       # sent nothing keeps what the last night saved.
       - name: Restore the corpus
-        uses: actions/cache/restore@v6
+        uses: actions/cache/restore@55cc8345863c7cc4c66a329aec7e433d2d1c52a9 # v6.1.0
         with:
           path: fuzz/corpus
           key: fuzz-corpus-${{ github.run_id }}-${{ github.run_attempt }}
           restore-keys: fuzz-corpus-
       - name: Download the shards' corpora
-        uses: actions/download-artifact@v8
+        uses: actions/download-artifact@9000827ccba6bdab643e8b6fd33ac0654aef8333 # v8.0.2
         with:
           pattern: fuzz-corpus-shard-*
           path: ${{ runner.temp }}/fuzz-shards
@@ -1220,7 +1220,7 @@ jobs:
       # prefix, as do the shards and the smoke job.
       - name: Save the corpus
         if: always() && hashFiles('fuzz/corpus/**') != ''
-        uses: actions/cache/save@v6
+        uses: actions/cache/save@55cc8345863c7cc4c66a329aec7e433d2d1c52a9 # v6.1.0
         with:
           path: fuzz/corpus
           key: fuzz-corpus-${{ github.run_id }}-${{ github.run_attempt }}
@@ -1240,18 +1240,18 @@ jobs:
     env:
       DCROXIDE_KEY_SWEEP_EVERY: "1"
     steps:
-      - uses: actions/checkout@v7
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
         with:
           persist-credentials: false
       # Toolchain comes from rust-toolchain.toml (see the lint job).
       - run: rustup toolchain install
       # The workflow-wide DCROXIDE_REQUIRE_ORACLE requires the reference
       # Go, as in the test job.
-      - uses: actions/setup-go@v7
+      - uses: actions/setup-go@d8cbb8045d7f43706b9177cceb36c1f91a6644d5 # v7.1.0
         with:
           go-version: ${{ env.GO_VERSION }}
           cache-dependency-path: tools/oracle/go.sum
-      - uses: Swatinem/rust-cache@v2
+      - uses: Swatinem/rust-cache@d1527c8f67ef9af357290475d4af4b0fab8f12e0 # v2.9.3
       - run: cargo test -p dcroxide-tlscrypto --test go_differential mutated_keys_load_as_go_loads_them
 
   nightly-sigsoak:
@@ -1301,14 +1301,14 @@ jobs:
       # night's record under it is comparable with every other's.
       SIGSOAK_FIXED_SEED: "0x6e696768746c7931"
     steps:
-      - uses: actions/checkout@v7
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
         with:
           persist-credentials: false
       # Toolchain comes from rust-toolchain.toml (see the lint job).
       - run: rustup toolchain install
       # See fuzz-smoke; sigsoak takes the oracle from DCROXIDE_ORACLE_BIN
       # as the fuzz targets do.
-      - uses: actions/setup-go@v7
+      - uses: actions/setup-go@d8cbb8045d7f43706b9177cceb36c1f91a6644d5 # v7.1.0
         with:
           go-version: ${{ env.GO_VERSION }}
           cache-dependency-path: tools/oracle/go.sum
@@ -1318,7 +1318,7 @@ jobs:
           go build -o "$RUNNER_TEMP/dcrd-oracle" .
           echo "DCROXIDE_ORACLE_BIN=$RUNNER_TEMP/dcrd-oracle" >> "$GITHUB_ENV"
       # One cache per leg: the serial leg's RUSTFLAGS rebuild every crate.
-      - uses: Swatinem/rust-cache@v2
+      - uses: Swatinem/rust-cache@d1527c8f67ef9af357290475d4af4b0fab8f12e0 # v2.9.3
         with:
           key: ${{ matrix.leg }}
       # sigsoak refuses a build whose panics abort, as release's do, and
@@ -1383,7 +1383,7 @@ jobs:
       # allows.
       - name: Upload the soak's record
         if: always()
-        uses: actions/upload-artifact@v7
+        uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
         with:
           name: sigsoak-${{ matrix.leg }}
           path: |

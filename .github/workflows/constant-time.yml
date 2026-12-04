@@ -217,13 +217,13 @@ jobs:
             echo "::error::seconds is not a whole number from 1 to $cap"
             exit 1
           fi
-      - uses: actions/checkout@v7
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
         with:
           persist-credentials: false
       # Toolchain comes from rust-toolchain.toml (see ci.yml's lint job).
       - run: rustup toolchain install
       # One cache per leg: the soft legs' RUSTFLAGS rebuild every crate.
-      - uses: Swatinem/rust-cache@v2
+      - uses: Swatinem/rust-cache@d1527c8f67ef9af357290475d4af4b0fab8f12e0 # v2.9.3
         with:
           key: ${{ matrix.leg }}
       # Built first, so that the timed step compiles nothing.
@@ -460,11 +460,11 @@ jobs:
             echo "::error::seconds is not a whole number from 1 to $cap"
             exit 1
           fi
-      - uses: actions/checkout@v7
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
         with:
           persist-credentials: false
       - run: rustup toolchain install
-      - uses: Swatinem/rust-cache@v2
+      - uses: Swatinem/rust-cache@d1527c8f67ef9af357290475d4af4b0fab8f12e0 # v2.9.3
         with:
           key: dcrec-${{ matrix.arch }}-${{ matrix.tables }}
       # Built first, so that the timed step compiles nothing. CT_FEATURES
