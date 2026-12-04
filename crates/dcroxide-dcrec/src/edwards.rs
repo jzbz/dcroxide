@@ -370,7 +370,8 @@ pub fn sign_with_pub_key_bytes(
     let mut h = Sha512::new();
     h.update(secret.prefix);
     h.update(message);
-    let r = Scalar::from_bytes_mod_order_wide(&h.finalize().into());
+    let r_digest: Zeroizing<[u8; 64]> = Zeroizing::new(h.finalize().into());
+    let mut r = Scalar::from_bytes_mod_order_wide(&r_digest);
     let big_r = (ED25519_BASEPOINT_TABLE * &r).compress().to_bytes();
 
     // k = SHA-512(R || A || m) mod L; s = k*a + r.
@@ -380,6 +381,7 @@ pub fn sign_with_pub_key_bytes(
     h.update(message);
     let k = Scalar::from_bytes_mod_order_wide(&h.finalize().into());
     let s = k * secret.scalar + r;
+    r.zeroize();
 
     Signature {
         r: big_r,
