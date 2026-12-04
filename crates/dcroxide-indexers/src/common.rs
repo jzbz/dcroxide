@@ -253,7 +253,16 @@ pub(crate) fn db_fetch_indexer_tip(
     hash.0.copy_from_slice(&serialized[..HASH_SIZE]);
     let mut height_bytes = [0u8; 4];
     height_bytes.copy_from_slice(&serialized[HASH_SIZE..HASH_SIZE + 4]);
-    let height = u32::from_le_bytes(height_bytes) as i32;
+    let height = i32::from_le_bytes(height_bytes);
+    if height < 0 {
+        return Err(make_db_err(
+            dcroxide_database::ErrorKind::Corruption,
+            format!(
+                "corrupt negative tip height {height} for index \"{}\"",
+                String::from_utf8_lossy(idx_key)
+            ),
+        ));
+    }
     Ok((hash, height))
 }
 

@@ -20,7 +20,8 @@ use std::sync::Mutex;
 use dcroxide_wire::MsgBlock;
 
 use crate::common::{
-    ChainQueryer, INTERRUPT_MSG, Indexer, Interrupt, interrupt_requested, maybe_notify_subscribers,
+    ChainQueryer, INTERRUPT_MSG, Indexer, Interrupt, interrupt_requested, make_db_err,
+    maybe_notify_subscribers,
 };
 use crate::error::{ErrorKind, IdxError, indexer_error};
 use crate::log::{LogLevel, LogSink, log_line};
@@ -538,6 +539,13 @@ impl IndexSubscriber {
         // Fetch the current tip for the index.
         let (mut height, mut hash) = idx.lock().expect("indexer lock poisoned").tip()?;
 
+        if height < 0 {
+            return Err(make_db_err(
+                dcroxide_database::ErrorKind::Corruption,
+                format!("{name}: corrupt negative tip height {height}"),
+            ));
+        }
+
         // Nothing to do if the index does not have any entries yet.
         if height == 0 {
             return Ok(());
@@ -567,8 +575,8 @@ impl IndexSubscriber {
 
             // Get the block, unless it's already cached.
             let block = match &cached_block {
-                None if height > 0 => queryer.block_by_hash(&hash).map_err(IdxError::Other)?,
-                _ => cached_block.clone().expect("cached recovery block"),
+                Some(b) => Arc::clone(b),
+                None => queryer.block_by_hash(&hash).map_err(IdxError::Other)?,
             };
 
             let parent_hash = block.header.prev_block;
@@ -632,8 +640,8 @@ mod tests {
     }
 
     impl ChainQueryer for ProbeQueryer {
-        fn main_chain_has_block(&self, _: &Hash) -> bool {
-            true
+        fn main_chain_has_block(&self, hash: &Hash) -> bool {
+            *hash == self.best.1 || *hash == Hash::ZERO
         }
         fn chain_params(&self) -> &Params {
             &self.params
@@ -824,5 +832,49 @@ mod tests {
         assert_eq!(index.tip, (1, f.ntfn.block.header.block_hash()));
         assert_eq!(index.tip_calls.load(Ordering::SeqCst), 1);
         assert_eq!(f.queryer.best_calls.load(Ordering::SeqCst), 0);
+    }
+
+    #[test]
+    fn recover_index_rejects_corrupt_negative_tip_height() {
+        let mut f = fixture();
+        f.index.lock().expect("index").tip = (-1, Hash([0xaa; 32]));
+
+        let err = f
+            .subscriber
+            .recover_index("tip index")
+            .expect_err("negative tip height must fail with corruption error");
+        assert!(
+            matches!(
+                err,
+                IdxError::Db(ref e) if e.kind == dcroxide_database::ErrorKind::Corruption
+            ),
+            "expected database Corruption error, got {err:?}"
+        );
+
+        let db = f.index.lock().expect("index").db.clone();
+        db.update(|tx| {
+            let meta = tx.metadata();
+            let bucket = meta.create_bucket_if_not_exists(crate::common::INDEX_TIPS_BUCKET_NAME)?;
+            let mut raw = [0u8; 36];
+            raw[..32].fill(0xbb);
+            raw[32..36].copy_from_slice(&(-5i32).to_le_bytes());
+            bucket.put(b"corruptidx", &raw)?;
+            Ok(())
+        })
+        .expect("seed corrupt tip row");
+        let mut fetched = Ok((Hash::ZERO, 0));
+        db.view(|tx| {
+            fetched = crate::common::db_fetch_indexer_tip(tx, b"corruptidx");
+            Ok(())
+        })
+        .expect("view db");
+        let db_err = fetched.expect_err("db_fetch_indexer_tip must reject negative height");
+        assert!(
+            matches!(
+                db_err,
+                IdxError::Db(ref e) if e.kind == dcroxide_database::ErrorKind::Corruption
+            ),
+            "expected database Corruption error from db_fetch_indexer_tip, got {db_err:?}"
+        );
     }
 }
