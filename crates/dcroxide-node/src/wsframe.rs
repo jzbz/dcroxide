@@ -59,9 +59,8 @@ pub enum WsIn {
     /// The client sent a close frame or the connection ended.
     Close,
     /// No frame arrived within the stream's read timeout.  The serving
-    /// loop uses this to interleave notification writes with reads on
-    /// one thread — the poll-loop translation of dcrd's separate in
-    /// and out handler goroutines.
+    /// loop yields on this so the reader can check shutdown and drain
+    /// queued output alongside the `ws-writer` thread.
     Idle,
 }
 

@@ -2056,10 +2056,10 @@ struct ReloadState {
 /// Go's choice of cipher suite and key exchange for the ClientHello; they
 /// reload together.
 ///
-/// There is no resumption state to carry across a reload: the port
+/// There is no resumption state to carry across a reload: `dcroxide_gotls`
 /// disables stateful resumption and installs no ticketer, matching Go's
 /// server on the first and falling short of it on the second. See
-/// `disable_stateful_resumption`'s comment, and PARITY.
+/// `dcroxide_gotls`'s `disable_stateful_resumption` comment, and PARITY.
 pub struct ReloadableTlsConfig {
     /// Everything mutable, behind dcrd's single mutex.
     state: Mutex<ReloadState>,
@@ -2137,10 +2137,10 @@ impl ReloadState {
     /// keys through `originalConfig.ticketKeys(configForClient)`
     /// (`handshake_server.go:177`), which falls through to the
     /// long-lived outer config. That reasoning no longer applies:
-    /// `build_server_config` disables stateful resumption and installs
-    /// no ticketer, so there is no resumption state to preserve and
-    /// nothing a rotation could interrupt. If a ticketer is ever added,
-    /// the question comes back with it.
+    /// `RpcTlsConfigs::new` (via `dcroxide_gotls`) disables stateful
+    /// resumption and installs no ticketer, so there is no resumption
+    /// state to preserve and nothing a rotation could interrupt. If a
+    /// ticketer is ever added, the question comes back with it.
     fn reload(&self) -> Result<Arc<RpcTlsConfigs>, String> {
         let read = |watched: &WatchedFile| -> Result<Option<Vec<u8>>, String> {
             let Some(path) = watched.path.as_ref() else {
@@ -6164,9 +6164,10 @@ fn serve_rpc_connection<S: Read + Write + SocketTimeout + Send>(
             }
         };
         // Drop to the notification poll interval: an idle read wakes
-        // the serving loop to write queued notifications, and dcrd
-        // websocket connections have no read deadline, so the 30
-        // second connection timeout must not apply here.
+        // the serving loop so the reader and `ws-writer` thread can
+        // deliver queued notifications, and dcrd websocket connections
+        // have no read deadline, so the 10 second `RPC_AUTH_TIMEOUT`
+        // must not apply here.
         // The request read completed; a websocket connection lives past
         // the handshake deadline by design (dcrd sets no read deadline
         // on websocket conns).
@@ -6591,10 +6592,10 @@ fn peer_half_closed(sock: &TcpStream) -> Option<bool> {
     }
 }
 
-/// Where neither `POLLRDHUP` nor kqueue is available -- Windows, and any
-/// Unix outside the two lists -- there is no half-close answer to give,
-/// so the peek decides alone and a clean TLS close still goes unnoticed.
-/// See PARITY.
+/// On Unix targets where neither `POLLRDHUP` nor kqueue is available
+/// (Windows has its own `WSAPoll` probe below), there is no half-close
+/// answer to give, so the peek decides alone and a clean TLS close still
+/// goes unnoticed.  See PARITY.
 #[cfg(all(
     unix,
     not(any(

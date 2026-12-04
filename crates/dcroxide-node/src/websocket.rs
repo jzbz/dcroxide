@@ -17,9 +17,9 @@
 //! goroutine) receives chain and mempool events over a channel, runs
 //! the ported notification builders against the subscribed clients,
 //! and queues the marshalled JSON on each target's outbound queue.
-//! The serving loop drains that queue whenever the connection is idle
-//! or between requests — the poll-loop translation of dcrd's separate
-//! out-handler goroutine.
+//! A dedicated `ws-writer` thread delivers queued frames while the
+//! reader thread is busy dispatching, and the reader also drains the
+//! queue under the shared connection lock before each read.
 
 use std::collections::{HashMap, HashSet, VecDeque};
 use std::io::{Read, Write};
@@ -799,8 +799,8 @@ fn deliver_one(
         NtfnEvent::Shutdown => Vec::new(),
     };
 
-    // Queue the JSON on each target's outbound queue; the serving
-    // loops write them out when their connections go idle.
+    // Queue the JSON on each target's outbound queue; each client's
+    // `ws-writer` thread and reader drain-before-read deliver them.
     let by_id: HashMap<u64, &ClientHandle> = targets
         .iter()
         .chain(everyone.iter())
@@ -923,7 +923,8 @@ fn new_session_id() -> u64 {
 /// before the upgrade; an unauthenticated client must send
 /// `authenticate` before any other command.  The client registers with
 /// the notification manager for delivery, and its outbound queue is
-/// drained whenever the connection goes idle or between requests.
+/// delivered by the per-connection `ws-writer` thread and the reader's
+/// drain-before-read pass.
 #[allow(clippy::too_many_arguments)]
 pub fn serve_websocket<S: Read + Write + Send>(
     mut stream: S,
@@ -1183,8 +1184,9 @@ fn serve_ws_reads<S: Read + Write>(
         };
         let message = match read {
             Ok(WsIn::Text(payload)) => payload,
-            // An idle read just returns to the top of the loop; the
-            // writer, not this thread, delivers what is queued.
+            // An idle read returns to the top of the loop so the next
+            // `drain_before_read` pass and the `ws-writer` thread can
+            // deliver any queued output and check shutdown.
             Ok(WsIn::Idle) => continue,
             // A close frame, a clean disconnect, or a protocol error
             // ends the connection.
