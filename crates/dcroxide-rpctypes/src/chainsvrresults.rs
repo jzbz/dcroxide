@@ -856,7 +856,7 @@ pub fn marshal_vin(value: &GoValue) -> String {
         _ => return "null".to_string(),
     };
     let field = |i: usize| fields.get(i).cloned().unwrap_or(GoValue::Null);
-    let is_set = |i: usize| matches!(&fields[i], GoValue::String(s) if !s.is_empty());
+    let is_set = |i: usize| matches!(fields.get(i), Some(GoValue::String(s)) if !s.is_empty());
     let shared = |first: dcroxide_dcrjson::StructField, first_val: GoValue| {
         let typ = GoType::Struct(vec![
             first,
@@ -884,7 +884,7 @@ pub fn marshal_vin(value: &GoValue) -> String {
         );
     }
     // Treasurybase.
-    if matches!(&fields[2], GoValue::Bool(true)) {
+    if matches!(fields.get(2), Some(GoValue::Bool(true))) {
         return shared(
             f("Treasurybase", GoType::Bool).with_json_tag("treasurybase"),
             field(2),
@@ -933,4 +933,27 @@ pub fn vout() -> GoType {
             f("ScriptPubKey", script_pub_key_result()).with_json_tag("scriptPubKey"),
         ],
     )
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn marshal_vin_short_struct_does_not_panic() {
+        for len in 0..=4 {
+            let v = GoValue::Struct(vec![GoValue::Null; len]);
+            let out = marshal_vin(&v);
+            assert!(
+                out.contains("\"txid\""),
+                "len {len} should marshal as regular vin, got {out}"
+            );
+        }
+        let coinbase_short = GoValue::Struct(vec![GoValue::String("0102".to_string())]);
+        let out = marshal_vin(&coinbase_short);
+        assert!(
+            out.contains("\"coinbase\":\"0102\""),
+            "short coinbase struct got {out}"
+        );
+    }
 }
