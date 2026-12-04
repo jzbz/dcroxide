@@ -1,5 +1,8 @@
 name: Constant time
 
+permissions:
+  contents: read
+
 # dcroxide-tlscrypto's timing check (ADR-0015 T10): dudect's fixed-against-
 # random t-test, its targets in tree in
 # crates/dcroxide-tlscrypto/src/ct_check.rs on the shared harness in
@@ -215,6 +218,8 @@ jobs:
             exit 1
           fi
       - uses: actions/checkout@v7
+        with:
+          persist-credentials: false
       # Toolchain comes from rust-toolchain.toml (see ci.yml's lint job).
       - run: rustup toolchain install
       # One cache per leg: the soft legs' RUSTFLAGS rebuild every crate.
@@ -456,6 +461,8 @@ jobs:
             exit 1
           fi
       - uses: actions/checkout@v7
+        with:
+          persist-credentials: false
       - run: rustup toolchain install
       - uses: Swatinem/rust-cache@v2
         with:

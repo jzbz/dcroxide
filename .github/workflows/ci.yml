@@ -1,5 +1,8 @@
 name: CI
 
+permissions:
+  contents: read
+
 on:
   push:
     branches: [master]
@@ -47,6 +50,8 @@ jobs:
     runs-on: ubuntu-latest
     steps:
       - uses: actions/checkout@v7
+        with:
+          persist-credentials: false
       # No toolchain action: rust-toolchain.toml names the version and its
       # components, and duplicating it here is how the two drift apart.
       # Installing before the cache step keeps the cache key on the right rustc.
@@ -72,6 +77,8 @@ jobs:
       RUSTUP_TOOLCHAIN: stable
     steps:
       - uses: actions/checkout@v7
+        with:
+          persist-credentials: false
       - uses: dtolnay/rust-toolchain@stable
         with:
           components: clippy
@@ -93,6 +100,8 @@ jobs:
     runs-on: ${{ matrix.os }}
     steps:
       - uses: actions/checkout@v7
+        with:
+          persist-credentials: false
       # Toolchain comes from rust-toolchain.toml (see the lint job).
       - run: rustup toolchain install
       - uses: actions/setup-go@v7
@@ -115,6 +124,8 @@ jobs:
       CARGO_PROFILE_DEV_OVERFLOW_CHECKS: "false"
     steps:
       - uses: actions/checkout@v7
+        with:
+          persist-credentials: false
       - run: rustup toolchain install
       - uses: actions/setup-go@v7
         with:
@@ -150,6 +161,8 @@ jobs:
     # as does its whole suite without its default `precomputed-tables`.
     steps:
       - uses: actions/checkout@v7
+        with:
+          persist-credentials: false
       - run: rustup toolchain install
       - uses: actions/setup-go@v7
         with:
@@ -193,6 +206,8 @@ jobs:
     # them (ADR-0015 T10).
     steps:
       - uses: actions/checkout@v7
+        with:
+          persist-credentials: false
       - run: rustup toolchain install
       # The workflow-wide DCROXIDE_REQUIRE_ORACLE turns a missing oracle
       # into a failure, and the crate's key exchange and signature verdicts
@@ -263,6 +278,8 @@ jobs:
       DCROXIDE_REQUIRE_DCRD: "1"
     steps:
       - uses: actions/checkout@v7
+        with:
+          persist-credentials: false
       - run: rustup toolchain install
       # dcrd is built with GO_VERSION, the reference Go, rather than an
       # older Go its `go 1.25.0` line also admits: its debug.go sets
@@ -316,6 +333,8 @@ jobs:
     # they are left out.
     steps:
       - uses: actions/checkout@v7
+        with:
+          persist-credentials: false
       - uses: actions/setup-go@v7
         with:
           go-version: ${{ env.GO_VERSION }}
@@ -331,6 +350,8 @@ jobs:
     runs-on: ubuntu-latest
     steps:
       - uses: actions/checkout@v7
+        with:
+          persist-credentials: false
       - uses: EmbarkStudios/cargo-deny-action@v2
 
   docs:
@@ -343,6 +364,8 @@ jobs:
       RUSTDOCFLAGS: "-D warnings"
     steps:
       - uses: actions/checkout@v7
+        with:
+          persist-credentials: false
       - run: rustup toolchain install
       - uses: Swatinem/rust-cache@v2
       - run: cargo doc --workspace --no-deps
@@ -355,6 +378,8 @@ jobs:
     # dcrd's own typos are reproduced, not corrected.
     steps:
       - uses: actions/checkout@v7
+        with:
+          persist-credentials: false
       - uses: crate-ci/typos@v1.50.3
 
   no-std:
@@ -413,6 +438,8 @@ jobs:
     # listed.
     steps:
       - uses: actions/checkout@v7
+        with:
+          persist-credentials: false
       - run: rustup toolchain install
       - run: rustup target add x86_64-unknown-none
       - uses: Swatinem/rust-cache@v2
@@ -446,6 +473,8 @@ jobs:
     # that, and only for the crates it lists.
     steps:
       - uses: actions/checkout@v7
+        with:
+          persist-credentials: false
       - run: rustup toolchain install
       - uses: Swatinem/rust-cache@v2
       - name: Build each workspace crate alone
@@ -510,6 +539,8 @@ jobs:
     # than reading as a graph with no storage in it.
     steps:
       - uses: actions/checkout@v7
+        with:
+          persist-credentials: false
       - run: rustup toolchain install
       - uses: actions/setup-go@v7
         with:
@@ -605,6 +636,8 @@ jobs:
     # the check.
     steps:
       - uses: actions/checkout@v7
+        with:
+          persist-credentials: false
       # Toolchain comes from rust-toolchain.toml (see the lint job).
       - run: rustup toolchain install
       - name: Build every workspace target with no C compiler
@@ -783,6 +816,8 @@ jobs:
       RUSTUP_TOOLCHAIN: nightly
     steps:
       - uses: actions/checkout@v7
+        with:
+          persist-credentials: false
       - uses: dtolnay/rust-toolchain@nightly
       - uses: Swatinem/rust-cache@v2
         with:
@@ -906,6 +941,8 @@ jobs:
       targets: ${{ steps.plan.outputs.targets }}
     steps:
       - uses: actions/checkout@v7
+        with:
+          persist-credentials: false
       - uses: dtolnay/rust-toolchain@nightly
       - run: cargo install cargo-fuzz --locked
       - name: Share the targets out
@@ -956,6 +993,8 @@ jobs:
       FUZZ_TARGETS: ${{ matrix.targets }}
     steps:
       - uses: actions/checkout@v7
+        with:
+          persist-credentials: false
       - uses: dtolnay/rust-toolchain@nightly
       # See fuzz-smoke.
       - uses: actions/setup-go@v7
@@ -1114,6 +1153,7 @@ jobs:
 
   nightly-fuzz-corpus:
     name: nightly fuzz (merge the corpus, check every target ran)
+    permissions: {}
     needs: [nightly-fuzz-plan, nightly-fuzz]
     # After failed and cancelled shards too, since the corpus is saved
     # after a failure; never when the plan did not run.
@@ -1201,6 +1241,8 @@ jobs:
       DCROXIDE_KEY_SWEEP_EVERY: "1"
     steps:
       - uses: actions/checkout@v7
+        with:
+          persist-credentials: false
       # Toolchain comes from rust-toolchain.toml (see the lint job).
       - run: rustup toolchain install
       # The workflow-wide DCROXIDE_REQUIRE_ORACLE requires the reference
@@ -1260,6 +1302,8 @@ jobs:
       SIGSOAK_FIXED_SEED: "0x6e696768746c7931"
     steps:
       - uses: actions/checkout@v7
+        with:
+          persist-credentials: false
       # Toolchain comes from rust-toolchain.toml (see the lint job).
       - run: rustup toolchain install
       # See fuzz-smoke; sigsoak takes the oracle from DCROXIDE_ORACLE_BIN
