@@ -119,7 +119,7 @@ pub fn nonce_rfc6979(
 
     // Step H: draw candidates until one is in [1, N-1]; skip
     // `extra_iterations` valid candidates first.
-    let mut generated: u32 = 0;
+    let mut generated: u64 = 0;
     loop {
         *v = hmac_sha256(&*k, &[&*v]);
 
@@ -133,8 +133,8 @@ pub fn nonce_rfc6979(
                 .unwrap_or(Choice::from(0)),
         );
         if valid {
-            generated = generated.wrapping_add(1);
-            if generated > extra_iterations {
+            generated = generated.saturating_add(1);
+            if generated > u64::from(extra_iterations) {
                 // Copied out before `k`, `v` and `key_buf` are wiped.
                 return *v;
             }
