@@ -752,21 +752,35 @@ fn run_controller(rx: mpsc::Receiver<ControllerCmd>, shared: SolveShared) {
                 let target = shared.num_workers.load(Ordering::Acquire) as usize;
                 if target > running.len() {
                     let num_to_launch = target.saturating_sub(running.len());
+                    let mut launched: usize = 0;
                     for _ in 0..num_to_launch {
                         let cancel = Arc::new(AtomicBool::new(false));
                         let worker_shared = shared.clone();
                         let worker_cancel = Arc::clone(&cancel);
                         let id = next_id;
                         next_id = next_id.wrapping_add(1);
-                        let join = thread::spawn(move || {
-                            generate_blocks(id, worker_cancel, worker_shared)
-                        });
-                        running.push(WorkerHandle { cancel, join });
+                        match thread::Builder::new()
+                            .spawn(move || generate_blocks(id, worker_cancel, worker_shared))
+                        {
+                            Ok(join) => {
+                                running.push(WorkerHandle { cancel, join });
+                                launched = launched.saturating_add(1);
+                            }
+                            Err(err) => {
+                                crate::logging::error(
+                                    "MINR",
+                                    &format!("Failed to launch mining worker: {err}"),
+                                );
+                                break;
+                            }
+                        }
                     }
-                    crate::logging::debug(
-                        "MINR",
-                        &worker_change_line("Launched", num_to_launch, target),
-                    );
+                    if launched > 0 {
+                        crate::logging::debug(
+                            "MINR",
+                            &worker_change_line("Launched", launched, running.len()),
+                        );
+                    }
                 } else if target < running.len() {
                     // Signal the most recently created workers to exit
                     // and retire their handles for later joining.
@@ -849,7 +863,7 @@ fn generate_blocks(id: u64, cancel: Arc<AtomicBool>, shared: SolveShared) {
         if cancel.load(Ordering::Acquire) || shared.quit.load(Ordering::Acquire) {
             break;
         }
-        match subscription.recv_with_timeout() {
+        match subscription.recv_with_timeout_until(&cancel) {
             TemplateRecv::Template(block) => {
                 let prev = block.header.prev_block;
                 // On a genuinely new parent, drop the mined-on-parent
@@ -904,8 +918,15 @@ fn generate_blocks(id: u64, cancel: Arc<AtomicBool>, shared: SolveShared) {
                     worker_cancel: Arc::clone(&cancel),
                     shared: shared.clone(),
                 };
-                let handle = thread::spawn(move || continuous_solve(job));
-                solver = Some((handle, solver_cancel));
+                match thread::Builder::new().spawn(move || continuous_solve(job)) {
+                    Ok(handle) => solver = Some((handle, solver_cancel)),
+                    Err(err) => {
+                        crate::logging::error(
+                            "MINR",
+                            &format!("Failed to launch mining solver: {err}"),
+                        );
+                    }
+                }
             }
             TemplateRecv::Timeout => {}
             TemplateRecv::Canceled => break,
@@ -2025,6 +2046,96 @@ mod tests {
             TOO_MANY_ON_PARENT,
             "too many blocks mined on parent, stopping until there are enough votes on these \
              to make a new block"
+        );
+    }
+
+    #[test]
+    fn stopped_workers_exit_promptly_without_waiting_template_timeout() {
+        let params = dcroxide_chaincfg::regnet_params();
+        let dir = tempfile::tempdir().expect("temp dir");
+        let db = dcroxide_database::Database::create(&dcroxide_database::Options::new(
+            dir.path().join("blocks"),
+            params.net.0,
+        ))
+        .expect("create database");
+        let chain = Arc::new(Mutex::new(
+            Chain::open(db, &params, params.assume_valid, false, 0).expect("open chain"),
+        ));
+        let tx_pool = crate::txmempool::new_shared_tx_pool(
+            Arc::clone(&chain),
+            &params,
+            false,
+            100,
+            10000,
+            false,
+            false,
+        );
+        let sync_manager = Arc::new(Mutex::new(crate::sync::new_sync_manager(
+            Arc::clone(&chain),
+            &params,
+            false,
+            8,
+            1000,
+            Arc::clone(&tx_pool),
+            crate::mixnode::shared_mix_pool(Arc::clone(&chain), params.clone(), &tx_pool),
+        )));
+        let policy = MiningPolicy {
+            block_max_size: params.maximum_block_sizes[0] as u32,
+            tx_min_free_fee: 10000,
+            aggressive_mining: true,
+        };
+        let generator = crate::bgtemplate::start_generator(
+            Arc::clone(&chain),
+            Arc::clone(&tx_pool),
+            params.clone(),
+            Vec::new(),
+            policy.clone(),
+            0,
+            true,
+            crate::sync::SyncGate::always_current(),
+            None,
+            None,
+        );
+        let mut miner = NodeCpuMiner::new(
+            generator.current_handle(),
+            generator.subscribers_handle(),
+            generator.sink(),
+            Arc::clone(&chain),
+            sync_manager,
+            tx_pool,
+            params,
+            policy,
+            0,
+            SyncPeers::new(),
+            true,
+        );
+        let mut runtime = miner.start();
+        let stats = Arc::clone(&miner.speed_stats);
+
+        miner.set_num_workers(2);
+        let start_deadline = Instant::now() + Duration::from_secs(2);
+        while Instant::now() < start_deadline {
+            if stats.lock().expect("stats").len() == 2 {
+                break;
+            }
+            thread::sleep(Duration::from_millis(10));
+        }
+        assert_eq!(stats.lock().expect("stats").len(), 2, "workers started");
+
+        miner.set_num_workers(0);
+        let stop_deadline = Instant::now() + Duration::from_millis(600);
+        while Instant::now() < stop_deadline {
+            if stats.lock().expect("stats").is_empty() {
+                break;
+            }
+            thread::sleep(Duration::from_millis(10));
+        }
+        let remaining = stats.lock().expect("stats").len();
+        runtime.stop();
+        drop(generator);
+        assert_eq!(
+            remaining, 0,
+            "stopped continuous workers must exit promptly instead of blocking on template timeout"
         );
     }
 }
