@@ -576,6 +576,11 @@ fn read_exact_by_deadline<S: Read + SocketTimeout>(
     };
     let mut filled = 0usize;
     if matches!(deadline, ReadDeadline::Unbounded) {
+        // Clear any receive timeout left armed by an earlier budgeted
+        // read so an unbounded read does not inherit a stale slice.
+        if armed.take().is_some() {
+            stream.set_socket_read_timeout(None);
+        }
         // With no budget there is nothing to slice against, so the
         // flag can only be checked before parking in the read.  The
         // peer loop always sets a budget; this is the in-memory test
@@ -1473,6 +1478,45 @@ mod tests {
         assert!(
             raised.iter().all(|t| *t == Some(READ_POLL_INTERVAL)),
             "{raised:?}"
+        );
+    }
+
+    #[test]
+    fn unbounded_read_clears_residual_socket_read_timeout() {
+        let msg = Message::Ping(MsgPing { nonce: 11 });
+        let framed = wire_write_message(&msg, MAX_PROTOCOL_VERSION, NET).expect("frame");
+        let input: Vec<u8> = std::iter::repeat_n(framed.as_slice(), 3)
+            .flatten()
+            .copied()
+            .collect();
+        let mut transport =
+            WireTransport::new(TimeoutProbe::new(input, 32), MAX_PROTOCOL_VERSION, NET);
+
+        transport.set_read_budget(Some(Duration::from_secs(60)));
+        assert_eq!(transport.read_message().expect("budgeted read"), msg);
+        assert_eq!(
+            transport.get_ref().read_timeout.get(),
+            Some(READ_POLL_INTERVAL)
+        );
+
+        let reads_before_unbounded = transport.get_ref().reads_under.len();
+        transport.set_read_budget(None);
+        assert_eq!(transport.read_message().expect("unbounded read"), msg);
+        let unbounded_reads = &transport.get_ref().reads_under[reads_before_unbounded..];
+        assert!(
+            unbounded_reads.iter().all(Option::is_none),
+            "unbounded read must clear residual SO_RCVTIMEO, saw {unbounded_reads:?}"
+        );
+        assert_eq!(transport.get_ref().read_timeout.get(), None);
+
+        // Re-arming a budget afterwards re-sets the socket read timeout.
+        let reads_before_rearm = transport.get_ref().reads_under.len();
+        transport.set_read_budget(Some(Duration::from_secs(60)));
+        assert_eq!(transport.read_message().expect("re-armed read"), msg);
+        let rearmed_reads = &transport.get_ref().reads_under[reads_before_rearm..];
+        assert!(
+            rearmed_reads.iter().all(|t| *t == Some(READ_POLL_INTERVAL)),
+            "re-armed read should set SO_RCVTIMEO again, saw {rearmed_reads:?}"
         );
     }
 
