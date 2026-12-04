@@ -1467,9 +1467,13 @@ impl RpcCpuMiner for NodeCpuMiner {
             });
         }
         let chain = self.chain.lock().expect("chain mutex poisoned");
-        let mut hashes = Vec::with_capacity(n as usize);
-        for height in (orig_height.saturating_add(1))..=target_height {
-            hashes.push(chain.block_hash_by_height(height).unwrap_or(Hash::ZERO));
+        let end_height = target_height.min(chain.best_snapshot().height);
+        let count = usize::try_from(end_height.saturating_sub(orig_height)).unwrap_or(0);
+        let mut hashes = Vec::with_capacity(count);
+        if let Some(start_height) = orig_height.checked_add(1) {
+            for height in start_height..=end_height {
+                hashes.push(chain.block_hash_by_height(height).unwrap_or(Hash::ZERO));
+            }
         }
         Ok(hashes)
     }
@@ -2137,5 +2141,86 @@ mod tests {
             remaining, 0,
             "stopped continuous workers must exit promptly instead of blocking on template timeout"
         );
+    }
+
+    #[test]
+    fn generate_n_blocks_on_quit_returns_only_landed_blocks() {
+        let params = dcroxide_chaincfg::regnet_params();
+        let dir = tempfile::tempdir().expect("temp dir");
+        let db = dcroxide_database::Database::create(&dcroxide_database::Options::new(
+            dir.path().join("blocks"),
+            params.net.0,
+        ))
+        .expect("create database");
+        let chain = Arc::new(Mutex::new(
+            Chain::open(db, &params, params.assume_valid, false, 0).expect("open chain"),
+        ));
+        let tx_pool = crate::txmempool::new_shared_tx_pool(
+            Arc::clone(&chain),
+            &params,
+            false,
+            100,
+            10000,
+            false,
+            false,
+        );
+        let sync_manager = Arc::new(Mutex::new(crate::sync::new_sync_manager(
+            Arc::clone(&chain),
+            &params,
+            false,
+            8,
+            1000,
+            Arc::clone(&tx_pool),
+            crate::mixnode::shared_mix_pool(Arc::clone(&chain), params.clone(), &tx_pool),
+        )));
+        let policy = MiningPolicy {
+            block_max_size: params.maximum_block_sizes[0] as u32,
+            tx_min_free_fee: 10000,
+            aggressive_mining: true,
+        };
+        let generator = crate::bgtemplate::start_generator(
+            Arc::clone(&chain),
+            Arc::clone(&tx_pool),
+            params.clone(),
+            Vec::new(),
+            policy.clone(),
+            0,
+            true,
+            crate::sync::SyncGate::always_current(),
+            None,
+            None,
+        );
+        let mut miner = NodeCpuMiner::new(
+            generator.current_handle(),
+            generator.subscribers_handle(),
+            generator.sink(),
+            Arc::clone(&chain),
+            sync_manager,
+            tx_pool,
+            params,
+            policy,
+            0,
+            SyncPeers::new(),
+            true,
+        );
+        let mut runtime = miner.start();
+        runtime.signal_quit();
+
+        let landed = miner
+            .generate_n_blocks(100)
+            .expect("quit returns landed blocks");
+        assert!(
+            landed.is_empty(),
+            "expected no hashes when 0 blocks landed before quit, got {}",
+            landed.len()
+        );
+
+        let landed_max = miner
+            .generate_n_blocks(u32::MAX)
+            .expect("u32::MAX request on quit must not allocate for unmined heights");
+        assert!(landed_max.is_empty());
+
+        runtime.stop();
+        drop(generator);
     }
 }
