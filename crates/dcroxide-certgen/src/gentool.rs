@@ -122,58 +122,50 @@ impl ToolKeyPair {
 
     /// Go `x509.MarshalPKCS8PrivateKey` for this key.
     pub fn marshal_pkcs8(&self) -> Result<Vec<u8>, String> {
+        use p256::elliptic_curve::zeroize::Zeroizing;
         let ec = |scalar: &[u8], key_len: usize, curve_oid: &[u64], public: &[u8]| {
             // The inner ECPrivateKey omits the curve parameters when
             // wrapped in PKCS#8 (Go `marshalECPrivateKeyWithOID` with
             // a nil OID); the curve rides the AlgorithmIdentifier.
-            let mut padded = vec![0u8; key_len.saturating_sub(scalar.len())];
+            let mut padded = Zeroizing::new(vec![0u8; key_len.saturating_sub(scalar.len())]);
             padded.extend_from_slice(scalar);
-            let inner = der::sequence(
-                &[
-                    der::integer_u64(1),
-                    der::octet_string(&padded),
-                    der::context(1, &der::bit_string(public)),
-                ]
-                .concat(),
-            );
+            let key_octet = Zeroizing::new(der::octet_string(&padded));
+            let mut inner_body = Zeroizing::new(Vec::new());
+            inner_body.extend_from_slice(&der::integer_u64(1));
+            inner_body.extend_from_slice(&key_octet);
+            inner_body.extend_from_slice(&der::context(1, &der::bit_string(public)));
+            let inner = Zeroizing::new(der::sequence(&inner_body));
+            let inner_octet = Zeroizing::new(der::octet_string(&inner));
             let mut alg = der::oid(&[1, 2, 840, 10045, 2, 1]);
             alg.extend_from_slice(&der::oid(curve_oid));
-            der::sequence(
-                &[
-                    der::integer_u64(0),
-                    der::sequence(&alg),
-                    der::octet_string(&inner),
-                ]
-                .concat(),
-            )
+            let mut outer_body = Zeroizing::new(Vec::new());
+            outer_body.extend_from_slice(&der::integer_u64(0));
+            outer_body.extend_from_slice(&der::sequence(&alg));
+            outer_body.extend_from_slice(&inner_octet);
+            der::sequence(&outer_body)
         };
         Ok(match self {
-            ToolKeyPair::P256(key) => ec(
-                &key.to_bytes(),
-                32,
-                &[1, 2, 840, 10045, 3, 1, 7],
-                &self.public_bytes(),
-            ),
-            ToolKeyPair::P384(key) => ec(
-                &key.to_bytes(),
-                48,
-                &[1, 3, 132, 0, 34],
-                &self.public_bytes(),
-            ),
-            ToolKeyPair::P521(key) => ec(
-                &key.to_bytes(),
-                66,
-                &[1, 3, 132, 0, 35],
-                &self.public_bytes(),
-            ),
-            ToolKeyPair::Ed25519(seed) => der::sequence(
-                &[
-                    der::integer_u64(0),
-                    der::sequence(&der::oid(&[1, 3, 101, 112])),
-                    der::octet_string(&der::octet_string(seed)),
-                ]
-                .concat(),
-            ),
+            ToolKeyPair::P256(key) => {
+                let raw = Zeroizing::new(key.to_bytes());
+                ec(&raw, 32, &[1, 2, 840, 10045, 3, 1, 7], &self.public_bytes())
+            }
+            ToolKeyPair::P384(key) => {
+                let raw = Zeroizing::new(key.to_bytes());
+                ec(&raw, 48, &[1, 3, 132, 0, 34], &self.public_bytes())
+            }
+            ToolKeyPair::P521(key) => {
+                let raw = Zeroizing::new(key.to_bytes());
+                ec(&raw, 66, &[1, 3, 132, 0, 35], &self.public_bytes())
+            }
+            ToolKeyPair::Ed25519(seed) => {
+                let inner = Zeroizing::new(der::octet_string(seed));
+                let outer = Zeroizing::new(der::octet_string(&inner));
+                let mut body = Zeroizing::new(Vec::new());
+                body.extend_from_slice(&der::integer_u64(0));
+                body.extend_from_slice(&der::sequence(&der::oid(&[1, 3, 101, 112])));
+                body.extend_from_slice(&outer);
+                der::sequence(&body)
+            }
         })
     }
 }
@@ -182,8 +174,9 @@ impl ToolKeyPair {
 /// unknown one).  The EC scalars use rejection sampling over system
 /// randomness like Go's `ecdsa.GenerateKey`.
 pub fn generate_key(algo: &str) -> Option<ToolKeyPair> {
-    let scalar = |len: usize| -> Vec<u8> {
-        let mut bytes = vec![0u8; len];
+    use p256::elliptic_curve::zeroize::Zeroizing;
+    let scalar = |len: usize| -> Zeroizing<Vec<u8>> {
+        let mut bytes = Zeroizing::new(vec![0u8; len]);
         getrandom::fill(&mut bytes).expect("system randomness");
         bytes
     };

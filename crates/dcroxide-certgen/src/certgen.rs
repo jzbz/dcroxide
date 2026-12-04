@@ -6,6 +6,7 @@
 #![allow(clippy::arithmetic_side_effects)]
 
 use p256::ecdsa::signature::Signer;
+use p256::elliptic_curve::zeroize::{Zeroize, Zeroizing};
 
 use crate::x509::{SigAlg, Template};
 use crate::{der, pem, punycode, x509};
@@ -213,6 +214,12 @@ pub struct CertParts {
     pub key_der: Vec<u8>,
 }
 
+impl Drop for CertParts {
+    fn drop(&mut self) {
+        self.key_der.zeroize();
+    }
+}
+
 /// Generate a new PEM-encoded x.509 certificate pair with new ECDSA
 /// keys (dcrd `NewTLSCertPair`).
 pub fn new_tls_cert_pair<E: CertEnv>(
@@ -252,7 +259,7 @@ pub fn new_tls_cert_pair_parts<E: CertEnv>(
     // 2^256 that a rejection is vanishingly rare, which is why this was
     // invisible while the curve was hardcoded.
     let scalar = loop {
-        let candidate = env.ec_private_scalar(curve);
+        let candidate = Zeroizing::new(env.ec_private_scalar(curve));
         let accepted = match curve {
             Curve::P256 => p256::ecdsa::SigningKey::from_slice(&candidate).is_ok(),
             Curve::P521 => p521::ecdsa::SigningKey::from_slice(&candidate).is_ok(),
@@ -326,12 +333,12 @@ pub fn new_ed25519_tls_cert_pair_parts<E: CertEnv>(
     if valid_until_unix < now {
         return Err("validUntil would create an already-expired certificate".to_string());
     }
-    let seed = env.ed25519_seed();
+    let seed = Zeroizing::new(env.ed25519_seed());
     // The Ed25519 variant performs no IDNA conversion, so a non-ASCII
     // hostname flows into the SAN and fails certificate creation.
     let template = build_template(env, now, organization, valid_until_unix, extra_hosts, false)?;
 
-    let secret = dcroxide_dcrec::edwards::SecretKey::from_seed(seed);
+    let secret = dcroxide_dcrec::edwards::SecretKey::from_seed(*seed);
     let public = secret.public_key().serialize().to_vec();
     let alg = SigAlg::Ed25519;
     let tbs = x509::build_tbs(&template, &alg, &public)?;
@@ -347,30 +354,27 @@ pub fn new_ed25519_tls_cert_pair_parts<E: CertEnv>(
 
 /// RFC 5915 ECPrivateKey encoding (Go `x509.MarshalECPrivateKey`).
 fn sec1_key(scalar: &[u8], key_len: usize, curve_oid: &[u64], public: &[u8]) -> Vec<u8> {
-    let mut padded = vec![0u8; key_len.saturating_sub(scalar.len())];
+    let mut padded = Zeroizing::new(vec![0u8; key_len.saturating_sub(scalar.len())]);
     padded.extend_from_slice(scalar);
-    der::sequence(
-        &[
-            der::integer_u64(1),
-            der::octet_string(&padded),
-            der::context(0, &der::oid(curve_oid)),
-            der::context(1, &der::bit_string(public)),
-        ]
-        .concat(),
-    )
+    let key_octet = Zeroizing::new(der::octet_string(&padded));
+    let mut body = Zeroizing::new(Vec::new());
+    body.extend_from_slice(&der::integer_u64(1));
+    body.extend_from_slice(&key_octet);
+    body.extend_from_slice(&der::context(0, &der::oid(curve_oid)));
+    body.extend_from_slice(&der::context(1, &der::bit_string(public)));
+    der::sequence(&body)
 }
 
 /// PKCS#8 encoding of an Ed25519 private key (Go
 /// `x509.MarshalPKCS8PrivateKey`).
 fn pkcs8_ed25519_key(seed: &[u8; 32]) -> Vec<u8> {
-    der::sequence(
-        &[
-            der::integer_u64(0),
-            der::sequence(&der::oid(&[1, 3, 101, 112])),
-            der::octet_string(&der::octet_string(seed)),
-        ]
-        .concat(),
-    )
+    let inner = Zeroizing::new(der::octet_string(seed));
+    let outer = Zeroizing::new(der::octet_string(&inner));
+    let mut body = Zeroizing::new(Vec::new());
+    body.extend_from_slice(&der::integer_u64(0));
+    body.extend_from_slice(&der::sequence(&der::oid(&[1, 3, 101, 112])));
+    body.extend_from_slice(&outer);
+    der::sequence(&body)
 }
 
 #[cfg(test)]

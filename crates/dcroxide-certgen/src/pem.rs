@@ -37,7 +37,7 @@ pub fn encode(block_type: &str, der: &[u8]) -> Vec<u8> {
     out.push_str("-----BEGIN ");
     out.push_str(block_type);
     out.push_str("-----\n");
-    let b64 = base64_std(der);
+    let b64 = p256::elliptic_curve::zeroize::Zeroizing::new(base64_std(der));
     for chunk in b64.as_bytes().chunks(64) {
         out.push_str(core::str::from_utf8(chunk).expect("ascii"));
         out.push('\n');
