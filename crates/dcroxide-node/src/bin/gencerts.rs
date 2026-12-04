@@ -5,12 +5,13 @@
 //! and exit codes (help exits 0, parse and fatal errors exit 1, a
 //! wrong argument count prints the help to stderr and exits 2).
 
-use std::io::Write;
+use std::path::Path;
 
 use dcroxide_certgen::gentool::{
     GenEnv, create_issued_cert, generate_authority, generate_key, load_ca_pair, pem_private_key,
 };
 use dcroxide_node::flags::{OptKind, OptSpec, ScanMode};
+use dcroxide_node::secretfile::{write_owner_only, write_with_mode};
 
 /// The gencerts option registry (the go-flags struct tags of dcrd's
 /// `config`, plus the help option go-flags registers itself).
@@ -142,22 +143,6 @@ impl GenEnv for OsEnv {
         getrandom::fill(&mut bytes).expect("system randomness");
         bytes.to_vec()
     }
-}
-
-/// Write a file with the given unix permission bits (Go
-/// `os.WriteFile`'s mode; no-op permissions off unix).
-fn write_file(name: &str, data: &[u8], mode: u32) -> std::io::Result<()> {
-    let mut open = std::fs::OpenOptions::new();
-    open.write(true).create(true).truncate(true);
-    #[cfg(unix)]
-    {
-        use std::os::unix::fs::OpenOptionsExt;
-        open.mode(mode);
-    }
-    #[cfg(not(unix))]
-    let _ = mode;
-    let mut f = open.open(name)?;
-    f.write_all(data)
 }
 
 fn main() {
@@ -301,10 +286,10 @@ fn main() {
         fatalf(&format!("key file \"{keyname}\" already exists\n"));
     }
 
-    if let Err(e) = write_file(&certname, &cert.pem, 0o644) {
+    if let Err(e) = write_with_mode(Path::new(&certname), &cert.pem, 0o644) {
         fatalf(&format!("cannot write cert: {e}\n"));
     }
-    if let Err(e) = write_file(&keyname, &key_block, 0o600) {
+    if let Err(e) = write_owner_only(Path::new(&keyname), &key_block) {
         let _ = std::fs::remove_file(&certname);
         fatalf(&format!("cannot write key: {e}\n"));
     }

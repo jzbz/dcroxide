@@ -346,3 +346,30 @@ fn gencerts_refuses_an_unreadable_ca_key_with_gos_cause() {
 
     let _ = std::fs::remove_dir_all(&dir);
 }
+
+#[cfg(unix)]
+#[test]
+fn gencerts_force_tightens_existing_permissive_key_file() {
+    use std::os::unix::fs::PermissionsExt;
+
+    let dir = scratch("gencerts-perm");
+    let path = |name: &str| dir.join(name).to_string_lossy().into_owned();
+    let (cert, key) = (path("cert.pem"), path("key.pem"));
+
+    std::fs::write(&key, "old").expect("seed key");
+    std::fs::set_permissions(&key, std::fs::Permissions::from_mode(0o644)).expect("chmod 0644");
+
+    let (_, stderr, code) = run_gencerts(&["-f", "-o", "test-ca", &cert, &key]);
+    assert_eq!(code, 0, "stderr: {stderr}");
+
+    let mode = std::fs::metadata(&key)
+        .expect("stat key")
+        .permissions()
+        .mode()
+        & 0o777;
+    let _ = std::fs::remove_dir_all(&dir);
+    assert_eq!(
+        mode, 0o600,
+        "gencerts -f must tighten pre-existing permissive key file to 0600, got {mode:#o}"
+    );
+}
