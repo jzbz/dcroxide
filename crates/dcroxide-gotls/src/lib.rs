@@ -217,7 +217,8 @@ mod server;
 
 pub use clientcert::{
     ClientCaPool, DroppedChains, GoClientCertVerifier, InvalidPolicies, NO_CLIENT_CAS,
-    NoValidChains, NotAuthorizedToSign, fuzz_client_cert,
+    NoValidChains, NotAuthorizedToSign, clear_client_refusal, fuzz_client_cert,
+    take_client_refusal,
 };
 pub use pem::{GoPemBlock, go_certificate_blocks, go_key_block, go_pem_decode};
 pub use records::{GoRecordChecks, fuzz_record_checks};

@@ -3552,7 +3552,7 @@ fn note_client_refusal(refusal: Option<ClientRefusal>) {
 
 /// Forget any client refusal noted on this thread, as a handshake
 /// begins.
-pub(crate) fn clear_client_refusal() {
+pub fn clear_client_refusal() {
     note_client_refusal(None);
 }
 
@@ -3574,7 +3574,7 @@ pub(crate) fn clear_client_refusal() {
 /// (`handshake_server.go:796-797`, `handshake_server_tls13.go:1101-1104`),
 /// which Go sends `decrypt_error` for, as rustls does for both errors it
 /// is noted with.
-pub(crate) fn take_client_refusal(err: &rustls::Error) -> Option<String> {
+pub fn take_client_refusal(err: &rustls::Error) -> Option<String> {
     use rustls::CertificateError as C;
     let noted = CLIENT_REFUSAL.with(std::cell::Cell::take)?;
     let rustls::Error::InvalidCertificate(err) = err else {

@@ -1305,11 +1305,10 @@ pub fn handshake(
             if let Err(err) = conn.process_new_packets() {
                 // rustls queues the alert Go would send for most refusals.
                 let _ = flush_tls(&mut conn, &mut sock, &name, &mut checks);
-                // A client's handshake signature that failed was noted in
-                // Go's words by the verifier, rustls's error lacking the
-                // key they name.
-                return Err(crate::clientcert::take_client_refusal(&err)
-                    .unwrap_or_else(|| go_error_text(&err, Some(&hello))));
+                // A client's handshake signature or certificate refusal was
+                // noted in Go's words by the verifier, and `go_error_text`
+                // takes it before falling back to rustls's error mapping.
+                return Err(go_error_text(&err, Some(&hello)));
             }
         }
         if let Some((_, refusal)) = refused {
@@ -1410,6 +1409,9 @@ pub(crate) fn go_error_text_for_tests(err: &rustls::Error) -> String {
 /// `handshake_server_tls13.go`, `conn.go`); rustls's own description
 /// otherwise.  `hello` is the ClientHello, once it has been read.
 pub fn go_error_text(err: &rustls::Error, hello: Option<&HelloFacts>) -> String {
+    if let Some(text) = crate::clientcert::take_client_refusal(err) {
+        return text;
+    }
     use rustls::{CertificateError, Error, InvalidMessage, PeerIncompatible, PeerMisbehaved};
     let tls13 = hello.is_some_and(HelloFacts::offers_tls13);
     let no_suite = || {
@@ -4219,5 +4221,27 @@ mod tests {
         assert_eq!(refusal.text, TLS13_ONLY_KEY_REFUSED);
         assert_eq!(refusal.record(), [0x15, 0x03, 0x03, 0x00, 0x02, 0x02, 80]);
         assert!(configs.choose(&tls13).is_ok());
+    }
+
+    #[test]
+    fn go_error_text_surfaces_stashed_client_refusal() {
+        use rustls::internal::msgs::codec::{Codec, Reader};
+        use rustls::server::danger::ClientCertVerifier as _;
+        let (cert_pem, _) = cert_pair();
+        let blocks = crate::pem::go_certificate_blocks(&cert_pem).expect("cert blocks");
+        let leaf = blocks[0].clone();
+        let pool = crate::clientcert::ClientCaPool::new();
+        let verifier = crate::clientcert::GoClientCertVerifier::new(pool).expect("verifier");
+        let scheme = u16::from(rustls::SignatureScheme::ECDSA_NISTP256_SHA256).to_be_bytes();
+        let encoded = [scheme[0], scheme[1], 0, 4, 0, 0, 0, 0];
+        let dss = rustls::DigitallySignedStruct::read(&mut Reader::init(&encoded)).expect("dss");
+        let err = verifier
+            .verify_tls13_signature(b"transcript", &leaf, &dss)
+            .expect_err("malformed client signature must fail");
+        let text = go_error_text(&err, None);
+        assert!(
+            text.starts_with("tls: invalid signature by the client certificate: "),
+            "go_error_text must surface stashed ClientRefusal, got: {text}"
+        );
     }
 }
