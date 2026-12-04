@@ -117,6 +117,15 @@ fn drive(store: &Path) {
     File::create(store.join("new.bin"))
         .and_then(|mut f| f.write_all(&[0x33; 777]))
         .expect("new file");
+
+    let wronly = OpenOptions::new()
+        .write(true)
+        .open(store.join("wronly.bin"))
+        .expect("open wronly");
+    wronly
+        .write_all_at(&[0xdd; 1024], 512)
+        .expect("wronly overwrite");
+    wronly.set_len(1024).expect("wronly shrink");
 }
 
 fn available(tool: &str) -> bool {
@@ -177,6 +186,7 @@ fn powerloss_replay_restores_each_file_to_its_last_sync() {
         ("grow.bin", 4096, 4),
         ("vec.bin", 64 * 1024, 5),
         ("synced.bin", 8192, 6),
+        ("wronly.bin", 4096, 7),
     ] {
         let data = pattern(len, seed);
         fs::write(store.join(name), &data).expect("baseline");

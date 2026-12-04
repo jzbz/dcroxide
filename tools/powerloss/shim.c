@@ -222,12 +222,29 @@ static void save_range(char type, int fd, uint64_t off, uint64_t len) {
     if (off < prevlen) end = prevlen - off < len ? prevlen : off + len;
     // Nothing to keep (an append, a growing truncate): the length alone.
     if (end == off) { emit(type, path, off, NULL, 0, prevlen); return; }
+    int saved_errno = errno;
+    int rfd = fd;
+    int opened_ro = 0;
     for (uint64_t pos = off; pos < end; pos += chunk) {
         uint32_t keep = (uint32_t)(end - pos < chunk ? end - pos : chunk);
         // pread through the real symbol: this read must not be recorded.
-        if (pread(fd, old, keep, (off_t)pos) != (ssize_t)keep) keep = 0;
+        ssize_t n = pread(rfd, old, keep, (off_t)pos);
+        if (n < 0 && errno == EBADF && !opened_ro && real_open) {
+            // O_WRONLY descriptors reject pread with EBADF; open a
+            // separate read-only handle on the tracked path to read the
+            // bytes about to be overwritten or truncated away.
+            int ro = real_open(path, O_RDONLY | O_CLOEXEC, 0);
+            if (ro >= 0) {
+                rfd = ro;
+                opened_ro = 1;
+                n = pread(rfd, old, keep, (off_t)pos);
+            }
+        }
+        if (n != (ssize_t)keep) keep = 0;
         emit(type, path, pos, old, keep, prevlen);
     }
+    if (opened_ro && real_close) real_close(rfd);
+    errno = saved_errno;
 }
 
 static void save_before(int fd, uint64_t off, size_t len) {
