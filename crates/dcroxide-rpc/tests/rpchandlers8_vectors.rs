@@ -444,8 +444,13 @@ fn fee_and_node_info_handler_slice_matches_dcrd() {
     assert_eq!(cases, 39, "unexpected case count");
 }
 
+/// dcrd computes `best.Height - depth` in Go's wrapping int64, so an
+/// extreme negative depth wraps to a negative finish height, is clamped
+/// to 0, and verifies the whole chain.  Every block fetch fails here, so
+/// the result says whether any block was visited: `false` for a depth
+/// that reaches back into the chain, `true` for one that verifies none.
 #[test]
-fn verify_chain_extreme_negative_depth_does_not_overflow() {
+fn verify_chain_extreme_depths_wrap_like_go() {
     let params = mainnet_params();
     let block: MsgBlock = VECTORS
         .lines()
@@ -461,7 +466,7 @@ fn verify_chain_extreme_negative_depth_does_not_overflow() {
         header: block.header,
         block,
         best_height: 10,
-        block_by_height: Ok(()),
+        block_by_height: Err("no block".to_string()),
         height_range: Ok(()),
         header_by_height: Ok(()),
         header_by_hash: Ok(()),
@@ -508,9 +513,16 @@ fn verify_chain_extreme_negative_depth_does_not_overflow() {
         rpc_limit_user: String::new(),
         rpc_limit_pass: String::new(),
     });
-    for depth in [i64::MIN, i64::MIN + 1, -100, i64::MAX] {
+    for (depth, visits_blocks) in [
+        (i64::MIN, true),
+        (i64::MIN + 1, true),
+        (-100, false),
+        (0, false),
+        (1, true),
+        (i64::MAX, true),
+    ] {
         let cmd = GoValue::Struct(vec![GoValue::Int(0), GoValue::Int(depth)]);
         let got = handlers::handle_verify_chain(&server, &cmd).expect("verifychain should succeed");
-        assert_eq!(got, GoValue::Bool(true), "depth {depth}");
+        assert_eq!(got, GoValue::Bool(!visits_blocks), "depth {depth}");
     }
 }

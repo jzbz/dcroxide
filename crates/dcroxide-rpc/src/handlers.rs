@@ -3567,10 +3567,16 @@ pub fn handle_tx_fee_info<C: RpcChain>(
 /// feeds the boolean result.
 fn verify_chain<C: RpcChain>(server: &Server<C>, level: i64, depth: i64) -> Result<(), ()> {
     let best = server.cfg.chain.best_snapshot();
-    let finish_height = best.height.saturating_sub(depth).max(0);
+    // Go's int64 subtraction wraps, so an extreme negative depth wraps
+    // to a negative finish height and is clamped to 0 (verifying the
+    // whole chain); `wrapping_sub` keeps that without a debug panic.
+    let mut finish_height = best.height.wrapping_sub(depth);
+    if finish_height < 0 {
+        finish_height = 0;
+    }
     crate::log::info(&format!(
         "Verifying chain for {} blocks at level {level}",
-        best.height.saturating_sub(finish_height).max(0)
+        best.height.wrapping_sub(finish_height)
     ));
 
     let mut height = best.height;
