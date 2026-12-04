@@ -1179,6 +1179,7 @@ fn serve_ws_reads<S: Read + Write>(
             let mut conn = conn.lock().unwrap_or_else(|poisoned| poisoned.into_inner());
             if drain_before_read(&mut conn, outbound, READER_DRAIN_BUDGET).is_err() {
                 write_failed.store(true, std::sync::atomic::Ordering::SeqCst);
+                break;
             }
             conn.read_message(read_limit)
         };
@@ -2464,5 +2465,57 @@ mod tests {
         assert_eq!(mgr.num_clients(), 1, "the admitted client is untouched");
         drop(admitted);
         assert_eq!(mgr.num_clients(), 0);
+    }
+
+    #[test]
+    fn drain_failure_exits_read_loop_without_reading() {
+        use std::sync::atomic::{AtomicBool, Ordering};
+
+        struct FailWriteTrackRead {
+            read_called: Arc<AtomicBool>,
+        }
+        impl Read for FailWriteTrackRead {
+            fn read(&mut self, _buf: &mut [u8]) -> std::io::Result<usize> {
+                self.read_called.store(true, Ordering::SeqCst);
+                Ok(0)
+            }
+        }
+        impl Write for FailWriteTrackRead {
+            fn write(&mut self, _buf: &[u8]) -> std::io::Result<usize> {
+                Err(std::io::Error::new(
+                    std::io::ErrorKind::BrokenPipe,
+                    "broken pipe",
+                ))
+            }
+            fn flush(&mut self) -> std::io::Result<()> {
+                Ok(())
+            }
+        }
+
+        let (_dir, server) = genesis_rpc_server();
+        let read_called = Arc::new(AtomicBool::new(false));
+        let conn = Mutex::new(WsConn::new(FailWriteTrackRead {
+            read_called: Arc::clone(&read_called),
+        }));
+        let outbound: Arc<OutboundQueue> = Arc::default();
+        outbound.push_notification("{\"method\":\"blockconnected\"}".to_string());
+        let write_failed = AtomicBool::new(false);
+        let state = Arc::new(Mutex::new(WsClient::new(1)));
+        let shutdown = Arc::new(AtomicBool::new(false));
+
+        serve_ws_reads(
+            &conn,
+            &outbound,
+            &write_failed,
+            &state,
+            "127.0.0.1:1234",
+            &server,
+            &shutdown,
+        );
+        assert!(write_failed.load(Ordering::SeqCst));
+        assert!(
+            !read_called.load(Ordering::SeqCst),
+            "serve_ws_reads must break on drain_before_read error without calling read_message"
+        );
     }
 }
