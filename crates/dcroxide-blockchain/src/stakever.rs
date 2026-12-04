@@ -158,7 +158,7 @@ pub fn calc_past_median_time(view: &impl VersionChainView, height: i64) -> i64 {
         timestamps.len() < MEDIAN_TIME_BLOCKS
     });
     timestamps.sort_unstable();
-    timestamps[timestamps.len() / 2]
+    timestamps.get(timestamps.len() / 2).copied().unwrap_or(0)
 }
 
 /// The final node of the previous stake version interval, or `None`
@@ -514,4 +514,23 @@ pub fn calc_stake_version(view: &impl VersionChainView, prev_height: i64, params
         view.cache_stake_version(hash, version);
     }
     version
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    struct EmptyView;
+
+    impl VersionChainView for EmptyView {
+        fn node(&self, _height: i64) -> Option<VersionNode> {
+            None
+        }
+    }
+
+    #[test]
+    fn calc_past_median_time_missing_height_returns_zero() {
+        assert_eq!(calc_past_median_time(&EmptyView, 5), 0);
+        assert_eq!(calc_past_median_time(&EmptyView, -1), 0);
+    }
 }
