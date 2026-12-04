@@ -142,12 +142,11 @@ fn db_fetch_block_hash_by_serialized_id(
     // dcrd's `copy(hash[:], hashBytes)` (`txindex.go:157-167`) truncates
     // a short row into a zero-padded hash and reports no error, so the
     // corruption surfaces later as a recoverable block-not-found.
-    // Slicing panics instead -- and `TxIndex::new`'s recovery scan calls
-    // this behind `is_err()`, where a panic is not an error but an abort,
-    // so one short row would fail every startup in a loop.  Fail the way
-    // the siblings do (`db_fetch_tx_index_entry` below,
-    // `db_fetch_indexer_tip` in `common.rs`): a typed corruption error,
-    // which the scan reads as a missing id and the lookup paths surface.
+    // Slicing panics instead, so fail the way the siblings do
+    // (`db_fetch_tx_index_entry` below, `db_fetch_indexer_tip` in
+    // `common.rs`): return a typed corruption error for lookup callers
+    // (`db_fetch_tx_index_entry`).  `TxIndex::new`'s highest-used-id
+    // scan uses `block_id_used` below rather than this helper.
     if hash_bytes.len() < HASH_SIZE {
         return Err(make_db_err(
             dcroxide_database::ErrorKind::Corruption,
