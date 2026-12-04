@@ -7082,8 +7082,22 @@ impl Chain {
                 self.header_commitments.remove(&raw);
             }
 
-            // Treasury rows are written at connect, so a side-chain row
-            // can outlive its body in `blocks`; sweep them on their own.
+            // Connect-time mirrors (`filters`, `header_commitments`,
+            // `treasury_state`) can outlive their body in `blocks` when
+            // a previously evicted block is reconnected from disk and
+            // later disconnected onto a side chain; sweep each on its
+            // own.
+            let stale_non_genesis = |raw: &[u8; 32]| match self.index.lookup_node(&Hash(*raw)) {
+                Some(id) => {
+                    let height = self.store.node(id).height;
+                    height > 0 && height < keep_from
+                }
+                None => false,
+            };
+            self.filters.retain(|raw, _| !stale_non_genesis(raw));
+            self.header_commitments
+                .retain(|raw, _| !stale_non_genesis(raw));
+
             let stale: Vec<[u8; 32]> = self
                 .treasury_state
                 .keys()
@@ -15047,5 +15061,59 @@ mod tests {
             assert_eq!(chain.index.best_header(), Some(node), "header {i}");
             prev = node;
         }
+    }
+
+    #[test]
+    fn prune_chain_memory_sweeps_filters_and_header_commitments_without_body() {
+        let params = dcroxide_chaincfg::regnet_params();
+        let dir = tempfile::tempdir().expect("tempdir");
+        let opts = dcroxide_database::Options::new(dir.path().join("chain"), params.net.0);
+        let db = dcroxide_database::Database::create(&opts).expect("create database");
+        let mut chain = Chain::open(db, &params, Hash::ZERO, false, 0).expect("open chain");
+
+        let mut now = 0;
+        let mut bf4 = None;
+        for line in include_str!("../tests/data/fullblock_vectors.txt").lines() {
+            let f: Vec<&str> = line.split(' ').collect();
+            match f[0] {
+                "now" => now = f[1].parse().expect("now"),
+                "accept" => {
+                    let (block, _) =
+                        MsgBlock::from_bytes(&dcroxide_testutil::unhex(f[4])).expect("block");
+                    if f[1] == "bf4" {
+                        bf4 = Some(block);
+                        break;
+                    }
+                    let (_, errs) = chain.process_block(&block, now, &params);
+                    assert!(errs.is_empty(), "{}: {errs:?}", f[1]);
+                }
+                _ => {}
+            }
+        }
+        let bf4 = bf4.expect("bf4 in the battery");
+        let old_tip = chain.best_chain.tip().expect("old tip");
+        let side_hash = chain.store.node(old_tip).hash;
+
+        // Reorg onto bf4 so old_tip becomes a disconnected side-chain block
+        // whose connect-time mirrors remain in memory.
+        let (_, errs) = chain.process_block(&bf4, now, &params);
+        assert!(errs.is_empty(), "{errs:?}");
+        assert!(chain.filters.contains_key(&side_hash.0));
+        assert!(chain.header_commitments.contains_key(&side_hash.0));
+
+        // Simulate a block whose body was already evicted from `blocks`
+        // before being reconnected from disk and later disconnected.
+        chain.blocks.remove(&side_hash.0);
+
+        chain.prune_chain_memory(1);
+
+        assert!(
+            !chain.filters.contains_key(&side_hash.0),
+            "stale side-chain filter was not swept when body was absent from blocks"
+        );
+        assert!(
+            !chain.header_commitments.contains_key(&side_hash.0),
+            "stale side-chain header_commitments was not swept when body was absent from blocks"
+        );
     }
 }
