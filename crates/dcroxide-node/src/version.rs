@@ -10,15 +10,10 @@
 
 use std::sync::OnceLock;
 
+use dcroxide_rpc::version::SEMANTIC_ALPHABET;
+pub use dcroxide_rpc::version::{VERSION, normalize_string};
+
 use crate::gostd::go_quote;
-
-/// The allowed characters for the pre-release and build metadata
-/// portions of a semantic version string (dcrd `semanticAlphabet`).
-const SEMANTIC_ALPHABET: &str = "0123456789ABCDEFGHIJKLMNOPQRSTUVWXYZabcdefghijklmnopqrstuvwxyz-.";
-
-/// The application version per the semantic versioning 2.0.0 spec
-/// (dcrd `Version` at master `452c1a6c`, the campaign parity target).
-pub const VERSION: &str = "2.2.0-pre";
 
 /// The parsed semantic version components.
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -160,12 +155,4 @@ pub fn parse_sem_ver(s: &str) -> Result<SemVer, String> {
         pre_release: pre.to_string(),
         build_metadata: build.to_string(),
     })
-}
-
-/// Strip all characters which are not valid in semantic versioning
-/// pre-release and build metadata strings (dcrd `NormalizeString`).
-pub fn normalize_string(s: &str) -> String {
-    s.chars()
-        .filter(|r| SEMANTIC_ALPHABET.contains(*r))
-        .collect()
 }

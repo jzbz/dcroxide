@@ -8,7 +8,8 @@
 
 /// The allowed characters for the pre-release and build metadata
 /// portions of a semantic version string (dcrd `semanticAlphabet`).
-const SEMANTIC_ALPHABET: &str = "0123456789ABCDEFGHIJKLMNOPQRSTUVWXYZabcdefghijklmnopqrstuvwxyz-.";
+pub const SEMANTIC_ALPHABET: &str =
+    "0123456789ABCDEFGHIJKLMNOPQRSTUVWXYZabcdefghijklmnopqrstuvwxyz-.";
 
 /// The full semantic version string (dcrd `version.String()`).
 pub const VERSION: &str = "2.2.0-pre";
