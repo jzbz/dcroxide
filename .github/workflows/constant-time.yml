@@ -153,7 +153,7 @@ jobs:
     # The runner and the backends follow from the leg's name, since a
     # matrix's include would bring back, as a job of its own, a leg the
     # list leaves out.
-    runs-on: ${{ startsWith(matrix.leg, 'arm64') && 'ubuntu-24.04-arm' || 'ubuntu-latest' }}
+    runs-on: ${{ startsWith(matrix.leg, 'arm64') && 'ubuntu-26.04-arm' || 'ubuntu-latest' }}
     env:
       # x86_64 and arm64 take the backends each crate picks for the
       # processor. On x86_64, at run time: AES-NI, CLMUL, SSE2 or AVX2 for
@@ -415,7 +415,7 @@ jobs:
         # without it, where k256 multiplies by `lincomb`: the two paths a
         # secret scalar can take to the generator's multiple.
         tables: [table, no-table]
-    runs-on: ${{ matrix.arch == 'arm64' && 'ubuntu-24.04-arm' || 'ubuntu-latest' }}
+    runs-on: ${{ matrix.arch == 'arm64' && 'ubuntu-26.04-arm' || 'ubuntu-latest' }}
     env:
       # The budget, as the first job sets it: 10 s a target on pushes and
       # pull requests, 60 s nightly and on dispatch unless it says. At

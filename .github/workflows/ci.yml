@@ -90,13 +90,13 @@ jobs:
     strategy:
       fail-fast: false
       matrix:
-        # ubuntu-24.04-arm is there for consensus consistency, not
+        # ubuntu-26.04-arm is there for consensus consistency, not
         # coverage bookkeeping: QK-0006 records dcrd's own amd64
         # assembly disagreeing with its portable Go by one ulp in
         # ban-decay math, so platform-dependence has already bitten in
         # exactly this problem domain, and arm64 behavior should be
         # tested rather than assumed.
-        os: [ubuntu-latest, ubuntu-24.04-arm, macos-latest, windows-latest]
+        os: [ubuntu-latest, ubuntu-26.04-arm, macos-latest, windows-latest]
     runs-on: ${{ matrix.os }}
     steps:
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
@@ -1285,7 +1285,7 @@ jobs:
           # covers them; no macOS or Windows leg is run, since the per-PR
           # matrix runs every class there.
           - leg: arm64
-            os: ubuntu-24.04-arm
+            os: ubuntu-26.04-arm
             classes: all
             rustflags: ""
             canary: false
