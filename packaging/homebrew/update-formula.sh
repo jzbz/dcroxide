@@ -18,7 +18,7 @@
 set -eu
 
 # The release key, in full: the one key whose signature over SHA256SUMS counts.
-FPR=252B901C88853CF9F9392559249738C8641C3359
+FINGERPRINT=252B901C88853CF9F9392559249738C8641C3359
 
 TAG="${1:-}"
 OUT="${2:-}"
@@ -38,7 +38,7 @@ TEMPLATE="$(dirname "$0")/dcroxide.rb"
 command -v curl >/dev/null 2>&1 || { echo "error: curl not found" >&2; exit 1; }
 if ! command -v gpg >/dev/null 2>&1; then
     echo "error: gpg not found. No formula is written without checking SHA256SUMS.asc," >&2
-    echo "  which needs gpg with key $FPR in its keyring." >&2
+    echo "  which needs gpg with key $FINGERPRINT in its keyring." >&2
     exit 1
 fi
 
@@ -69,12 +69,12 @@ fetch SHA256SUMS.asc 60
 
 # Verify the signature first, so SHA256SUMS is trusted before reading a line of
 # it or downloading the archive. Require exactly one signature, GOODSIG, no
-# refused status, and VALIDSIG naming FPR as the primary key.
+# refused status, and VALIDSIG naming FINGERPRINT as the primary key.
 RC=0
 gpg --batch --no-auto-key-retrieve --no-auto-key-import --status-fd 1 \
     --verify "$WORK/SHA256SUMS.asc" "$WORK/SHA256SUMS" \
     >"$WORK/status" 2>"$WORK/gpg.err" || RC=$?
-if [ "$RC" -ne 0 ] || ! awk -v fpr="$FPR" '
+if [ "$RC" -ne 0 ] || ! awk -v fingerprint="$FINGERPRINT" '
         $1 != "[GNUPG:]" { next }
         $2 ~ /^(GOODSIG|BADSIG|ERRSIG|EXPSIG|EXPKEYSIG|REVKEYSIG)$/ { results++ }
         $2 ~ /^(BADSIG|ERRSIG|EXPSIG|EXPKEYSIG|REVKEYSIG)$/ { refused = 1 }
@@ -86,25 +86,25 @@ if [ "$RC" -ne 0 ] || ! awk -v fpr="$FPR" '
         }
         END {
             if (refused || results != 1 || goods != 1 || valids != 1) exit 1
-            if (primary != fpr) exit 1
+            if (primary != fingerprint) exit 1
             n = length(keyid)
             if (n < 16 || substr(signer, length(signer) - n + 1) != keyid) exit 1
             exit 0
         }' "$WORK/status"; then
     echo "error: SHA256SUMS.asc is not exactly one good signature over SHA256SUMS by" >&2
-    echo "  $FPR. gpg reported:" >&2
+    echo "  $FINGERPRINT. gpg reported:" >&2
     sed 's/^/  /' "$WORK/gpg.err" >&2
     grep -E '^\[GNUPG:\] (GOODSIG|BADSIG|ERRSIG|EXPSIG|EXPKEYSIG|REVKEYSIG|VALIDSIG) ' \
         "$WORK/status" | sed 's/^/  /' >&2 || true
-    if awk -v fpr="$FPR" '$1 == "[GNUPG:]" && $2 == "ERRSIG" && $8 == 9 &&
-            toupper($NF) == fpr { found = 1 } END { exit !found }' "$WORK/status"; then
+    if awk -v fingerprint="$FINGERPRINT" '$1 == "[GNUPG:]" && $2 == "ERRSIG" && $8 == 9 &&
+            toupper($NF) == fingerprint { found = 1 } END { exit !found }' "$WORK/status"; then
         echo "  The release key is not in this keyring, and this fetches no key:" >&2
         echo "  import it as packaging/homebrew/README.md says under \"The release" >&2
         echo "  key\", check its fingerprint, and run this again." >&2
     fi
     exit 1
 fi
-echo "  SHA256SUMS signed by $FPR" >&2
+echo "  SHA256SUMS signed by $FINGERPRINT" >&2
 
 hash_file() {
     if command -v sha256sum >/dev/null 2>&1; then

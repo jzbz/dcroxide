@@ -1127,11 +1127,13 @@ mod tests {
     /// The nine ECDSA pairs of the RPC set, each curve's key with each
     /// hash: a key's signature of a message's digest verifies under the
     /// algorithm of its curve and that hash alone.  The digest is read as
-    /// Go's `hashToNat` reads it: a SHA-512 digest cut to P-256's and
-    /// P-384's lengths, so a signature of its first 32 or 48 bytes is one
-    /// of the digest, and a shorter digest taken whole under P-521, so a
-    /// signature of the digest padded with zeros on the left to 66 bytes is
-    /// one of the digest.  A P-521 key is refused compressed, in the hybrid
+    /// Go's `hashToNat` reads it: a digest of at least the field's length
+    /// cut to the order's bit length (32 or 48 bytes on P-256 and P-384,
+    /// and the leftmost 521 bits of 66 bytes on P-521, discarding the low
+    /// seven bits), and a shorter digest (up to 65 bytes on P-521) taken
+    /// whole without shifting, while a 66-byte zero-padded P-521 prehash is
+    /// shifted right by seven bits and does not match the unshifted digest
+    /// (RUSTSEC-2026-0662).  A P-521 key is refused compressed, in the hybrid
     /// form, a byte long or short, and with a coordinate at or above p
     /// (bits set above the field's 521); a P-521 signature, whose SEQUENCE
     /// length is in the long form for an honestly made one, is refused with
@@ -1211,16 +1213,39 @@ mod tests {
         for (curve, (key, field, sign)) in curves.iter().enumerate() {
             assert_eq!(key.len(), 1 + 2 * field);
             for (hash, digest) in digests.iter().enumerate() {
-                // The prehash `hashToNat` reads the digest as.
-                let read = if digest.len() >= *field {
-                    digest[..*field].to_vec()
+                // Equivalent prehashes that `hashToNat` / FIPS 186-5 `bits2int`
+                // read as the same scalar as `digest`.
+                let mut equivalent = vec![("the digest", sign(digest))];
+                if digest.len() >= *field {
+                    equivalent.push(("the digest cut to field length", sign(&digest[..*field])));
+                } else if *field != 66 {
+                    let padded = [vec![0; field - digest.len()], digest.clone()].concat();
+                    equivalent.push(("the digest zero-padded to field length", sign(&padded)));
                 } else {
-                    [vec![0; field - digest.len()], digest.clone()].concat()
-                };
-                for (what, signature) in [
-                    ("the digest", sign(digest)),
-                    ("the digest as Go reads it", sign(&read)),
-                ] {
+                    let padded_65 = [vec![0; 65 - digest.len()], digest.clone()].concat();
+                    equivalent.push(("the digest zero-padded to 65 bytes", sign(&padded_65)));
+
+                    let mut padded_66 = vec![0u8; 66 - digest.len()];
+                    padded_66.extend_from_slice(digest);
+                    let mut shifted = vec![0u8; 66];
+                    for i in 0..65 {
+                        shifted[i] = (padded_66[i] << 7) | (padded_66[i + 1] >> 1);
+                    }
+                    shifted[65] = (padded_66[65] << 7) | 0x7f;
+                    equivalent.push((
+                        "the digest in the leftmost 521 bits of 66 bytes",
+                        sign(&shifted),
+                    ));
+
+                    assert!(
+                        algorithms[curve][hash]
+                            .verify_signature(key, message, &sign(&padded_66))
+                            .is_err(),
+                        "{:?}'s unshifted 66-byte zero-padded prehash must be shifted right by 7 bits (RUSTSEC-2026-0662)",
+                        algorithms[curve][hash]
+                    );
+                }
+                for (what, signature) in equivalent {
                     for (other_curve, row) in algorithms.iter().enumerate() {
                         for (other_hash, other) in row.iter().enumerate() {
                             assert_eq!(
