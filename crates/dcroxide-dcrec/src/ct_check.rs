@@ -62,11 +62,11 @@
 //! fixed-against-random ([`seed_classes`]).
 //!
 //! **What varies with the class, and what does not.**  Signing by the key
-//! draws a message hash for each sample, in the building and for every
-//! class alike ([`ct::with_hedge`]), so that a fixed key fixes the key
-//! alone: with the hash fixed too, a fixed key would repeat one RFC 6979
-//! nonce and one signature on every sample, and a lean on the key could
-//! not be told from one on them.  Signing by the nonce fixes the key and
+//! or the Ed25519 seed draws a message hash for each sample, in the
+//! building and for every class alike ([`ct::with_hedge`]), so that a
+//! fixed key fixes the key alone: with the message fixed too, a fixed key
+//! would repeat one RFC 6979 or Ed25519 nonce and one signature on every
+//! sample, and a lean on the key could not be told from one on them.  Signing by the nonce fixes the key and
 //! the hash and times the nonce's own classes, which RFC 6979 never lands
 //! on: ECDSA's `sign_with_nonce` from the nonce point to the low-S
 //! signature, and EC-Schnorr-DCRv0's from the nonce's bytes to the
@@ -305,6 +305,21 @@ fn key(bytes: &[u8]) -> PrivateKey {
     PrivateKey::from_bytes(&array(bytes)).expect("a key in [1, n - 1]")
 }
 
+/// The inputs of a target by `classes`, drawn with `draw`, each with a
+/// 32-byte message or hash drawn for it, whatever its class, so that a
+/// fixed class fixes the key or seed alone.
+fn with_message<I>(
+    classes: &[(&'static str, Vec<u8>)],
+    draw: impl FnMut(&mut SplitMix64) -> Vec<u8>,
+    build: impl FnMut(&[u8]) -> I,
+) -> impl FnMut(Option<usize>, &mut SplitMix64) -> (I, [u8; 32]) {
+    let mut input = ct::with_hedge(by_class(classes, draw, build), 32);
+    move |class, rng| {
+        let (made, hash) = input(class, rng);
+        (made, array(&hash))
+    }
+}
+
 /// The inputs of a target by a key's classes, each with a message hash of
 /// 32 bytes drawn for it, whatever its class, so that a fixed class fixes
 /// the key alone.
@@ -312,11 +327,7 @@ fn by_key_with_hash<I>(
     classes: &[(&'static str, Vec<u8>)],
     build: impl FnMut(&[u8]) -> I,
 ) -> impl FnMut(Option<usize>, &mut SplitMix64) -> (I, [u8; 32]) {
-    let mut input = ct::with_hedge(by_class(classes, random_scalar, build), 32);
-    move |class, rng| {
-        let (made, hash) = input(class, rng);
-        (made, array(&hash))
-    }
+    with_message(classes, random_scalar, build)
 }
 
 #[test]
@@ -473,12 +484,16 @@ fn ed25519_public_key() {
 #[test]
 #[ignore = "times code: run by .github/workflows/constant-time.yml"]
 fn ed25519_signing() {
-    time_target(
+    let classes = seed_classes();
+    time_inputs(
         &target("ed25519_signing"),
-        &seed_classes(),
-        |rng| random_bytes(rng, 32),
-        |seed| edwards::SecretKey::from_seed(array(seed)),
-        |secret| edwards::sign(secret, &HASH),
+        &classes,
+        with_message(
+            &classes,
+            |rng| random_bytes(rng, 32),
+            |seed| edwards::SecretKey::from_seed(array(seed)),
+        ),
+        |(secret, message)| edwards::sign(secret, message),
     )
     .assert_constant_time();
 }
@@ -920,7 +935,9 @@ mod tests {
         }
     }
 
-    /// The Ed25519 seeds are three distinct seeds of 32 bytes that sign.
+    /// The Ed25519 seeds are three distinct seeds of 32 bytes that sign,
+    /// and signing's input builder fixes the seed alone while varying the
+    /// message across samples for every class alike.
     #[test]
     fn the_seed_classes_sign() {
         let classes = seed_classes();
@@ -932,5 +949,33 @@ mod tests {
             );
         }
         assert_eq!(distinct(classes.clone()).len(), classes.len());
+
+        let seed = 0x6564_3235_3531_3921;
+        let (mut fixed, mut random) = (SplitMix64(seed), SplitMix64(seed));
+        let mut build_fixed = with_message(
+            &classes,
+            |rng| random_bytes(rng, 32),
+            |s| edwards::SecretKey::from_seed(array(s)),
+        );
+        let mut build_random = with_message(
+            &classes,
+            |rng| random_bytes(rng, 32),
+            |s| edwards::SecretKey::from_seed(array(s)),
+        );
+        let want_pub = edwards::SecretKey::from_seed(array(&classes[2].1)).public_key();
+        let mut messages = Vec::new();
+        for _ in 0..8 {
+            let (secret, msg) = build_fixed(Some(2), &mut fixed);
+            let (random_secret, random_msg) = build_random(None, &mut random);
+            assert_eq!(secret.public_key(), want_pub);
+            assert_eq!(msg, random_msg);
+            assert!(edwards::sign(&secret, &msg).verify(&msg, &want_pub));
+            assert!(
+                edwards::sign(&random_secret, &random_msg)
+                    .verify(&random_msg, &random_secret.public_key())
+            );
+            messages.push(msg);
+        }
+        assert!(messages.windows(2).all(|pair| pair[0] != pair[1]));
     }
 }
