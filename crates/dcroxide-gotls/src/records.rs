@@ -156,6 +156,58 @@ struct GoClientHello {
     psk_modes: Vec<u8>,
 }
 
+/// Tracks seen TLS ClientHello extension types without quadratic scans.
+/// Keeps up to 16 extensions inline on the stack (zero heap allocation for
+/// ordinary handshakes) and promotes to an 8 KiB `u16` bitmap above that.
+enum SeenExtensions {
+    Small { buf: [u16; 16], len: usize },
+    Large(Box<[u64; 1024]>),
+}
+
+impl SeenExtensions {
+    fn new() -> Self {
+        Self::Small {
+            buf: [0; 16],
+            len: 0,
+        }
+    }
+
+    fn insert(&mut self, ext: u16) -> bool {
+        match self {
+            Self::Small { buf, len } => {
+                if buf[..*len].contains(&ext) {
+                    return false;
+                }
+                if *len < buf.len() {
+                    buf[*len] = ext;
+                    *len = len.saturating_add(1);
+                    return true;
+                }
+                let mut bits = Box::new([0u64; 1024]);
+                for &prev in buf.iter() {
+                    let word = usize::from(prev >> 6);
+                    let mask = 1u64 << (prev & 63);
+                    bits[word] |= mask;
+                }
+                let word = usize::from(ext >> 6);
+                let mask = 1u64 << (ext & 63);
+                bits[word] |= mask;
+                *self = Self::Large(bits);
+                true
+            }
+            Self::Large(bits) => {
+                let word = usize::from(ext >> 6);
+                let mask = 1u64 << (ext & 63);
+                if (bits[word] & mask) != 0 {
+                    return false;
+                }
+                bits[word] |= mask;
+                true
+            }
+        }
+    }
+}
+
 impl GoClientHello {
     /// Go's `clientHelloMsg.unmarshal` of `message`, a whole handshake
     /// message with its four-byte header: `None` where it returns false.
@@ -179,14 +231,13 @@ impl GoClientHello {
         if !s.0.is_empty() {
             return None;
         }
-        let mut seen: Vec<u16> = Vec::new();
+        let mut seen = SeenExtensions::new();
         while !extensions.0.is_empty() {
             let extension = extensions.u16()?;
             let mut data = Reader(extensions.vec16()?);
-            if seen.contains(&extension) {
+            if !seen.insert(extension) {
                 return None;
             }
-            seen.push(extension);
             match extension {
                 // server_name (RFC 6066 §3).
                 0 => {
@@ -1481,5 +1532,49 @@ mod tests {
         for mode in 0..=255u8 {
             let _ = fuzz_record_checks(&[mode, 22, 3, 3, 0, 1, 1]);
         }
+    }
+
+    #[test]
+    fn client_hello_many_distinct_and_duplicate_extensions_parse_linearly() {
+        // Build a synthetic ClientHello with 16,000 distinct unknown extensions
+        // (starting at 0x0100 so none collide with parsed TLS extensions).
+        let build_hello = |count: u16, duplicate_tail: bool| -> Vec<u8> {
+            let mut exts = Vec::new();
+            for i in 0..count {
+                let id = 0x0100u16.wrapping_add(i);
+                exts.extend_from_slice(&id.to_be_bytes());
+                exts.extend_from_slice(&0u16.to_be_bytes());
+            }
+            if duplicate_tail {
+                exts.extend_from_slice(&0x0100u16.to_be_bytes());
+                exts.extend_from_slice(&0u16.to_be_bytes());
+            }
+            let mut body = Vec::new();
+            body.extend_from_slice(&0x0303u16.to_be_bytes()); // legacy_version
+            body.extend_from_slice(&[0u8; 32]); // random
+            body.push(0); // session_id len
+            body.extend_from_slice(&2u16.to_be_bytes()); // cipher_suites len
+            body.extend_from_slice(&0x1301u16.to_be_bytes());
+            body.push(1); // compression_methods len
+            body.push(0);
+            body.extend_from_slice(&(exts.len() as u16).to_be_bytes());
+            body.extend_from_slice(&exts);
+
+            let mut msg = Vec::with_capacity(4 + body.len());
+            msg.push(1); // ClientHello
+            let len = body.len() as u32;
+            msg.push(((len >> 16) & 0xff) as u8);
+            msg.push(((len >> 8) & 0xff) as u8);
+            msg.push((len & 0xff) as u8);
+            msg.extend_from_slice(&body);
+            msg
+        };
+
+        // 16,000 * 4 = 64,000 bytes fits inside the u16 extensions length.
+        let unique = build_hello(16_000, false);
+        assert!(GoClientHello::parse(&unique).is_some());
+
+        let dup = build_hello(16_000, true);
+        assert!(GoClientHello::parse(&dup).is_none());
     }
 }

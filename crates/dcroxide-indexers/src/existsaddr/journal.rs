@@ -12,7 +12,7 @@
 use dcroxide_database::{Error, FlushWriter, Transaction};
 
 use super::policy::{CHUNK, PARTITIONS};
-use super::runs::{decode_keys, encode_chunk, hex};
+use super::runs::{check_keys, encode_chunk, hex};
 use super::{Key, cmp_keys, corrupt};
 
 /// Keys a flush gathers before it sorts and writes them: 256 full rows,
@@ -64,7 +64,7 @@ pub(crate) fn parse_row_key(bucket: &[u8], key: &[u8]) -> Result<(u32, u32), Err
 
 /// Decode and check a journal row's keys.
 pub(crate) fn decode_row(key: &[u8], value: &[u8]) -> Result<Vec<Key>, Error> {
-    decode_keys(value, CHUNK, &format!("the journal row {}", hex(key)))
+    Ok(check_keys(value, CHUNK, || format!("the journal row {}", hex(key)))?.to_vec())
 }
 
 /// One flush's journal rows, gathered a partition at a time and numbered

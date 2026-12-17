@@ -3,9 +3,9 @@
 //! prefix/witness commitment digests combined under BLAKE-256.
 
 use alloc::format;
-use alloc::vec::Vec;
 
-use dcroxide_chainhash::{Hash, hash_b, hash_h};
+use dcroxide_chainhash::{Hash, hash_b};
+use dcroxide_crypto::blake256::Blake256;
 use dcroxide_wire::MsgTx;
 
 use crate::error::{ErrorKind, ScriptError, script_error};
@@ -36,20 +36,30 @@ pub const SIG_HASH_SERIALIZE_PREFIX: u32 = 1;
 /// `SigHashSerializeWitness`).
 pub const SIG_HASH_SERIALIZE_WITNESS: u32 = 3;
 
-/// Append a varint in the signature hash encoding (same format as the wire
-/// varint; dcrd `putVarInt`).
-fn put_var_int(buf: &mut Vec<u8>, val: u64) {
+/// Stream a varint into a BLAKE-256 hasher (same format as the wire
+/// varint; dcrd `putVarInt`), returning the number of bytes written.
+fn hash_var_int(hasher: &mut Blake256, val: u64) -> usize {
     if val < 0xfd {
-        buf.push(val as u8);
+        hasher.update(&[val as u8]);
+        1
     } else if val <= u64::from(u16::MAX) {
-        buf.push(0xfd);
-        buf.extend_from_slice(&(val as u16).to_le_bytes());
+        let mut buf = [0u8; 3];
+        buf[0] = 0xfd;
+        buf[1..3].copy_from_slice(&(val as u16).to_le_bytes());
+        hasher.update(&buf);
+        3
     } else if val <= u64::from(u32::MAX) {
-        buf.push(0xfe);
-        buf.extend_from_slice(&(val as u32).to_le_bytes());
+        let mut buf = [0u8; 5];
+        buf[0] = 0xfe;
+        buf[1..5].copy_from_slice(&(val as u32).to_le_bytes());
+        hasher.update(&buf);
+        5
     } else {
-        buf.push(0xff);
-        buf.extend_from_slice(&val.to_le_bytes());
+        let mut buf = [0u8; 9];
+        buf[0] = 0xff;
+        buf[1..9].copy_from_slice(&val.to_le_bytes());
+        hasher.update(&buf);
+        9
     }
 }
 
@@ -65,49 +75,6 @@ fn var_int_serialize_size(val: u64) -> usize {
     } else {
         9
     }
-}
-
-/// The number of bytes the prefix hash portion of the signature hash
-/// occupies when serialized (dcrd `sigHashPrefixSerializeSize`).
-#[allow(
-    clippy::arithmetic_side_effects,
-    reason = "every term is bounded by tx's in-memory size: a TxIn occupies more than the 41 \
-              bytes counted for it, a TxOut more than the 10 + 9 counted for it besides its \
-              script, and each pk_script's bytes are held in memory, so the sum fits in usize"
-)]
-fn sig_hash_prefix_serialize_size(
-    hash_type: SigHashType,
-    tx_ins: &[dcroxide_wire::TxIn],
-    tx_outs: &[dcroxide_wire::TxOut],
-    sign_idx: usize,
-) -> usize {
-    // 1) 4 bytes version/serialization type
-    // 2) number of inputs varint
-    // 3) per input: 32-byte prevout hash, 4-byte index, 1-byte tree,
-    //    4-byte sequence
-    // 4) number of outputs varint
-    // 5) per output: 8-byte amount, 2-byte script version, pkscript
-    //    varint + bytes (nil script for non-signed SigHashSingle outputs)
-    // 6) 4 bytes lock time
-    // 7) 4 bytes expiry
-    let num_tx_ins = tx_ins.len();
-    let num_tx_outs = tx_outs.len();
-    let mut size = 4
-        + var_int_serialize_size(num_tx_ins as u64)
-        + num_tx_ins * (32 + 4 + 1 + 4)
-        + var_int_serialize_size(num_tx_outs as u64)
-        + num_tx_outs * (8 + 2)
-        + 4
-        + 4;
-    for (tx_out_idx, tx_out) in tx_outs.iter().enumerate() {
-        let mut pk_script: &[u8] = &tx_out.pk_script;
-        if hash_type.0 & SIG_HASH_MASK == SIG_HASH_SINGLE.0 && tx_out_idx != sign_idx {
-            pk_script = &[];
-        }
-        size += var_int_serialize_size(pk_script.len() as u64);
-        size += pk_script.len();
-    }
-    size
 }
 
 /// The number of bytes the witness hash portion of the signature hash
@@ -249,18 +216,13 @@ pub(crate) fn calc_signature_hash_with_prefix(
             //    bytes); under SigHashSingle non-corresponding outputs
             //    commit to value -1 and a nil script
             // 4) lock time and expiry (LE u32 each).
-            let prefix_size = sig_hash_prefix_serialize_size(hash_type, tx_ins, tx_outs, idx);
-            let mut prefix_buf = Vec::with_capacity(prefix_size);
+            let mut prefix_hasher = Blake256::new();
             let version = u32::from(tx.version) | (SIG_HASH_SERIALIZE_PREFIX << 16);
-            prefix_buf.extend_from_slice(&version.to_le_bytes());
+            prefix_hasher.update(&version.to_le_bytes());
 
-            put_var_int(&mut prefix_buf, tx_ins.len() as u64);
+            hash_var_int(&mut prefix_hasher, tx_ins.len() as u64);
             for (tx_in_idx, tx_in) in tx_ins.iter().enumerate() {
                 let prev_out = &tx_in.previous_out_point;
-                prefix_buf.extend_from_slice(&prev_out.hash.0);
-                prefix_buf.extend_from_slice(&prev_out.index.to_le_bytes());
-                prefix_buf.push(prev_out.tree as u8);
-
                 let mut sequence = tx_in.sequence;
                 if (hash_type.0 & SIG_HASH_MASK == SIG_HASH_NONE.0
                     || hash_type.0 & SIG_HASH_MASK == SIG_HASH_SINGLE.0)
@@ -268,10 +230,15 @@ pub(crate) fn calc_signature_hash_with_prefix(
                 {
                     sequence = 0;
                 }
-                prefix_buf.extend_from_slice(&sequence.to_le_bytes());
+                let mut entry = [0u8; 41];
+                entry[0..32].copy_from_slice(&prev_out.hash.0);
+                entry[32..36].copy_from_slice(&prev_out.index.to_le_bytes());
+                entry[36] = prev_out.tree as u8;
+                entry[37..41].copy_from_slice(&sequence.to_le_bytes());
+                prefix_hasher.update(&entry);
             }
 
-            put_var_int(&mut prefix_buf, tx_outs.len() as u64);
+            hash_var_int(&mut prefix_hasher, tx_outs.len() as u64);
             for (tx_out_idx, tx_out) in tx_outs.iter().enumerate() {
                 let mut value = tx_out.value;
                 let mut pk_script: &[u8] = &tx_out.pk_script;
@@ -279,15 +246,19 @@ pub(crate) fn calc_signature_hash_with_prefix(
                     value = -1;
                     pk_script = &[];
                 }
-                prefix_buf.extend_from_slice(&(value as u64).to_le_bytes());
-                prefix_buf.extend_from_slice(&tx_out.version.to_le_bytes());
-                put_var_int(&mut prefix_buf, pk_script.len() as u64);
-                prefix_buf.extend_from_slice(pk_script);
+                let mut header = [0u8; 10];
+                header[0..8].copy_from_slice(&(value as u64).to_le_bytes());
+                header[8..10].copy_from_slice(&tx_out.version.to_le_bytes());
+                prefix_hasher.update(&header);
+                hash_var_int(&mut prefix_hasher, pk_script.len() as u64);
+                prefix_hasher.update(pk_script);
             }
 
-            prefix_buf.extend_from_slice(&tx.lock_time.to_le_bytes());
-            prefix_buf.extend_from_slice(&tx.expiry.to_le_bytes());
-            hash_h(&prefix_buf)
+            let mut footer = [0u8; 8];
+            footer[0..4].copy_from_slice(&tx.lock_time.to_le_bytes());
+            footer[4..8].copy_from_slice(&tx.expiry.to_le_bytes());
+            prefix_hasher.update(&footer);
+            Hash(prefix_hasher.finalize())
         }
     };
 
@@ -303,30 +274,41 @@ pub(crate) fn calc_signature_hash_with_prefix(
     // hashed too.  Consensus never gets there (the engine requires a
     // valid input index), but the public wrappers do.
     let witness_size = sig_hash_witness_serialize_size(tx_ins.len(), sign_script);
-    let mut witness_buf = Vec::with_capacity(witness_size);
+    let mut witness_hasher = Blake256::new();
     let version = u32::from(tx.version) | (SIG_HASH_SERIALIZE_WITNESS << 16);
-    witness_buf.extend_from_slice(&version.to_le_bytes());
+    witness_hasher.update(&version.to_le_bytes());
+    let mut written: usize = 4;
 
-    put_var_int(&mut witness_buf, tx_ins.len() as u64);
+    written = written.saturating_add(hash_var_int(&mut witness_hasher, tx_ins.len() as u64));
     for tx_in_idx in 0..tx_ins.len() {
         let commit_script: &[u8] = if tx_in_idx == sign_tx_in_idx {
             sign_script
         } else {
             &[]
         };
-        put_var_int(&mut witness_buf, commit_script.len() as u64);
-        witness_buf.extend_from_slice(commit_script);
+        written = written.saturating_add(hash_var_int(
+            &mut witness_hasher,
+            commit_script.len() as u64,
+        ));
+        witness_hasher.update(commit_script);
+        written = written.saturating_add(commit_script.len());
     }
-    debug_assert!(witness_buf.len() <= witness_size);
-    witness_buf.resize(witness_size, 0);
-    let witness_hash = hash_h(&witness_buf);
+    debug_assert!(written <= witness_size);
+    let mut remaining = witness_size.saturating_sub(written);
+    const ZEROS: [u8; 64] = [0u8; 64];
+    while remaining > 0 {
+        let step = remaining.min(ZEROS.len());
+        witness_hasher.update(&ZEROS[..step]);
+        remaining = remaining.saturating_sub(step);
+    }
+    let witness_hash = Hash(witness_hasher.finalize());
 
     // The final signature hash is blake256 over the hash type (LE u32),
     // the prefix hash, and the witness hash.
-    let mut sig_hash_buf = Vec::with_capacity(32 * 2 + 4);
-    sig_hash_buf.extend_from_slice(&u32::from(hash_type.0).to_le_bytes());
-    sig_hash_buf.extend_from_slice(&prefix_hash.0);
-    sig_hash_buf.extend_from_slice(&witness_hash.0);
+    let mut sig_hash_buf = [0u8; 68];
+    sig_hash_buf[0..4].copy_from_slice(&u32::from(hash_type.0).to_le_bytes());
+    sig_hash_buf[4..36].copy_from_slice(&prefix_hash.0);
+    sig_hash_buf[36..68].copy_from_slice(&witness_hash.0);
     Ok(hash_b(&sig_hash_buf))
 }
 
@@ -596,7 +578,7 @@ mod tests {
         let mut buf = Vec::new();
         buf.extend_from_slice(&1u32.to_le_bytes());
         buf.extend_from_slice(&given.0);
-        buf.extend_from_slice(&hash_h(&witness).0);
+        buf.extend_from_slice(&hash_b(&witness));
 
         assert_eq!(
             calc_signature_hash_with_prefix(&script, SIG_HASH_ALL, &tx, 0, Some(&given)),

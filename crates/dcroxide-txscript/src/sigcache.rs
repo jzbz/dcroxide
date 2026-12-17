@@ -199,12 +199,15 @@ impl SigCache {
         signature: &[u8],
         pub_key: &[u8],
     ) {
-        let mut guard = self.valid_sigs.write().expect("sigcache lock poisoned");
-        let valid_sigs = &mut *guard;
-
         if self.max_entries == 0 {
             return;
         }
+
+        let signature = signature.to_vec();
+        let pub_key = pub_key.to_vec();
+
+        let mut guard = self.valid_sigs.write().expect("sigcache lock poisoned");
+        let valid_sigs = &mut *guard;
 
         // If adding this new entry would put the cache over the
         // maximum number of allowed entries, evict one, even when the
@@ -216,8 +219,8 @@ impl SigCache {
         // dcrd overwrites an entry whose sig hash collides.
         let entry = SigCacheEntry {
             suite,
-            signature: signature.to_vec(),
-            pub_key: pub_key.to_vec(),
+            signature,
+            pub_key,
             slot: valid_sigs.keys.len(),
         };
         match valid_sigs.entries.entry(*sig_hash) {

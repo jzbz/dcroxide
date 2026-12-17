@@ -50,27 +50,42 @@ pub(crate) fn encode_chunk(keys: &[Key]) -> Vec<u8> {
     value
 }
 
-/// Split concatenated 21-byte keys, checking they are 1..=`max` strictly
-/// ascending keys.  Shared by chunk and journal rows.
-pub(crate) fn decode_keys(value: &[u8], max: usize, what: &str) -> Result<Vec<Key>, Error> {
+/// Validate concatenated 21-byte keys in place, checking they are 1..=`max`
+/// strictly ascending keys, and return them as a zero-copy slice.
+/// Shared by chunk probes, chunk decoders, and journal rows.
+pub(crate) fn check_keys(
+    value: &[u8],
+    max: usize,
+    what: impl FnOnce() -> String,
+) -> Result<&[Key], Error> {
     if value.is_empty() || !value.len().is_multiple_of(ADDR_KEY_SIZE) {
         return Err(corrupt(format!(
-            "{what} holds {} bytes, not a whole number of keys",
+            "{} holds {} bytes, not a whole number of keys",
+            what(),
             value.len()
         )));
     }
-    let n = value.len() / ADDR_KEY_SIZE;
-    if n > max {
-        return Err(corrupt(format!("{what} holds {n} keys, more than {max}")));
+    let keys = value.as_chunks::<ADDR_KEY_SIZE>().0;
+    if keys.len() > max {
+        return Err(corrupt(format!(
+            "{} holds {} keys, more than {max}",
+            what(),
+            keys.len()
+        )));
     }
-    let mut keys: Vec<Key> = Vec::with_capacity(n);
-    for key in value.as_chunks::<ADDR_KEY_SIZE>().0 {
-        if keys.last().is_some_and(|prev| cmp_keys(prev, key).is_ge()) {
-            return Err(corrupt(format!("{what} holds keys out of order")));
+    for pair in keys.windows(2) {
+        if cmp_keys(&pair[0], &pair[1]).is_ge() {
+            return Err(corrupt(format!("{} holds keys out of order", what())));
         }
-        keys.push(*key);
     }
     Ok(keys)
+}
+
+/// Split concatenated 21-byte keys, checking they are 1..=`max` strictly
+/// ascending keys.
+#[cfg(test)]
+pub(crate) fn decode_keys(value: &[u8], max: usize, what: &str) -> Result<Vec<Key>, Error> {
+    Ok(check_keys(value, max, || what.to_owned())?.to_vec())
 }
 
 /// A decoded, checked chunk row.
@@ -92,16 +107,13 @@ pub(crate) enum Filing {
     Last,
 }
 
-/// Decode and check a chunk row under `bucket`: the key's shape, 1..=192
-/// strictly ascending keys, the last one equal to the key the row is filed
-/// under, and the keys in the row's partition as `filing` says.
-pub(crate) fn decode_chunk(
+fn check_chunk_slice<'a>(
     part: &Partitioner,
     filing: Filing,
     bucket: &[u8],
     row_key: &[u8],
-    value: &[u8],
-) -> Result<Chunk, Error> {
+    value: &'a [u8],
+) -> Result<(u8, u8, &'a [Key]), Error> {
     let shaped = row_key.len() == CHUNK_KEY_LEN
         && row_key.starts_with(bucket)
         && row_key[4] == RUN_TAG
@@ -114,12 +126,12 @@ pub(crate) fn decode_chunk(
         )));
     }
     let (p, lvl) = (row_key[5], row_key[6]);
-    let what = format!("the run chunk {}", hex(row_key));
-    let keys = decode_keys(value, CHUNK, &what)?;
-    let last = keys.last().expect("decode_keys returns at least one key");
+    let keys = check_keys(value, CHUNK, || format!("the run chunk {}", hex(row_key)))?;
+    let last = keys.last().expect("check_keys returns at least one key");
     if last[..] != row_key[7..CHUNK_KEY_LEN - 1] {
         return Err(corrupt(format!(
-            "{what} does not end with the key it is filed under"
+            "the run chunk {} does not end with the key it is filed under",
+            hex(row_key)
         )));
     }
     let misfiled = match filing {
@@ -127,9 +139,30 @@ pub(crate) fn decode_chunk(
         Filing::Last => part.of(last) != p,
     };
     if misfiled {
-        return Err(corrupt(format!("{what} holds a key outside partition {p}")));
+        return Err(corrupt(format!(
+            "the run chunk {} holds a key outside partition {p}",
+            hex(row_key)
+        )));
     }
-    Ok(Chunk { p, lvl, keys })
+    Ok((p, lvl, keys))
+}
+
+/// Decode and check a chunk row under `bucket`: the key's shape, 1..=192
+/// strictly ascending keys, the last one equal to the key the row is filed
+/// under, and the keys in the row's partition as `filing` says.
+pub(crate) fn decode_chunk(
+    part: &Partitioner,
+    filing: Filing,
+    bucket: &[u8],
+    row_key: &[u8],
+    value: &[u8],
+) -> Result<Chunk, Error> {
+    let (p, lvl, keys) = check_chunk_slice(part, filing, bucket, row_key, value)?;
+    Ok(Chunk {
+        p,
+        lvl,
+        keys: keys.to_vec(),
+    })
 }
 
 /// The sizes of the near-equal chunks a level of `n` keys is written as:
@@ -173,8 +206,8 @@ pub(crate) fn probe(
     let Some((row_key, value)) = tx.try_first_after(&prefix, &after)? else {
         return Ok(false);
     };
-    let chunk = decode_chunk(part, Filing::Last, bucket, &row_key, &value)?;
-    Ok(chunk.keys.binary_search(key).is_ok())
+    let (_, _, keys) = check_chunk_slice(part, Filing::Last, bucket, &row_key, &value)?;
+    Ok(keys.binary_search(key).is_ok())
 }
 
 /// The sorted union of two sorted lists, each key once.

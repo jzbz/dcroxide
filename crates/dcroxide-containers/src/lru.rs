@@ -90,21 +90,20 @@ impl<K: Eq + Hash + Clone, V: Clone> Map<K, V> {
     /// can control expiration deterministically.
     #[doc(hidden)]
     pub fn new_with_clock(limit: u32, now_fn: Clock) -> Map<K, V> {
-        let mut arena = Vec::with_capacity(limit as usize + 1);
-        arena.push(Element {
+        let arena = vec![Element {
             key: None,
             value: None,
             expires_after: 0,
             prev: 0,
             next: 0,
-        });
+        }];
         Map {
             now_fn,
             limit,
             ttl: 0,
-            items: HashMap::with_capacity(limit as usize),
+            items: HashMap::new(),
             arena,
-            free: Vec::with_capacity(limit as usize),
+            free: Vec::new(),
             probably_has_timeouts: false,
             next_expire_scan: 0,
             hits: 0,
