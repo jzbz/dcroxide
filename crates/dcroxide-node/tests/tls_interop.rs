@@ -110,7 +110,7 @@
 //! the Go that answered.  Without an oracle, or with one whose Go is older
 //! than 1.26, the tests skip, unless `DCROXIDE_REQUIRE_ORACLE` is set, as
 //! in CI, where they also require the reference Go, whose words for each
-//! refusal the cells compare ([`assert_refused_by_the_node`] says where a
+//! refusal the cells compare ([`assert_refused_or_reset`] says where a
 //! reset may stand in for them).  Nothing leaves loopback, and each of
 //! Go's connections has a deadline.
 
@@ -239,14 +239,22 @@ fn reference(
     negotiated
 }
 
-/// [`TlsOracle::assert_refused`] for a refusal the node makes of Go's end,
-/// which Go may see as a reset in place of the node's alert.  The node
-/// closes a refused connection at once, as Go's own server does after a
-/// failed handshake (`net/http/server.go:1993-2006`), and Go's end may
-/// still be writing: the oracle's client sends its request as soon as its
-/// handshake returns (`tools/oracle/tls.go:562-570`), which in TLS 1.3 is
-/// once its last flight is sent, before it reads the node's answer to it.
-/// Bytes of Go's still unread at the close make the node's system send a
+/// Whether Go's end, as `detail` reports it, read a reset of the
+/// connection ([`reads_as_reset`]) off Linux, where a refusing peer's
+/// alert was due.
+fn reset_in_place_of_the_alert(detail: &Value) -> bool {
+    !cfg!(target_os = "linux") && reads_as_reset(detail["error"].as_str().unwrap_or_default())
+}
+
+/// [`TlsOracle::assert_refused`] for a refusal whose alert Go's end may
+/// see as a reset instead.  The node closes a refused connection at once,
+/// as Go's own server does after a failed handshake
+/// (`net/http/server.go:1993-2006`, and `tools/oracle/tls.go`'s `serveOne`
+/// with its deferred `Close`), and Go's end may still be writing: the
+/// oracle's client sends its request as soon as its handshake returns
+/// (`tools/oracle/tls.go`'s `tlsDialOnce`), which in TLS 1.3 is once its
+/// last flight is sent, before it reads the server's answer to it.  Bytes
+/// of Go's still unread at the close make the server's system send a
 /// reset, and bytes that arrive after it draw one from the closed socket.
 /// A system that throws away what it has received when a reset arrives,
 /// as Go's `net/http` says of BSD systems and suspects of Windows
@@ -257,12 +265,21 @@ fn reference(
 /// (`net/http/internal/http2/server.go:617-627`).  On Linux, where the
 /// alert arrives either way, Go's words are held to the reference Go's;
 /// elsewhere a reset ([`reads_as_reset`]) passes too.
-fn assert_refused_by_the_node(go: &TlsOracle, what: &str, detail: &Value, error: &str) {
-    let text = detail["error"].as_str().unwrap_or_default();
-    if cfg!(target_os = "linux") || !reads_as_reset(text) {
-        go.assert_refused(what, detail, error);
-    } else {
+fn assert_refused_or_reset(go: &TlsOracle, what: &str, detail: &Value, error: &str) {
+    if reset_in_place_of_the_alert(detail) {
         assert_eq!(detail["ok"], false, "{what}: Go's end {detail}");
+    } else {
+        go.assert_refused(what, detail, error);
+    }
+}
+
+/// Assert that Go's client was refused and read `alert`, under any Go.
+/// Off Linux a reset may reach it before the alert does (see
+/// [`assert_refused_or_reset`]), and then only the refusal is held.
+fn assert_hears(go: &TlsOracle, what: &str, detail: &Value, alert: &str) {
+    assert_refused_or_reset(go, what, detail, alert);
+    if !reset_in_place_of_the_alert(detail) {
+        assert_eq!(detail["error"], alert, "{what}");
     }
 }
 
@@ -734,14 +751,14 @@ fn go_clients_and_an_ml_dsa_rpc_key() {
         let what = format!("{set}, TLS 1.2");
         let tls12 = json!({ "max_version": "TLS 1.2" });
         let detail = dial(&mut go, &listening.addr, &pair.cert, &tls12, &request);
-        assert_refused_by_the_node(&go, &what, &detail, "remote error: tls: internal error");
+        assert_refused_or_reset(&go, &what, &detail, "remote error: tls: internal error");
         assert_eq!(detail["http_status"], 0, "{what}: the listener {detail}");
         let (addr, id) = listen(
             &mut go,
             json!({ "chain": [hex(&pair.cert)], "key_pkcs8": hex(&pair.key_pkcs8) }),
         );
         let detail = dial(&mut go, &addr, &pair.cert, &tls12, &request);
-        go.assert_refused(&what, &detail, "remote error: tls: internal error");
+        assert_refused_or_reset(&go, &what, &detail, "remote error: tls: internal error");
         let served = go.served(&id);
         go.assert_refused(&what, &served, ML_DSA_TLS12_REFUSED);
         listening.listener.shutdown();
@@ -801,16 +818,16 @@ fn go_clients_below_tls12_are_refused_as_go_refuses_them() {
         for (version, fields, versions) in &clients {
             let what = format!("{}, {version}", pair.name);
             let detail = dial(&mut go, &listening.addr, &pair.cert, fields, &request);
-            assert_refused_by_the_node(&go, &what, &detail, refused);
+            assert_refused_or_reset(&go, &what, &detail, refused);
             assert_eq!(detail["http_status"], 0, "{what}: the listener {detail}");
             let (addr, id) = listen(
                 &mut go,
                 json!({ "chain": [hex(&pair.cert)], "key_pkcs8": hex(&pair.key_pkcs8) }),
             );
             let theirs = dial(&mut go, &addr, &pair.cert, fields, &request);
-            go.assert_refused(&what, &theirs, refused);
+            assert_refused_or_reset(&go, &what, &theirs, refused);
             // On Linux the listener's alert always arrives
-            // (`assert_refused_by_the_node`), so the two are held to one
+            // (`assert_refused_or_reset`), so the two are held to one
             // error under any Go.
             if cfg!(target_os = "linux") {
                 assert_eq!(detail["error"], theirs["error"], "{what}: Go's client");
@@ -893,7 +910,7 @@ fn go_client_certificates_under_clientcert_auth() {
                     // The listener refuses the certificate in its
                     // handshake, with the alert that names why, and
                     // answers nothing.
-                    assert_refused_by_the_node(&go, &what, &detail, refusal.go_error(version));
+                    assert_refused_or_reset(&go, &what, &detail, refusal.go_error(version));
                     assert_eq!(detail["http_status"], 0, "{what}: the listener {detail}");
                     // The reference Go's server accepts it, the difference
                     // the PARITY entry records; another Go may refuse it
@@ -1015,10 +1032,7 @@ fn authorities_and_usages_gos_search_refuses_under_clientcert_auth() {
             let mut fields = fields.clone();
             fields["client_cert"] = pki[name].identity(&[]);
             let detail = dial(&mut go, &listening.addr, &server.cert, &fields, &request);
-            assert_refused_by_the_node(&go, &what, &detail, ours_hears);
-            if cfg!(target_os = "linux") {
-                assert_eq!(detail["error"], ours_hears, "{what}: the listener");
-            }
+            assert_hears(&go, &format!("{what}: the listener"), &detail, ours_hears);
             assert_eq!(detail["http_status"], 0, "{what}: the listener {detail}");
             let (addr, id) = listen(
                 &mut go,
@@ -1030,8 +1044,7 @@ fn authorities_and_usages_gos_search_refuses_under_clientcert_auth() {
                 }),
             );
             let theirs = dial(&mut go, &addr, &server.cert, &fields, &request);
-            assert_eq!(theirs["ok"], false, "{what}: Go's server {theirs}");
-            assert_eq!(theirs["error"], theirs_hears, "{what}: Go's server");
+            assert_hears(&go, &format!("{what}: Go's server"), &theirs, theirs_hears);
             let served = go.served(&id);
             assert_eq!(served["ok"], false, "{what}: Go's server {served}");
         }
@@ -1176,8 +1189,13 @@ fn go_ml_dsa_client_certificates_under_clientcert_auth() {
                 // the listener with rustls's `certificate_required`.
                 assert_eq!(served["ok"], false, "{what}: Go's server {served}");
                 go.assert_refused(&what, &served, "tls: client didn't provide a certificate");
-                go.assert_refused(&what, &theirs, "remote error: tls: handshake failure");
-                assert_refused_by_the_node(
+                assert_refused_or_reset(
+                    &go,
+                    &what,
+                    &theirs,
+                    "remote error: tls: handshake failure",
+                );
+                assert_refused_or_reset(
                     &go,
                     &what,
                     &detail,
@@ -1759,7 +1777,7 @@ fn seeder_clients_handshake_with_go_servers() {
                 let served = go.served(&id);
                 assert_hello(&what, &served["client_hello"], want_hello);
                 assert_eq!(found, Err(unknown_issuer(transport)), "{what}");
-                assert_refused_by_the_node(&go, &what, &served, refused_chain(version));
+                assert_refused_or_reset(&go, &what, &served, refused_chain(version));
             }
         }
         // A seeder named by a DNS name, as the daemon's are: the same
