@@ -18,9 +18,16 @@
 //! succeeded.  A wrong guess gives another signature hash: the verify
 //! fails and nothing is added, or an entry is added under a hash no
 //! connect check of that input computes.  The script flags do not enter
-//! an entry, the verify reading none of them, so the guessed scripts run
-//! under every agenda's.  The connect path is not changed and does not
-//! know whether an input was pre-verified.
+//! a signature-cache entry, the verify reading none of them, so the
+//! guessed scripts run under every agenda's (`FLAGS`).  On a successful
+//! full `Engine::execute()`, the helper also records the verified guess
+//! in a lock-free `PreverifiedBlock` table attached to `BlockTxHashes`
+//! (holding `Weak` allocation handles so no reference cycle is formed).
+//! Connect-time `check_block_scripts_inner` skips re-running `Engine`
+//! for an input only when both allocation pointers match (`Arc::ptr_eq`),
+//! `script_flags == FLAGS`, `script_version == 0`, and the spent UTXO's
+//! `pk_script` matches the verified guess byte for byte (re-verifying
+//! uncached under `debug_assertions`).
 //!
 //! # The guess
 //!

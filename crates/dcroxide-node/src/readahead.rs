@@ -91,7 +91,8 @@
 //! chain sync, the reader that is kept hands over nothing: a block read
 //! in turn is taken as soon as it is queued, before a helper could do
 //! anything for it.  The helpers fill the signature cache the chain's
-//! connect checks read, and reach no verdict (PARITY *Signature
+//! connect checks read and record verified guesses on `BlockTxHashes`
+//! for exact-match reuse at connect time (PARITY *Signature
 //! pre-verification ahead of the block thread*).  The handler withdraws
 //! a block from it as it takes the block, and every block still queued
 //! when it leaves, so the pre-verifier holds no block the read-ahead has

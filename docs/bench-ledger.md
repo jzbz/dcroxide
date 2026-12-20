@@ -103,6 +103,7 @@ path) has been measured yet, so this crossover is unconfirmed.
 | 2026-11-09 | m3 | `8c672e9`, route c through RC4, against `0c4154d` | not run in this session | mainnet, genesis to 1,116,035 | Full validation as in the rows above, B H H B B H: `0c4154d` 489.0 s, 489.2 s and 490.2 s, mean 489.47 s; `8c672e9` 500.9 s, 511.3 s and 507.5 s, mean 506.57 s — **1.035**, 1.022 to 1.046 over the nine pairings, with 1.063 times the CPU time; the UTXO sets equal to those of the rows above. Default syncs from the LAN server, four each: means 245.52 s (spread 9.5 s) and 242.62 s (spread 11.6 s), **-2.90 s**. The block server read 9.6-17.5 GB from its drive in every full-validation run, none in those of the rows above | this file, "Route c through RC4 in syncs (2026-11-09)" |
 | 2026-11-10 | m3 | `3a231c6`, route c's signature code at RC6 with comment and test changes since, against `012192b`, master on libsecp256k1, which differs from `0c4154d` only in TLS signing code that `3a231c6` also holds | not run in this session | mainnet, genesis to 1,116,035 | The merge-bar run of ADR-0016. Full validation as in the rows above, B H H B B H: `012192b` 486.9 s, 476.1 s and 477.9 s, mean 480.30 s; `3a231c6` 498.1 s, 496.2 s and 496.2 s, mean 496.83 s — **1.034**, 1.019 to 1.046 over the nine pairings, with 1.060 times the CPU time; the UTXO sets equal to those of the rows above. Default syncs from the LAN server, four each: means 233.575 s (spread 11.4 s) and 235.35 s (spread 2.0 s), **+1.78 s**. A system package upgrade since the row above changed the kernel's dirty-page write-back limits | this file, "Route c at the merge bar in syncs (2026-11-10)" |
 | 2026-11-10 | m3 | `012192b`, the base binary of the row above, with `DCROXIDE_DB_SYNC_COMMIT=1` | not run in this session | mainnet, genesis to 1,116,035 | From the LAN server, in the session of the row above and after its default syncs: 324.0 s and 325.2 s, mean 324.60 s, against a mean of 233.575 s for the four default syncs of `012192b` in the row above, so the default is **91.0 s or 28.0% less**, in each of the eight pairings, and peaks lower, at 2,509 to 2,541 MiB against 2,960 and 2,962 MiB. No end state is recorded | this file, "The background commit against `DCROXIDE_DB_SYNC_COMMIT=1` on `012192b` (2026-11-10)" |
+| 2026-12-20 | m3 (unpinned, all 32 threads) | `205d2a5` against `62ac243` | not run in this session | mainnet, genesis to live tip (1,142,705–1,142,706) and 1,116,035 checkpoint | From a live dcrd v2.1.7 node on the same LAN at the defaults, unpinned across all 32 hardware threads (not directly comparable with the 8-core pinned `m3` rows above), alternating A B B A with 30 s cooldowns. To tip: `62ac243` 271.29 s and 266.63 s, mean 268.96 s (**4,248.6 blk/s**, 4.60–4.71 mean cores); `205d2a5` 203.73 s and 205.66 s, mean 204.70 s (**5,582.4 blk/s**, 5.17–5.23 mean cores) — **64.26 s or 23.9% less (1.31x)**, 60.97–67.56 s across all four pairings, with 14.9% less CPU time (1,064.0 s vs 1,251.0 s), 36.5% less kernel time (74.0 s vs 116.5 s), and unchanged peak RSS (2,655–2,667 vs 2,660–2,670 MiB). To block 1,116,035: mean 193.54 s (**5,766.3 blk/s**) vs 253.72 s (**-60.18 s / -23.7%**). `gettxoutsetinfo` matched byte for byte between each pair sharing a tip height (1,142,705 and 1,142,706) | this file, "UTXO cache, dbcache, sigcache, and pre-verification optimizations: `205d2a5` against `62ac243` (2026-12-20)" |
 
 > **The headline 1.29x predates the fan-out fix, so it is conservative for
 > master.** That figure was measured on `b6d0c63`; `c091b46` (one validation
@@ -8898,3 +8899,126 @@ pinned processor's and its sibling's busy fraction), `top.txt` and
 CPU's name, the processor and its sibling, the huge-page, governor and
 boost settings); `s1/` and `s2/`, the earlier sessions; the profile;
 `bench.sh`, `bench2.sh`, `analyze.py` and `analyze2.py`.
+
+## UTXO cache, dbcache, sigcache, and pre-verification optimizations: `205d2a5` against `62ac243` (2026-12-20)
+
+Commit `205d2a5` implements six optimizations guided by a `perf record`
+and `wchan` profile of `62ac243` during a mainnet LAN sync:
+
+1. **Sharded `O(1)` UTXO cache and per-block view** (`process.rs`,
+   `utxoview.rs`, `validate.rs`): replaces `BTreeMap` in `UtxoCacheMap`
+   (under `std`) with a 36-shard keyed `HashMap` plus per-shard
+   post-flush compaction (so `retain()` tombstones never accumulate into
+   a power-of-two table doubling); switches `UtxoView::entries` to a
+   recycled keyed `HashMap` with `commit_unordered` for
+   `Chain::commit_view` (preserving deterministic sorted order in
+   `pub fn commit`, `entries()`, and database flush rows); eliminates
+   the second cache probe in commit assertions and the per-block
+   `expected_modified: BTreeSet`; skips `OutpointIndex` construction
+   when a block approves its parent and has no same-block regular
+   spends; and switches `check_block_data_sanity_by` and
+   `needed_regular_input_utxos` away from `BTreeMap`.
+2. **Stack-buffered outpoint key encoding** (`utxoio.rs`, `chaindb.rs`):
+   encodes UTXO keys into stack arrays (`outpoint_key_into`) instead of
+   allocating a `Vec<u8>` per row.
+3. **3-way sorted-merge bulk commit in `DbCache`** (`dbcache.rs`):
+   linearly merges `top`, `removes`, and `puts` via `BTreeMap::from_iter`
+   for large batches (`puts.len() >= 4096` and at least `top.len() / 8`).
+4. **64-shard `SigCache` with inline byte buffers** (`sigcache.rs`):
+   partitions `SigCache` into 64 cache-line-aligned `RwLock` shards with
+   a keyed hasher and inline `SmallBytes` storage.
+5. **Lock-free pre-verified script verdict handoff** (`preverify.rs`,
+   `blockhashes.rs`, `validate.rs`): attaches a `Weak`-keyed
+   `PreverifiedBlock` table to `BlockTxHashes` (keeping `HashedBlock` at
+   192 bytes) and skips redundant connect-time `Engine` execution and
+   script-pool handoff when allocation identity, consensus flags, script
+   version `0`, and spent `pk_script` match verbatim.
+6. **Allocation-free `is_majority_block_version` fast path**
+   (`stakever.rs`, `chainview_nodes.rs`, `sequencelock.rs`): reads
+   `n.block_version` directly on `NodeBranchView` instead of cloning
+   `vote_versions` across the 750-block window.
+
+**The builds and session.** Both binaries were built with
+`cargo build --release --locked -p dcroxide-node --bin dcroxide` using
+`rustc 1.100.1`: `62ac243` (sha256 `89d3a678…`) and `205d2a5` (sha256
+`5228d09f…`). Four default syncs ran on `m3` on 2026-12-20 between
+09:15 and 09:33 UTC against a live `dcrd v2.1.7` peer on the same LAN,
+unpinned across all 32 hardware threads, alternating **A B B A**
+(`A1-62ac243`, `B1-205d2a5`, `B2-205d2a5`, `A2-62ac243`) with a `sync`
+and 30 s cooldown between runs, fresh `appdata` per run, RPC enabled for
+0.5 s height polls, and `DCROXIDE_DB_FLUSHLOG` active. All four exited
+`0`; one new mainnet block arrived between `B1` and `B2` (moving tip
+from `1,142,705` to `1,142,706`). After the clock stopped and before
+shutdown, each run verified `getblockhash 1116035` and ran
+`gettxoutsetinfo`.
+
+| run | started (UTC) | build | tip height | wall (to tip) | rate | to block 1,116,035 | to block 1,026,597 | post-AV (to tip) | node CPU (`user + sys`) | block thread | index thread | reader thread | `dbcommit` thread | `scriptval` med. `sys` | peak `VmHWM` | peak 10 s recv |
+|---|---|---|---:|---:|---:|---:|---:|---:|---:|---:|---:|---:|---:|---:|---:|---:|
+| A1 | 09:15:37 | `62ac243` | 1,142,705 | 271.29 s | 4,212.1 blk/s | 255.70 s | 210.04 s | 61.25 s | 1,247.5 s (1,131.6 + 115.9) | 239.5 s | 86.2 s | 139.1 s | 95.2 s | 1.26 s | 2,670 MiB | 94.9 MB/s |
+| B1 | 09:20:51 | `205d2a5` | 1,142,705 | 203.73 s | 5,608.8 blk/s | 192.86 s | 163.15 s | 40.58 s | 1,065.2 s (991.4 + 73.8) | 173.1 s | 85.5 s | 135.7 s | 94.0 s | 0.06 s | 2,655 MiB | 122.7 MB/s |
+| B2 | 09:24:58 | `205d2a5` | 1,142,706 | 205.66 s | 5,556.3 blk/s | 194.23 s | 162.90 s | 42.76 s | 1,062.8 s (988.7 + 74.1) | 171.1 s | 84.8 s | 135.3 s | 94.2 s | 0.06 s | 2,667 MiB | 123.0 MB/s |
+| A2 | 09:29:06 | `62ac243` | 1,142,706 | 266.63 s | 4,285.7 blk/s | 251.75 s | 206.41 s | 60.22 s | 1,254.6 s (1,137.5 + 117.0) | 242.9 s | 86.8 s | 139.3 s | 95.9 s | 1.29 s | 2,660 MiB | 95.7 MB/s |
+
+**Comparison (means and all four A×B pairings):**
+
+- **Genesis to live tip (`1,142,705`–`1,142,706`):** `205d2a5` averaged
+  **204.70 s** (spread 1.93 s, **5,582.4 blk/s**) against `62ac243`'s
+  **268.96 s** (spread 4.66 s, **4,248.6 blk/s**) — **64.26 s or 23.9%
+  less (1.31x faster)**, and 60.97 to 67.56 s (22.9% to 24.9%) less in
+  every pairing.
+- **Genesis to block `1,116,035`:** `193.54 s` (**5,766.3 blk/s**)
+  against `253.72 s` (**4,398.6 blk/s**) — **60.18 s or 23.7% less**
+  (57.52 to 62.84 s across pairings).
+- **Split at assume-valid (`1,026,597`):** pre-assume-valid dropped from
+  `208.23 s` to `163.03 s` (**-45.20 s / -21.7%**, 1.28x); post-AV to
+  tip (`116,108`–`116,109` blocks) dropped from `60.73 s` to `41.67 s`
+  (**-19.06 s / -31.4%**, 1.46x), and post-AV to `1,116,035` (`89,438`
+  blocks) from `45.50 s` to `30.52 s` (**-14.98 s / -32.9%**, 1.49x).
+- **CPU and memory:** total CPU dropped from `1,251.0 s` to `1,064.0 s`
+  (**-187.0 s / -14.9%**), kernel `sys` time dropped from `116.5 s` to
+  `74.0 s` (**-42.5 s / -36.5%**), `peer-outbound` dropped from
+  `241.2 s` to `172.1 s` (**-69.1 s / -28.6%**), and median `scriptval`
+  per-thread `sys` time dropped from `1.26–1.29 s` to `0.06 s` (-95%).
+  Peak resident memory (`VmHWM`) stayed flat (`2,655–2,667 MiB` vs
+  `2,660–2,670 MiB`).
+- **End state:** every run returned `getblockhash 1116035` =
+  `8752fdc9d6385adb66880467342f392f2208605989a1653d7708b034ec0b2e84`.
+  `gettxoutsetinfo` matched byte for byte between each pair that finished
+  at the same height: at `1,142,705` (`A1` and `B1`), `760,842`
+  transactions, `1,849,288` outputs, `61,071,938` disk bytes,
+  `1,686,124,627,372,814` atoms, `serializedhash`
+  `4d57959f28cd1819ea931f9fd660a26c478ee184c5a66716404a584f4c188e1f`; at
+  `1,142,706` (`B2` and `A2`), `760,813` transactions, `1,849,176`
+  outputs, `61,067,758` disk bytes, `1,686,125,072,910,882` atoms,
+  `serializedhash`
+  `a65cc0f6eeaf61295c5cdd550d449e6a05c9acdc4ee396ae2d08f5d9659fae28`.
+
+**Separate non-default operational tuning check.** In an earlier single
+run (`n=1`, `0 -> 1,142,701`) of the same code with
+`--utxocachemaxsize=1024` pinned to one CCD (`taskset -c 0-7,16-23`, 8
+cores / 16 threads), pre-assume-valid dropped further to `132.43 s`
+(`7,753.6 blk/s`, `153.4 MB/s` peak 10 s recv) and total wall to
+`186.78 s` (`6,117.9 blk/s`, `4,347 MiB` peak `VmHWM`), while post-AV
+rose to `54.35 s` because pinning to one CCD halved default
+pre-verification helpers from 22 to 10.
+
+**What it shows.** Every A×B pairing separates `205d2a5` from `62ac243`
+by 61 to 68 s (22.9%–24.9%) across the full sync and 17.5 to 20.7 s
+(29%–34%) post-assume-valid, with lower CPU time, unchanged peak memory,
+and identical UTXO state hashes.
+
+**What it does not show.** Only two runs per arm (`n=2`); unpinned
+across all 32 threads rather than the earlier 8-core pinned `m3` rows,
+so absolute walls are compared within this session only and not set
+against the 2026-10-25 `dcrd` arm (no `dcrd`, `--noexistsaddrindex`, or
+`--assumevalid=0` arm ran in this session). Pre-run 1-minute load
+averages were `1.02`, `4.29`, `4.70`, and `5.86` (residual from the
+prior run's 30 s cooldown).
+
+Machine state: kernel `7.3.9-2-cachyos`, transparent huge pages
+`always`, `powersave` governor with `balance_performance` EPP, boost on,
+`vm.dirty_ratio = 10`, `vm.dirty_background_ratio = 3`, `rustc 1.100.1`.
+
+Raw: `abba-205d2a5/state.json`, `abba-205d2a5/results.json`, per-run
+`summary.json`, `samples.jsonl`, `node.log`, and `flush.log`, plus
+`bench.py` and `run_abba.py`.

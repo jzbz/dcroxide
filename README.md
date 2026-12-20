@@ -100,6 +100,19 @@ block (`1,026,597`) and validate in full after it:
 | Genesis to `1,026,597` (assume-valid) | 202.71 s | 2,117.1 s, 2,100.4 s | 10.4x |
 | `89,438` blocks after assume-valid | 48.86 s | 880.6 s, 872.1 s | 17.9x |
 
+**Subsequent optimization pass (2026-12-20, `205d2a5` vs `62ac243`).** An
+alternating A B B A session on the same 16-core x86_64 Linux desktop (unpinned
+across all 32 hardware threads, defaults, mainnet genesis to live tip
+`1,142,705`–`1,142,706` from a LAN `dcrd` v2.1.7 peer; no `dcrd` arm in this
+session) cut mean full-sync wall time by **23.9% (1.31x faster)** while
+reducing total CPU by 14.9%, keeping peak RSS flat, and producing byte-identical
+`gettxoutsetinfo` UTXO hashes at both shared tip heights:
+
+| Build | Runs | Wall to tip (`1,142,705`–`1,142,706`) | To block `1,116,035` | Pre-AV (`0 -> 1,026,597`) | Post-AV (to tip) | Node CPU | Peak `VmHWM` |
+|---|---:|---|---|---|---|---|---|
+| `62ac243` | 2 | 268.96 s (271.29 s, 266.63 s; 4,249 blk/s) | 253.72 s (4,399 blk/s) | 208.23 s | 60.73 s | 1,251.0 s | 2,660–2,670 MiB |
+| `205d2a5` | 2 | **204.70 s (3.4 min; 203.73 s, 205.66 s; 5,582 blk/s)** | **193.54 s (3.2 min; 5,766 blk/s)** | **163.03 s** (-21.7%) | **41.67 s** (-31.4%) | **1,064.0 s** (-14.9%) | **2,655–2,667 MiB** |
+
 **Full validation (`--assumevalid=0`) and end state.** Synced on 2026-10-24
 from a local `dcrd` server with `--assumevalid=0` (validating every block and
 script from genesis to `1,116,035`), the same binary finished in **491.7 s**
