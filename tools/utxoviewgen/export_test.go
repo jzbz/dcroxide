@@ -278,7 +278,7 @@ func TestExportUtxoViewVectors(t *testing.T) {
 
 	// Connect the parent's regular tree over the base view.
 	w.row("parent %s", parentHex)
-	err = view.fetchRegularInputUtxos(parent, isTreasuryEnabled)
+	err = view.fetchRegularInputUtxos(parent)
 	if err != nil {
 		t.Fatal(err)
 	}

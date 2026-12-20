@@ -347,7 +347,17 @@ fn shapes(base: &MsgBlock, agenda: Agenda, params: &Params) -> Vec<Shape> {
             block,
             error: (
                 RuleErrorKind::DuplicateTx,
-                format!("block contains duplicate transaction {}", last.tx_hash()),
+                if regular {
+                    format!(
+                        "regular tree contains duplicate transaction {}",
+                        last.tx_hash()
+                    )
+                } else {
+                    format!(
+                        "stake tree transaction {} duplicates a transaction in the block",
+                        last.tx_hash()
+                    )
+                },
             ),
             marked: decided,
         });

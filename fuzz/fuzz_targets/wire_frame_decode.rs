@@ -25,9 +25,8 @@ use dcroxide_wire::{CurrencyNet, PROTOCOL_VERSION, read_message, write_message};
 
 fuzz_target!(|data: &[u8]| {
     if let Ok((msg, _consumed)) = read_message(data, PROTOCOL_VERSION, CurrencyNet::MAIN_NET) {
-        // A decoded message need not be encodable -- see QK-0010.  When it
-        // is not, dcrd refuses the same message, so there is nothing to
-        // compare and nothing wrong.
+        // Guard against any message that decodes without re-encoding
+        // (historically QK-0010, retired in dcrd 047522e2).
         let Ok(reencoded) = write_message(&msg, PROTOCOL_VERSION, CurrencyNet::MAIN_NET) else {
             return;
         };

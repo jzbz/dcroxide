@@ -1,6 +1,6 @@
 # Quirks ledger
 
-dcrd's behavior at the pinned upstream (master `46e9df48`, version `2.2.0-pre`,
+dcrd's behavior at the pinned upstream (master `fb1f4b70`, version `2.2.0-pre`,
 on the way to the unreleased v2.2) is the specification — including where it
 deviates from written documentation (DCPs, `docs/`). Every intentional
 reproduction of such a deviation is recorded here, with a test pinning it so it
@@ -248,51 +248,39 @@ Entry format:
   score 0 and 506 score 1, and ten thousand consecutive 505-item
   requests never ban the peer)
 
-## QK-0010 — a `mixdcnet` message can decode but not re-encode
+## QK-0010 — RETIRED: a `mixdcnet` message could decode but not re-encode (fixed upstream, now ported)
 
-- **Where:** dcrd `wire/msgmixdcnet.go` `readMixVects` /
+- **Where:** dcrd `wire/msgmixdcnet.go` `BtcDecode` / `readMixVects` /
   `writeMessageNoSignature`; dcroxide-wire `msg_mix.rs`
-  `read_mix_vects` / `MsgMixDCNet::encode`
-- **What:** the two directions disagree about an empty DC-net. On the
-  way in, `readMixVects` reads the outer dimension `x`, and when it is
-  zero returns immediately with no vectors and no error — the inner
-  dimensions are never read and no minimum is enforced. On the way
-  out, `writeMessageNoSignature` rejects `mcount == 0` outright with
-  `ErrInvalidMsg`. A `mixdcnet` frame declaring zero mix vectors is
-  therefore accepted by the decoder and produces a message the encoder
-  refuses to serialize, so a node can hold a message it cannot relay.
-  The same encoder-side rule guards `MsgMixSlotReserve`
-  (`msgmixslotreserve.go:186-190`), but not the asymmetry: its decoder
-  enforces `mcount != 0` as well (`:65-68`), so the empty case never
-  reaches a message value there.
-- **Why reproduced:** decoder acceptance is what decides whether a peer
-  is banned for a malformed message, and encoder rejection is what
-  decides whether the node relays it. Both are observable to a peer,
-  and tightening either one changes behaviour dcrd exhibits: rejecting
-  the empty vector at decode would ban a peer dcrd tolerates, and
-  accepting it at encode would relay a message dcrd drops.
-- **Pinned by:** `qk_0010_empty_mixdcnet_decodes_but_does_not_reencode`
-  in `crates/dcroxide-wire/tests/codec_properties.rs`, which asserts
-  both halves — the frame decodes to an empty DC-net, and encoding the
-  result returns dcrd's `ErrInvalidMsg` identity.
-- **Consequence, and the reason it is not only a codec curiosity:**
-  dcrd gates those checks on the destination not being a hasher
-  (`msgmixdcnet.go:130-145`), and `WriteHash` discards the error it then
-  cannot produce (`:113-117`), so dcrd hashes and signs this message and
-  pools it. Computing the identity hash through the validating encoder
-  instead made the hash fail, and the pool dropped the message at intake
-  as an untyped error -- where a bad signature on it is bannable at every
-  service level. The port now mirrors dcrd's hashing mode for
-  `mixdcnet`; see `an_empty_mixdcnet_hashes_even_though_it_cannot_be_re_encoded`.
-  A peer that then requests the pooled message over getdata is
-  disconnected on the serve write, because the relay path still refuses
-  to encode it -- which is what dcrd does too.
+  `MsgMixDCNet::decode` / `MsgMixDCNet::encode`
+- **What it was:** before `047522e2`, the two directions disagreed about an
+  empty DC-net. On the way in, `readMixVects` read the outer dimension `x`,
+  and when it was zero returned immediately with no vectors and no error —
+  the inner dimensions were never read and no minimum was enforced. On the
+  way out, `writeMessageNoSignature` rejected `mcount == 0` outright with
+  `ErrInvalidMsg`. A `mixdcnet` frame declaring zero mix vectors was
+  therefore accepted by the decoder and produced a message the encoder
+  refused to serialize, so a node could hold a message it could not relay.
+  The same encoder-side rule guarded `MsgMixSlotReserve`
+  (`msgmixslotreserve.go:186-190`), without the asymmetry, since its decoder
+  enforced `mcount != 0` as well.
+- **Status:** retired. dcrd fixed it in `047522e2` ("wire: Reject
+  MsgMixDCNet with no mixed messages"), carried in the `fb1f4b70` pin move:
+  `MsgMixDCNet.BtcDecode` now rejects `len(msg.DCNet) == 0` with
+  `ErrInvalidMsg` (`too few mixed messages [0]`), matching the encoder.
+  `MsgMixDCNet::decode` now does the same, so an empty `mixdcnet` never
+  decodes off the wire. `MsgMixDCNet::mix_hash` and `signed_data` still run
+  in dcrd's hashing mode (`writeMessageNoSignature` skipping the structural
+  checks when writing to a hasher), matching dcrd's `WriteHash` on an
+  in-memory empty value.
+- **Pinned by:** `empty_mixdcnet_is_rejected_on_decode_and_encode` and
+  `an_empty_mixdcnet_hashes_even_though_it_cannot_be_re_encoded` in
+  `crates/dcroxide-wire/tests/codec_properties.rs`, and the oracle frame
+  differentials in `crates/dcroxide-wire/tests/frame_differential.rs`.
 - **How found:** the `wire_frame_structured` fuzz target, within
   seconds of first being run. The older `wire_frame_decode` target
-  asserted that every decoded message re-encodes, which is false for
-  exactly this case; it never fired because libFuzzer cannot forge the
-  BLAKE-256 payload checksum that would let a `mixdcnet` frame reach
-  the decoder at all. Both targets now treat an encode failure as an
+  asserted that every decoded message re-encodes, which was false for
+  that case until `047522e2`; both targets now treat an encode failure as an
   acceptable outcome and assert only that a message which *does*
   re-encode decodes back unchanged.
 

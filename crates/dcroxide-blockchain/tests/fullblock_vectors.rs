@@ -225,5 +225,5 @@ fn replay(chain: &mut Chain, params: &Params, clock_offset: i64) {
             other => panic!("unknown row tag {other}"),
         }
     }
-    assert_eq!(counts, [205, 353, 3, 14, 1, 1], "row counts");
+    assert_eq!(counts, [205, 358, 3, 14, 1, 1], "row counts");
 }

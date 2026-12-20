@@ -15,12 +15,14 @@ use crate::{der, pem, punycode, x509};
 const END_OF_TIME_UNIX: i64 = 2_524_607_999;
 
 /// The elliptic curves dcrd's configuration accepts for TLS key
-/// generation (`--tlscurve`: P-256 or P-521).
+/// generation (`--tlscurve`: P-256, P-384, or P-521).
 #[derive(Copy, Clone, Debug, PartialEq, Eq)]
 pub enum Curve {
-    /// NIST P-256 (the default).
+    /// NIST P-256.
     P256,
-    /// NIST P-521.
+    /// NIST P-384.
+    P384,
+    /// NIST P-521 (the default).
     P521,
 }
 
@@ -34,8 +36,8 @@ pub trait CertEnv {
     fn now_unix(&mut self) -> i64;
     /// A fresh Ed25519 seed.
     fn ed25519_seed(&mut self) -> [u8; 32];
-    /// A fresh private scalar for the curve (32 bytes for P-256, 66
-    /// for P-521).
+    /// A fresh private scalar for the curve (32 bytes for P-256, 48
+    /// for P-384, 66 for P-521).
     fn ec_private_scalar(&mut self, curve: Curve) -> Vec<u8>;
     /// The big-endian magnitude of a fresh serial number below 2^128
     /// (dcrd `rand.BigInt`).
@@ -262,6 +264,7 @@ pub fn new_tls_cert_pair_parts<E: CertEnv>(
         let candidate = Zeroizing::new(env.ec_private_scalar(curve));
         let accepted = match curve {
             Curve::P256 => p256::ecdsa::SigningKey::from_slice(&candidate).is_ok(),
+            Curve::P384 => p384::ecdsa::SigningKey::from_slice(&candidate).is_ok(),
             Curve::P521 => p521::ecdsa::SigningKey::from_slice(&candidate).is_ok(),
         };
         if accepted {
@@ -280,6 +283,21 @@ pub fn new_tls_cert_pair_parts<E: CertEnv>(
             let sig: p256::ecdsa::Signature = key.sign(&tbs);
             let cert_der = x509::assemble(&tbs, &alg, sig.to_der().as_bytes());
             let key_der = sec1_key(&scalar, 32, &[1, 2, 840, 10045, 3, 1, 7], &public);
+            Ok(CertParts {
+                cert_der,
+                tbs_der: tbs,
+                key_der,
+            })
+        }
+        Curve::P384 => {
+            let key = p384::ecdsa::SigningKey::from_slice(&scalar)
+                .map_err(|e| format!("invalid P-384 scalar: {e}"))?;
+            let public = key.verifying_key().to_sec1_point(false).as_bytes().to_vec();
+            let alg = SigAlg::EcdsaP384;
+            let tbs = x509::build_tbs(&template, &alg, &public)?;
+            let sig: p384::ecdsa::Signature = key.sign(&tbs);
+            let cert_der = x509::assemble(&tbs, &alg, sig.to_der().as_bytes());
+            let key_der = sec1_key(&scalar, 48, &[1, 3, 132, 0, 34], &public);
             Ok(CertParts {
                 cert_der,
                 tbs_der: tbs,
@@ -405,5 +423,82 @@ mod tests {
         ] {
             assert_eq!(split_host(input).as_deref(), want, "{input}");
         }
+    }
+
+    /// `51fd11f7`: `--tlscurve=P-384` generates a P-384 SEC 1 key and
+    /// ECDSA-SHA384 self-signed certificate pair.
+    #[test]
+    fn p384_cert_pair_generates_and_verifies() {
+        use super::{CertEnv, Curve, new_tls_cert_pair, new_tls_cert_pair_parts};
+        use p384::ecdsa::signature::Verifier;
+
+        struct FixedEnv;
+        impl CertEnv for FixedEnv {
+            fn now_unix(&mut self) -> i64 {
+                1_700_000_000
+            }
+            fn ed25519_seed(&mut self) -> [u8; 32] {
+                [1u8; 32]
+            }
+            fn ec_private_scalar(&mut self, curve: Curve) -> Vec<u8> {
+                assert_eq!(curve, Curve::P384);
+                (0..48u8).map(|i| 0x11u8.wrapping_add(i)).collect()
+            }
+            fn serial_bytes(&mut self) -> Vec<u8> {
+                vec![0x01, 0x02, 0x03, 0x04]
+            }
+            fn hostname(&mut self) -> Result<String, String> {
+                Ok("localhost".to_string())
+            }
+            fn interface_addrs(&mut self) -> Result<Vec<String>, String> {
+                Ok(Vec::new())
+            }
+        }
+
+        let mut env = FixedEnv;
+        let parts = new_tls_cert_pair_parts(&mut env, Curve::P384, "dcrd", 1_800_000_000, &[])
+            .expect("p384");
+        // Verify PEM encoding wraps both DER blobs cleanly.
+        let pair =
+            new_tls_cert_pair(&mut env, Curve::P384, "dcrd", 1_800_000_000, &[]).expect("pem");
+        assert!(pair.cert.starts_with(b"-----BEGIN CERTIFICATE-----\n"));
+        assert!(pair.key.starts_with(b"-----BEGIN EC PRIVATE KEY-----\n"));
+
+        // Verify the P-384 OID (1.3.132.0.34 -> 06 05 2b 81 04 00 22) is
+        // embedded in both the certificate SPKI and the SEC 1 key, and
+        // verify the self-signature.
+        let p384_oid = [0x06, 0x05, 0x2b, 0x81, 0x04, 0x00, 0x22];
+        assert!(parts.tbs_der.windows(p384_oid.len()).any(|w| w == p384_oid));
+        assert!(parts.key_der.windows(p384_oid.len()).any(|w| w == p384_oid));
+
+        // Signature BIT STRING is at the end of cert_der; extract its DER bytes.
+        let sig_alg = crate::x509::SigAlg::EcdsaP384.signature_algorithm();
+        let after_alg = parts
+            .cert_der
+            .windows(sig_alg.len())
+            .rposition(|w| w == sig_alg.as_slice())
+            .expect("sigAlg in cert")
+            + sig_alg.len();
+        let bit_string = &parts.cert_der[after_alg..];
+        assert_eq!(bit_string[0], 0x03);
+        let (hdr_len, content_len) = if bit_string[1] < 0x80 {
+            (2, bit_string[1] as usize)
+        } else {
+            let n = (bit_string[1] & 0x7f) as usize;
+            let mut len = 0usize;
+            for &b in &bit_string[2..2 + n] {
+                len = (len << 8) | (b as usize);
+            }
+            (2 + n, len)
+        };
+        assert_eq!(bit_string[hdr_len], 0x00); // unused bits
+        let sig_der = &bit_string[hdr_len + 1..hdr_len + content_len];
+
+        let scalar = env.ec_private_scalar(Curve::P384);
+        let key = p384::ecdsa::SigningKey::from_slice(&scalar).expect("scalar");
+        let sig = p384::ecdsa::Signature::from_der(sig_der).expect("der sig");
+        key.verifying_key()
+            .verify(&parts.tbs_der, &sig)
+            .expect("p384 self-signature verifies");
     }
 }

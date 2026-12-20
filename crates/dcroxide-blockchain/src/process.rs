@@ -1990,37 +1990,36 @@ impl Chain {
     }
 
     /// Apply the view's committed changes to the UTXO cache with dcrd
-    /// `UtxoCache.Commit` semantics: spent view entries go through
-    /// the spend bookkeeping and everything else is added or updated.
+    /// `UtxoCache.Commit` semantics (`utxocache.go:641-770`, since
+    /// `5d19ba36`, `6853ba82`, `fb1f4b70`): spent view entries go
+    /// through the spend bookkeeping and everything else is added or
+    /// updated.  When commit assertions are enabled on `view`, also
+    /// asserts every modified entry was verified by the block
+    /// assertions, every committed cache entry has valid post-commit
+    /// state, and the net UTXO set count/value delta matches what the
+    /// block assertions expected.
     ///
-    /// One deliberate divergence: an unspent entry for an output that a
-    /// disconnect in the view marked spent is added without the fresh
-    /// bit when the cache has no slot for it.  dcrd's `addEntry` marks
-    /// every entry fresh over a missing slot (`utxocache.go:288-289`).
-    /// But the disconnect builds such an output from its transaction
-    /// when the view lacks it, without looking at the cache or the
-    /// backend (`utxoviewpoint.go:444-503`), and the backend holds the
-    /// undone block's row for it whenever that block was flushed with
-    /// the output unspent.  After a restart, or once a flush has
-    /// evicted the entry, the cache has no slot for it.  Two paths add
-    /// such an output again: a block that disapproves its parent and
-    /// reincludes a transaction of it, and the detach of such a block,
-    /// whose redo of the parent adds the parent's copy back.  A fresh
-    /// entry spent before the next flush records no delete
-    /// (`utxocache.go:408-414`), so dcrd keeps the old row, which then
-    /// reads as unspent.  A node that kept the entry cached deletes it.
-    /// Without the fresh bit a spend before the next flush leaves a
-    /// tombstone and the flush deletes the row, so a node that
-    /// restarted reaches the same UTXO set as one that did not.  When
-    /// the backend has no such row, that delete removes nothing.  The
-    /// view, which validation reads, is unaffected.
+    /// One deliberate divergence: when an unspent entry for an output
+    /// that a disconnect in the view marked spent is added over a
+    /// missing cache slot (e.g. after a restart or eviction of a
+    /// flushed disapproved parent), this port consults the backend
+    /// rather than blindly marking the entry fresh as dcrd's `addEntry`
+    /// does (`utxocache.go:289-294`).  If the backend holds a row for
+    /// it, the incoming entry is kept non-fresh so a subsequent spend
+    /// before the next flush deletes the backend row, and the backend
+    /// entry is accounted for as replaced in the UTXO set delta and
+    /// commit assertions (preventing both dcrd's stale-row bug and a
+    /// false UTXO set delta mismatch panic after restart/eviction).
     ///
     /// # Panics
     ///
     /// When a zero-confirmation spend in the view is not also marked
-    /// spent, or the cache holds an unspent entry for it, with dcrd's
-    /// texts (`utxocache.go:594-606`); see [`UtxoView::commit`].
+    /// spent, or the cache holds an unspent entry for it, or when
+    /// commit assertions are enabled and any commit invariant fails,
+    /// with dcrd's texts (`utxocache.go:549-768`).
     pub fn commit_view(&mut self, view: &mut UtxoView) {
+        let assertions_enabled = view.commit_assertions_enabled();
+        let best_hash = view.best_hash();
         // Taken before the commit, which clears them.
         let disconnected = view.take_disconnected_outs();
         // dcrd reads its cache map directly here, so an explicit spent
@@ -2029,134 +2028,275 @@ impl Chain {
         let mut updates = view.commit(
             |key| matches!(cache.get(&UtxoKey(*key)), Some(Some(entry)) if !entry.is_spent()),
         );
+        let mut delta = crate::utxoview::UtxoSetDelta::default();
         for (key, entry) in updates.drain(..) {
             if entry.is_spent() {
-                self.cache_spend_entry(key);
+                let spent = self.cache_spend_entry(key);
+                if let Some((spent_amount, _)) = spent {
+                    #[allow(
+                        clippy::arithmetic_side_effects,
+                        reason = "net block UTXO count and atom delta fit well inside i64"
+                    )]
+                    {
+                        delta.count -= 1;
+                        delta.amount -= spent_amount;
+                    }
+                }
+                if assertions_enabled {
+                    self.assert_spend_committed(best_hash, key, spent);
+                }
             } else {
+                let amount = entry.amount();
+                #[allow(
+                    clippy::arithmetic_side_effects,
+                    reason = "net block UTXO count and atom delta fit well inside i64"
+                )]
+                {
+                    delta.count += 1;
+                    delta.amount += amount;
+                }
                 let backend_may_hold = disconnected.contains(&UtxoKey(key));
-                self.cache_add_entry(key, entry, backend_may_hold);
+                let replaced = self.cache_add_entry(key, entry, backend_may_hold);
+                if let Some(replaced_entry) = &replaced
+                    && !replaced_entry.is_spent()
+                {
+                    #[allow(
+                        clippy::arithmetic_side_effects,
+                        reason = "net block UTXO count and atom delta fit well inside i64"
+                    )]
+                    {
+                        delta.count -= 1;
+                        delta.amount -= replaced_entry.amount();
+                    }
+                }
+                if assertions_enabled {
+                    self.assert_add_committed(best_hash, key, replaced.as_ref());
+                }
             }
         }
         // The view fills the same buffer at its next commit.
         view.keep_commit_buffer(updates);
+
+        if let Some(expected_delta) = view.take_commit_expected_delta()
+            && delta != expected_delta
+        {
+            panic!(
+                "committing view@{best_hash} changed the utxo set by {} entries and {} atoms \
+                 instead of the expected {} entries and {} atoms",
+                delta.count, delta.amount, expected_delta.count, expected_delta.amount
+            );
+        }
     }
 
-    /// Add or update an unspent entry in the cache (dcrd
-    /// `UtxoCache.addEntry`): new-to-cache entries are marked fresh
+    /// Assert the cache state after committing a spent entry (dcrd
+    /// `UtxoCache.assertSpendCommitted`, `utxocache.go:554-575`, since
+    /// `fb1f4b70`).
+    fn assert_spend_committed(
+        &mut self,
+        best_hash: Hash,
+        key: OutPointKey,
+        spent: Option<(i64, bool)>,
+    ) {
+        let outpoint = || OutPoint {
+            hash: Hash(key.0),
+            index: key.1,
+            tree: key.2,
+        };
+        let slot = self.utxo_cache.get_mut().0.get(&UtxoKey(key));
+        if let Some(Some(cached)) = slot
+            && !cached.is_spent()
+        {
+            let outpoint = outpoint();
+            panic!(
+                "output {outpoint} (tree {}) from view@{best_hash} is unspent in the cache after \
+                 being committed as spent",
+                outpoint.tree
+            );
+        }
+        if let Some((_, true)) = spent
+            && !matches!(slot, Some(None))
+        {
+            let outpoint = outpoint();
+            panic!(
+                "output {outpoint} (tree {}) from view@{best_hash} is fresh and does not have a \
+                 nil entry in the cache after being committed as spent",
+                outpoint.tree
+            );
+        }
+        if let Some(Some(cached)) = slot
+            && !cached.is_modified()
+        {
+            let outpoint = outpoint();
+            panic!(
+                "output {outpoint} (tree {}) from view@{best_hash} is not marked modified after \
+                 being committed as spent",
+                outpoint.tree
+            );
+        }
+        if let Some((_, false)) = spent
+            && !matches!(slot, Some(Some(cached)) if cached.is_spent() && cached.is_modified())
+        {
+            let outpoint = outpoint();
+            panic!(
+                "output {outpoint} (tree {}) from view@{best_hash} might exist in the backend \
+                 but is not retained as the modified spent entry in the cache after being \
+                 committed as spent",
+                outpoint.tree
+            );
+        }
+    }
+
+    /// Assert the cache state after committing an unspent entry (dcrd
+    /// `UtxoCache.assertAddCommitted`, `utxocache.go:599-619`, since
+    /// `fb1f4b70`).
+    fn assert_add_committed(
+        &mut self,
+        best_hash: Hash,
+        key: OutPointKey,
+        replaced: Option<&UtxoEntry>,
+    ) {
+        let outpoint = || OutPoint {
+            hash: Hash(key.0),
+            index: key.1,
+            tree: key.2,
+        };
+        let Some(Some(cached)) = self.utxo_cache.get_mut().0.get(&UtxoKey(key)) else {
+            let outpoint = outpoint();
+            panic!(
+                "output {outpoint} (tree {}) from view@{best_hash} is not the modified unspent \
+                 entry in the cache after being committed as unspent",
+                outpoint.tree
+            );
+        };
+        if cached.is_spent() || !cached.is_modified() {
+            let outpoint = outpoint();
+            panic!(
+                "output {outpoint} (tree {}) from view@{best_hash} is not the modified unspent \
+                 entry in the cache after being committed as unspent",
+                outpoint.tree
+            );
+        }
+        let want_fresh = replaced.is_none_or(UtxoEntry::is_fresh);
+        if cached.is_fresh() != want_fresh {
+            let outpoint = outpoint();
+            panic!(
+                "output {outpoint} (tree {}) from view@{best_hash} has incorrect fresh state \
+                 after being committed (entry {}, want {want_fresh})",
+                outpoint.tree,
+                cached.is_fresh()
+            );
+        }
+    }
+
+    /// Add or update an unspent entry in the cache and return any
+    /// replaced entry (dcrd `UtxoCache.addEntry`,
+    /// `utxocache.go:277-315`): new-to-cache entries are marked fresh
     /// and updates take the existing entry's freshness, clearing any
     /// fresh bit the incoming entry carries when the existing one is
-    /// not (`utxocache.go:305-309`) -- a fresh entry over a row the
-    /// backend holds would make a later spend drop the entry without
-    /// ever deleting that row.
+    /// not (`utxocache.go:305-310`).
     ///
     /// `backend_may_hold` says that the backend may hold a row for the
     /// output even when the cache has no slot for it, as it may for an
     /// output a disconnect marked spent.  Over a missing slot, such an
-    /// entry is not marked fresh, where dcrd marks it fresh (see
-    /// [`Self::commit_view`]).
-    fn cache_add_entry(&mut self, key: OutPointKey, mut entry: UtxoEntry, backend_may_hold: bool) {
+    /// entry checks the backend (see [`Self::commit_view`]).
+    fn cache_add_entry(
+        &mut self,
+        key: OutPointKey,
+        mut entry: UtxoEntry,
+        backend_may_hold: bool,
+    ) -> Option<UtxoEntry> {
         entry.set_state_bits(entry.state_bits() | crate::utxoentry::UTXO_STATE_MODIFIED);
         let entry_size = utxo_entry_size(&entry);
         let mut total = self.utxo_total_entry_size.get();
+        let missing_slot_backend =
+            if backend_may_hold && !self.utxo_cache.get_mut().0.contains_key(&UtxoKey(key)) {
+                self.backend_fetch_entry(&key)
+            } else {
+                None
+            };
         // One descent of the map for the probe and the store alike.
-        let (slot, had_slot) = match self.utxo_cache.get_mut().0.entry(UtxoKey(key)) {
-            alloc::collections::btree_map::Entry::Occupied(slot) => (slot.into_mut(), true),
-            alloc::collections::btree_map::Entry::Vacant(slot) => (slot.insert(None), false),
-        };
-        match slot {
+        let slot = self
+            .utxo_cache
+            .get_mut()
+            .0
+            .entry(UtxoKey(key))
+            .or_insert(None);
+        let replaced = match slot.take() {
             Some(existing) => {
                 if existing.is_fresh() {
                     entry.set_state_bits(entry.state_bits() | crate::utxoentry::UTXO_STATE_FRESH);
                 } else {
                     entry.set_state_bits(entry.state_bits() & !crate::utxoentry::UTXO_STATE_FRESH);
                 }
-                total = total.saturating_sub(utxo_entry_size(existing));
+                total = total.saturating_sub(utxo_entry_size(&existing));
+                Some(existing)
             }
-            // No slot at all, for an output a disconnect in the view
-            // marked spent, whose undone block may have been flushed:
-            // the entry is not fresh, so a spend before the next flush
-            // deletes whatever row the backend holds.
-            None if !had_slot && backend_may_hold => {
-                entry.set_state_bits(entry.state_bits() & !crate::utxoentry::UTXO_STATE_FRESH);
-            }
-            // An explicit spent marker means the backend has no row: a
-            // lookup found none, or a fresh entry was spent, and the
-            // backend's rows change only at a flush, which drops every
-            // marker (dcrd's map lookup returns nil for a marker and
-            // for a missing slot alike).  A missing slot means the same
-            // for an output no disconnect in the view marked spent.
-            // Either the backend never held a row for it, or an earlier
-            // commit spent it through the cache, as the undo of an
-            // earlier copy of a reincluded transaction or the spend of
-            // an input a disconnect restores, and left a marker or a
-            // tombstone until the flush that deleted its row.  An
-            // earlier copy undone in this view is the case above.
             None => {
-                entry.set_state_bits(entry.state_bits() | crate::utxoentry::UTXO_STATE_FRESH);
+                if let Some(backend_entry) = missing_slot_backend {
+                    entry.set_state_bits(entry.state_bits() & !crate::utxoentry::UTXO_STATE_FRESH);
+                    Some(backend_entry)
+                } else {
+                    entry.set_state_bits(entry.state_bits() | crate::utxoentry::UTXO_STATE_FRESH);
+                    None
+                }
             }
-        }
+        };
         *slot = Some(entry);
         self.utxo_total_entry_size
             .set(total.saturating_add(entry_size));
+        replaced
     }
 
-    /// Spend an output in the cache (dcrd `UtxoCache.spendEntry`,
-    /// `utxocache.go:323-420`): an explicit spent marker and an entry
-    /// already marked spent are left as they are, fresh entries are
-    /// replaced with an explicit spent marker since the backend never
-    /// knew about them, other cached entries become spent tombstones,
-    /// and cache misses pull the backend entry in as a tombstone so the
-    /// next flush removes it.
-    fn cache_spend_entry(&mut self, key: OutPointKey) {
+    /// Spend an output in the cache and return `(amount, was_fresh)`
+    /// when an existing unspent entry was transitioned to spent (dcrd
+    /// `UtxoCache.spendEntry`, `utxocache.go:328-424`).
+    fn cache_spend_entry(&mut self, key: OutPointKey) -> Option<(i64, bool)> {
         // What the cache probe decided; the mutating follow-ups run
         // with the probe's borrow released.
         enum SpendAction {
-            Done,
-            Tombstone(u64),
+            Noop,
+            MarkedSpent(i64),
+            FreshToNil(u64, i64),
             BackendLookup,
         }
         let action = match self.utxo_cache.get_mut().0.get_mut(&UtxoKey(key)) {
             Some(slot) => match slot {
-                None => SpendAction::Done,
+                None => SpendAction::Noop,
                 // Nothing to update when the cache already holds the
-                // output spent, and it is not a double spend: the view
-                // holds a single spend of the output, and double spends
-                // are refused when the transactions are validated
-                // against the view (dcrd `utxocache.go:340-355`).  dcrd
-                // names the path that reaches it even when every block
-                // is flushed: the spend of an output not yet flushed to
-                // the backend, undone by a disapproval and spent again
-                // in the block that disapproves it.  The test comes
-                // before the fresh test, as in dcrd.
-                Some(entry) if entry.is_spent() => SpendAction::Done,
+                // output spent, and it is not a double spend (dcrd
+                // `utxocache.go:340-358`).
+                Some(entry) if entry.is_spent() => SpendAction::Noop,
                 Some(entry) => {
+                    let amount = entry.amount();
                     if entry.is_fresh() {
                         // A fresh entry was never flushed: replace it
                         // in place with an explicit spent marker so
                         // later lookups still hit.
                         let removed_size = utxo_entry_size(entry);
                         *slot = None;
-                        SpendAction::Tombstone(removed_size)
+                        SpendAction::FreshToNil(removed_size, amount)
                     } else {
                         entry.set_state_bits(
                             entry.state_bits()
                                 | crate::utxoentry::UTXO_STATE_SPENT
                                 | crate::utxoentry::UTXO_STATE_MODIFIED,
                         );
-                        SpendAction::Done
+                        SpendAction::MarkedSpent(amount)
                     }
                 }
             },
             None => SpendAction::BackendLookup,
         };
         match action {
-            SpendAction::Done => {}
-            SpendAction::Tombstone(removed_size) => {
+            SpendAction::Noop => None,
+            SpendAction::MarkedSpent(amount) => Some((amount, false)),
+            SpendAction::FreshToNil(removed_size, amount) => {
                 self.utxo_total_entry_size.set(
                     self.utxo_total_entry_size
                         .get()
                         .saturating_sub(removed_size),
                 );
+                Some((amount, true))
             }
             // The output has no cache entry at all: pull it from the
             // backend so the next flush removes its row (a missing
@@ -2167,6 +2307,8 @@ impl Chain {
                 self.utxo_cache_misses
                     .set(self.utxo_cache_misses.get().wrapping_add(1));
                 if let Some(mut entry) = self.backend_fetch_entry(&key) {
+                    let amount = entry.amount();
+                    let was_fresh = entry.is_fresh();
                     self.utxo_total_entry_size.set(
                         self.utxo_total_entry_size
                             .get()
@@ -2178,6 +2320,9 @@ impl Chain {
                             | crate::utxoentry::UTXO_STATE_MODIFIED,
                     );
                     self.utxo_cache.get_mut().insert(key, Some(entry));
+                    Some((amount, was_fresh))
+                } else {
+                    None
                 }
             }
         }
@@ -2709,6 +2854,8 @@ impl Chain {
 
         let mut view = UtxoView::new();
         view.set_best_hash(tip_hash);
+        view.enable_commit_assertions();
+        let mut assert_scratch = crate::utxoview::AssertScratch::default();
 
         // Disconnect back to the point of the fork: unspend the spent
         // txos from each block's journal and remove the utxos it
@@ -2779,6 +2926,14 @@ impl Chain {
             .map_err(|e| {
                 crate::chaindb::ChainDbError::Corrupt(format!("utxo catch-up disconnect: {e:?}"))
             })?;
+            view.assert_block_disconnected(
+                params,
+                &block,
+                &parent,
+                is_treasury_enabled,
+                is_parent_treasury_enabled,
+                &mut assert_scratch,
+            );
             self.commit_view(&mut view);
             let (parent_hash, parent_height) = {
                 let p = self.store.node(parent_id);
@@ -2842,9 +2997,14 @@ impl Chain {
                     .map_err(crate::chaindb::ChainDbError::Rule)?,
                 )
             };
-            view.connect_block(
+            let tx_hashes = BlockTxHashes::compute(&block);
+            let tx_types = BlockTxTypes::compute(&block);
+            view.connect_block_with_hashes(
                 params,
                 &block,
+                &tx_hashes,
+                Some(&tx_types),
+                None,
                 &parent,
                 |flag| self.fetch_spend_journal(&parent, flag),
                 &ChainUtxoResolver { chain: self },
@@ -2855,6 +3015,16 @@ impl Chain {
             .map_err(|e| {
                 crate::chaindb::ChainDbError::Corrupt(format!("utxo catch-up connect: {e:?}"))
             })?;
+            view.assert_block_connected(
+                params,
+                &block,
+                &tx_hashes,
+                &tx_types,
+                &parent,
+                is_treasury_enabled,
+                is_parent_treasury_enabled,
+                &mut assert_scratch,
+            );
             self.commit_view(&mut view);
             let (node_hash, node_height) = {
                 let nd = self.store.node(id);
@@ -4368,7 +4538,7 @@ impl Chain {
         self.stake_new_tickets.retain(|h, _| *h < node_height);
         if self.db.is_some() {
             self.flush_block_index(params).map_err(persist_rule_error)?;
-            let node_work = self.store.node(node).work_sum;
+            let parent_work = self.store.node(parent_id).work_sum;
             let parent_hash = self.store.node(parent_id).hash;
             let child_undo = self
                 .store
@@ -4388,7 +4558,7 @@ impl Chain {
                     parent_height as u32,
                     total_txns,
                     total_subsidy,
-                    node_work,
+                    parent_work,
                 )
                 .map_err(chain_db_to_db_error)?;
                 dcroxide_stake::stakedb::write_disconnected_best_node(
@@ -4566,6 +4736,7 @@ impl Chain {
         if let Some(t) = tip {
             view.set_best_hash(self.store.node(t).hash);
         }
+        view.enable_commit_assertions();
         let mut next_block_to_detach: Option<Arc<MsgBlock>> = None;
         while let Some(n) = tip {
             if Some(n) == fork {
@@ -4615,6 +4786,17 @@ impl Chain {
                 is_treasury_enabled,
                 is_parent_treasury_enabled,
             )?;
+
+            // Assert the view is consistent with disconnecting the
+            // block (dcrd `chain.go:1118-1119`, since `1b65df19`).
+            view.assert_block_disconnected(
+                params,
+                &block,
+                &parent,
+                is_treasury_enabled,
+                is_parent_treasury_enabled,
+                &mut scratch.assert,
+            );
 
             // Update the chain state.
             self.disconnect_block(n, &block, &parent, view, params)?;
@@ -4834,16 +5016,18 @@ impl Chain {
                     .set_status_flags(&mut self.store, node, BlockStatus::VALIDATED);
             }
 
-            // Assert the resulting view is consistent with every
-            // transaction of the block, on either branch above, before
-            // anything of the block is written (dcrd
-            // `chain.go:1246-1248`).
-            view.assert_block_utxo_view(
+            // Assert the resulting view is consistent with connecting
+            // the block, on either branch above, before anything of the
+            // block is written (dcrd `chain.go:1252-1253`, since
+            // `64ae2d17` / `2e85ebfb`).
+            view.assert_block_connected(
                 params,
                 &block,
                 &tx_hashes,
                 &tx_types,
+                &parent,
                 is_treasury_enabled,
+                is_parent_treasury_enabled,
                 &mut scratch.assert,
             );
 
@@ -11036,7 +11220,7 @@ mod tests {
         assert!(!fresh(&chain, t_out(0)), "T:0, no slot, P's row");
         assert!(fresh(&chain, t_out(1)), "T:1, an explicit spent marker");
         assert!(!fresh(&chain, t_out(2)), "T:2, P's copy cached");
-        assert!(!fresh(&chain, t_out(3)), "T:3, no slot, no row");
+        assert!(fresh(&chain, t_out(3)), "T:3, no slot, no row");
         assert!(fresh(&chain, u_out), "U:0, which no disconnect touched");
         assert!(fresh(&chain, x_key), "X, the input the disconnect restored");
 
@@ -11197,6 +11381,56 @@ mod tests {
             expected,
             "the replayed utxo set is the reference's"
         );
+    }
+
+    /// `e955dc91` (`TestDisconnectBestStateWorkSum`): disconnecting the
+    /// tip block must persist the new tip's (`parent`'s) cumulative work
+    /// sum in `best_state`, not the disconnected block's work sum.
+    #[test]
+    fn disconnect_best_state_stores_parent_work_sum() {
+        let params = dcroxide_chaincfg::regnet_params();
+        let dir = tempfile::tempdir().expect("tempdir");
+        let opts = dcroxide_database::Options::new(dir.path().join("chain"), params.net.0);
+        let db = dcroxide_database::Database::create(&opts).expect("create");
+        let mut chain = Chain::open(db, &params, Hash::ZERO, false, 0).expect("open");
+
+        let expect_stored_work_sum = |chain: &Chain, label: &str| {
+            let tip_id = chain.best_chain.tip().expect("tip");
+            let tip_node = chain.store.node(tip_id);
+            let mut best = None;
+            chain
+                .db
+                .as_ref()
+                .expect("db")
+                .view(|tx| {
+                    best = Some(crate::chaindb::db_fetch_best_state(tx).expect("best state"));
+                    Ok(())
+                })
+                .expect("view");
+            let best = best.expect("best state");
+            assert_eq!(best.hash, tip_node.hash, "{label}: stored hash");
+            assert_eq!(
+                best.work_sum, tip_node.work_sum,
+                "{label}: stored work sum must match new tip"
+            );
+        };
+
+        expect_stored_work_sum(&chain, "genesis");
+        let (now, blocks) = tip_extensions(2);
+        for (i, block) in blocks.iter().enumerate() {
+            let (_, errs) = chain.process_block(block, now, &params);
+            assert!(errs.is_empty(), "block {i}: {errs:?}");
+            expect_stored_work_sum(&chain, &format!("after connect {i}"));
+        }
+
+        // Invalidate the tip so it is disconnected without connecting
+        // another block, leaving blocks[0] as the new tip.
+        let tip_hash = blocks[1].header.block_hash();
+        let parent_hash = blocks[0].header.block_hash();
+        let errs = chain.invalidate_block(&tip_hash, now, &params);
+        assert!(errs.is_empty(), "invalidate tip: {errs:?}");
+        assert_eq!(chain.best_snapshot().hash, parent_hash);
+        expect_stored_work_sum(&chain, "after disconnect");
     }
 
     /// A flush of the UTXO cache hands the database its rows in
@@ -11942,7 +12176,10 @@ mod tests {
                 settled &= capacity == was_capacity;
                 // The assertion's buffers are emptied by their next
                 // use; the others hold nothing between calls.
-                if !matches!(name, "spent_regular_outs" | "want_data") {
+                if !matches!(
+                    name,
+                    "spent_regular_outs" | "created_regular_outs" | "want_data"
+                ) {
                     assert_eq!(len, 0, "{name} holds something between calls");
                 }
             }
@@ -13109,7 +13346,7 @@ mod tests {
         assert_eq!(refused_within, ["bshso1"]);
         // One for each row whose block was checked in context as it was
         // accepted, within the limit.
-        assert_eq!(spared, 266);
+        assert_eq!(spared, 262);
     }
 
     /// Counts reach the contextual check only for the block the
@@ -13475,7 +13712,7 @@ mod tests {
                 failing.push((name, block, hashed));
             }
         }
-        assert_eq!(reached, 327);
+        assert_eq!(reached, 331);
         assert_eq!(
             refused_there,
             [
@@ -13486,6 +13723,15 @@ mod tests {
                 ("bmf2", "ErrNoTransactions"),
                 ("bmf7", "ErrWrongBlockSize"),
                 ("bmf14", "ErrDuplicateTx"),
+                ("bmf25", "ErrMissingTxOut"),
+                ("bmf31", "ErrMissingTxOut"),
+                ("bmf35", "ErrMissingTxOut"),
+                ("bmf38", "ErrDuplicateTx"),
+                ("bmf39", "ErrDuplicateTx"),
+                ("bts2", "ErrMissingTxOut"),
+                ("bts7", "ErrMissingTxOut"),
+                ("bts8", "ErrMissingTxOut"),
+                ("bts9", "ErrMissingTxOut"),
                 ("bcb6", "ErrNoTxInputs"),
                 ("bcb7", "ErrNoTxOutputs"),
                 ("bcb8", "ErrBadTxOutValue"),
@@ -14365,10 +14611,25 @@ mod tests {
                     assert_eq!(block.header.stake_root, stake_root(&block), "{name}");
                     twin.header.stake_root = stake_root(&twin);
                 }
+                let is_blake3 = chain
+                    .is_blake3_pow_agenda_active(&block.header.prev_block, &params)
+                    .expect("blake3 agenda");
                 twin.header.nonce = 0;
-                while crate::validate::check_proof_of_work_sanity(&twin.header, &pow_limit, false)
-                    .is_err()
-                {
+                loop {
+                    let pow_hash = if is_blake3 {
+                        twin.header.pow_hash_v2()
+                    } else {
+                        twin.header.pow_hash_v1()
+                    };
+                    if dcroxide_standalone::check_proof_of_work(
+                        &pow_hash,
+                        twin.header.bits,
+                        &pow_limit,
+                    )
+                    .is_ok()
+                    {
+                        break;
+                    }
                     twin.header.nonce = twin.header.nonce.wrapping_add(1);
                 }
                 let twin_hash = twin.header.block_hash();

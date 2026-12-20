@@ -126,6 +126,7 @@ impl CertEnv for ScriptedEnv {
     fn ec_private_scalar(&mut self, curve: Curve) -> Vec<u8> {
         match curve {
             Curve::P256 => (0..32u8).map(|i| 0x21u8.wrapping_add(i)).collect(),
+            Curve::P384 => (0..48u8).map(|i| 0x11u8.wrapping_add(i)).collect(),
             Curve::P521 => {
                 let mut scalar: Vec<u8> = (0..66usize)
                     .map(|i| 0x01u8.wrapping_add((i % 40) as u8))
@@ -189,6 +190,7 @@ fn certgen_vectors() {
             "ec" => {
                 let curve = match parts[2] {
                     "p256" => Curve::P256,
+                    "p384" => Curve::P384,
                     "p521" => Curve::P521,
                     other => panic!("unknown curve {other}"),
                 };
@@ -276,6 +278,16 @@ fn verify_self_signature(curve: Curve, cert_der: &[u8], tbs: &[u8]) {
             verifying
                 .verify(tbs, &signature)
                 .expect("p256 signature verifies");
+        }
+        Curve::P384 => {
+            use p384::ecdsa::signature::Verifier;
+            let scalar = env.ec_private_scalar(Curve::P384);
+            let key = p384::ecdsa::SigningKey::from_slice(&scalar).unwrap();
+            let verifying = key.verifying_key();
+            let signature = p384::ecdsa::Signature::from_der(&sig).expect("der sig");
+            verifying
+                .verify(tbs, &signature)
+                .expect("p384 signature verifies");
         }
         Curve::P521 => {
             use p521::ecdsa::signature::Verifier;

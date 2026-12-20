@@ -273,7 +273,7 @@ jobs:
       # The same commit as DCRD_PARITY_COMMIT in dcroxide-testutil, which
       # refuses any other stamped revision; its unit tests fail when the
       # two drift apart.
-      DCRD_COMMIT: 46e9df48109a167c4a1b5e6fafc4a6926498e7c6
+      DCRD_COMMIT: fb1f4b708dc40e67070aef3dcc0008c31491e8a3
       # A missing binary must fail this job rather than skip its tests.
       DCROXIDE_REQUIRE_DCRD: "1"
     steps:

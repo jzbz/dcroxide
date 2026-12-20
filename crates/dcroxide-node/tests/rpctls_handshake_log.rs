@@ -97,7 +97,7 @@ impl rustls::client::danger::ServerCertVerifier for Verifier {
     }
 
     fn supported_verify_schemes(&self) -> Vec<rustls::SignatureScheme> {
-        dcroxide_tlscrypto::SUPPORTED_SIG_ALGS.supported_schemes()
+        dcroxide_tlscrypto::RPC_SIG_ALGS.supported_schemes()
     }
 }
 

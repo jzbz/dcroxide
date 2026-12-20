@@ -2244,7 +2244,7 @@ fn with_client_cas_path(err: String, path: Option<&Path>) -> String {
 pub const RSA_RPC_KEY_REFUSED: &str = "the RPC key is an RSA key, and dcroxide signs TLS \
     handshakes with ECDSA, Ed25519 and ML-DSA keys only: replace the --rpckey and --rpccert \
     pair with such a pair (remove both and the next start generates one on the --tlscurve \
-    curve, P-256 by default; gencerts writes P-256, P-384, P-521 and Ed25519 pairs)";
+    curve, P-521 by default; gencerts writes P-256, P-384, P-521 and Ed25519 pairs)";
 
 /// Build the rustls server configurations from the PEM certificate
 /// pair (dcrd loading `rpc.cert`/`rpc.key` into its `tls.Config`): the
@@ -2328,7 +2328,8 @@ impl CertEnv for SystemCertEnv {
     fn ec_private_scalar(&mut self, curve: Curve) -> Vec<u8> {
         let len = match curve {
             Curve::P256 => 32,
-            _ => 66,
+            Curve::P384 => 48,
+            Curve::P521 => 66,
         };
         let mut scalar = vec![0u8; len];
         getrandom::fill(&mut scalar).expect("system random source");

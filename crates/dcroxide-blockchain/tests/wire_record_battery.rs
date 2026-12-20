@@ -194,7 +194,7 @@ fn every_battery_block_is_stored_as_the_bytes_it_was_decoded_from() {
     let kept = Database::create(&Options::new(&kept_path, network)).expect("create");
 
     let rows = rows();
-    assert_eq!(rows.len(), 561, "the battery's blocks");
+    assert_eq!(rows.len(), 566, "the battery's blocks");
     let mut stored = BTreeSet::new();
     let mut bytes = 0usize;
     for row in &rows {

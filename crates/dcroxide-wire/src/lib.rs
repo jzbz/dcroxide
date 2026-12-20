@@ -1,12 +1,13 @@
 // SPDX-License-Identifier: ISC
 //! Decred P2P wire protocol types and codecs, mirroring dcrd's `wire`
-//! package at master `46e9df48` (the parity pin, whose `wire` is the
-//! v1.8.0 release; wire protocol 12).
+//! package at master `fb1f4b70` (the parity pin; wire protocol 12).
 //! Its code changes since the earlier `452c1a6c` target are
 //! `SerializeSize` on every message, ported as
-//! [`Message::serialize_size`], and the refusal of a negative outpoint
+//! [`Message::serialize_size`], the refusal of a negative outpoint
 //! tree (`3dde63a8`, `ErrNegativeTxTree`), ported as [`read_out_point`]
-//! and [`write_out_point`].
+//! and [`write_out_point`], and the refusal of an empty `mixdcnet`
+//! message at decode (`047522e2`, `ErrInvalidMsg`), ported in
+//! [`MsgMixDCNet::decode`].
 //!
 //! Implemented: variable-length integers, transactions ([`MsgTx`])
 //! with all three serialization types, their BLAKE-256 hashes and the
@@ -32,9 +33,8 @@
 //! Whole P2P frames do **not** obey that law, here or in dcrd.
 //! [`MsgVersion`] stops decoding when the payload runs out but always
 //! encodes every field, so a short but valid `version` frame re-encodes
-//! longer than it arrived; its relay flag accepts any non-zero byte and
-//! re-encodes as `0x01`; and an empty `mixdcnet` decodes but cannot be
-//! re-encoded at all (QUIRKS QK-0010).  The frame-level fuzz targets
+//! longer than it arrived, and its relay flag accepts any non-zero byte
+//! and re-encodes as `0x01`.  The frame-level fuzz targets
 //! therefore assert canonical-form stability instead: whatever the
 //! encoder produces decodes back to an equal message, consuming exactly
 //! what was written.

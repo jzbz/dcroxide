@@ -53,7 +53,7 @@ const MIN_UTXO_CACHE_MAX_SIZE: u64 = 25;
 const MAX_UTXO_CACHE_MAX_SIZE: u64 = 32768; // 32 GiB
 
 // Defaults for RPC server options and policy.
-const DEFAULT_TLS_CURVE: &str = "P-256";
+const DEFAULT_TLS_CURVE: &str = "P-521";
 const DEFAULT_MAX_RPC_CLIENTS: i64 = 10;
 const DEFAULT_MAX_RPC_WEBSOCKETS: i64 = 25;
 const DEFAULT_MAX_RPC_CONCURRENT_REQS: i64 = 20;
@@ -1165,6 +1165,8 @@ pub fn parse_network_interfaces(cfg: &mut Config) -> Result<(), String> {
 pub enum TlsCurve {
     /// NIST P-256.
     P256,
+    /// NIST P-384.
+    P384,
     /// NIST P-521.
     P521,
 }
@@ -1174,6 +1176,7 @@ pub enum TlsCurve {
 pub fn tls_curve(curve: &str) -> Result<TlsCurve, String> {
     match curve {
         "P-521" => Ok(TlsCurve::P521),
+        "P-384" => Ok(TlsCurve::P384),
         "P-256" => Ok(TlsCurve::P256),
         _ => Err(format!("unsupported curve {curve}")),
     }

@@ -224,8 +224,12 @@ fn gencerts_authority_issues_a_working_tls_chain() {
 
     // Both ends on the provider the daemon serves and dials with, named
     // explicitly, as every configuration the daemon builds names it: there
-    // is no process default (ADR-0015).
-    let provider = Arc::new(dcroxide_tlscrypto::default_provider());
+    // is no process default (ADR-0015).  With dcrd 1468d0bc, gencerts
+    // defaults to P-521, which lives in `RPC_SIG_ALGS` / `ALL_KX_GROUPS`.
+    let mut provider = dcroxide_tlscrypto::default_provider();
+    provider.kx_groups = dcroxide_tlscrypto::ALL_KX_GROUPS.to_vec();
+    provider.signature_verification_algorithms = dcroxide_tlscrypto::RPC_SIG_ALGS;
+    let provider = Arc::new(provider);
 
     let dir = scratch("gencerts");
     let ca_cert = dir.join("ca.pem").to_string_lossy().into_owned();

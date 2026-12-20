@@ -706,7 +706,7 @@ pub const HELP_DESCRIPTIONS: [(&str, &str, Option<&str>); 86] = [
     ("rpckey", "File containing the certificate key", None),
     (
         "tlscurve",
-        "Curve to use when generating TLS keypairs",
+        "Curve to use when generating TLS keypairs; (one of: P-256, P-384, P-521)",
         None,
     ),
     (

@@ -360,18 +360,38 @@ fn a_refusal_beside_a_commit_that_lands_is_still_a_rule_error() {
 #[test]
 fn an_accepted_block_does_not_wait_for_the_commit_under_way() {
     let node = Node::new();
-    let block = Arc::new(battery_block("accept"));
+    let mut block = battery_block("accept");
     // A tip less than a day old makes the chain current, and a chain that
     // becomes current asks for a durable flush, which waits for the
-    // commit under way as it must.  The battery's blocks are older.
+    // commit under way as it must.  If the battery was generated within
+    // the last two days, re-stamp block 1 to shortly after genesis and
+    // re-solve its trivial regnet proof of work so the chain stays
+    // non-current.
     let now = SystemTime::now()
         .duration_since(UNIX_EPOCH)
         .expect("clock after epoch")
         .as_secs();
+    if u64::from(block.header.timestamp) + 2 * 24 * 60 * 60 >= now {
+        let pow_limit = dcroxide_standalone::BigInt::from_bytes_be(
+            dcroxide_standalone::Sign::Plus,
+            &node.params.pow_limit.to_be_bytes(),
+        );
+        block.header.timestamp = node.params.genesis_block.header.timestamp + 60;
+        block.header.nonce = 0;
+        while dcroxide_standalone::check_proof_of_work(
+            &block.header.pow_hash_v1(),
+            block.header.bits,
+            &pow_limit,
+        )
+        .is_err()
+        {
+            block.header.nonce = block.header.nonce.wrapping_add(1);
+        }
+    }
+    let block = Arc::new(block);
     assert!(
         u64::from(block.header.timestamp) + 2 * 24 * 60 * 60 < now,
-        "the battery was generated within the last two days: its blocks would bring the chain \
-         current, and this test would wait for the flush that asks for"
+        "block 1 must be older than two days so connecting it does not make the chain current"
     );
     node.hold_a_commit_that_will_fail();
     // The power comes back: the held commit will land.

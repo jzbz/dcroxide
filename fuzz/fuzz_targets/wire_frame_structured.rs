@@ -118,9 +118,8 @@ fuzz_target!(|input: StructuredFrame| {
     frame.extend_from_slice(&input.payload);
 
     if let Ok((msg, _consumed)) = read_message(&frame, pver, net) {
-        // A decoded message need not be encodable -- see QK-0010.  This
-        // target found that asymmetry within seconds of first running,
-        // on a `mixdcnet` frame declaring zero mix vectors.
+        // Guard against any message that decodes without re-encoding
+        // (historically QK-0010, retired in dcrd 047522e2).
         let Ok(reencoded) = write_message(&msg, pver, net) else {
             return;
         };

@@ -1240,10 +1240,13 @@ fn run_node(cfg: Config, profiler: &dcroxide_node::profiler::ProfileServer) -> E
                 Path::new(&cfg.rpc_key),
                 &cfg.alt_dns_names,
                 match dcroxide_node::config::tls_curve(&cfg.tls_curve) {
-                    Ok(dcroxide_node::config::TlsCurve::P521) => dcroxide_certgen::Curve::P521,
+                    Ok(dcroxide_node::config::TlsCurve::P256) => dcroxide_certgen::Curve::P256,
+                    Ok(dcroxide_node::config::TlsCurve::P384) => dcroxide_certgen::Curve::P384,
                     // Validated during configuration, so the error arm
                     // is unreachable; the default is dcrd's default.
-                    _ => dcroxide_certgen::Curve::P256,
+                    Ok(dcroxide_node::config::TlsCurve::P521) | Err(_) => {
+                        dcroxide_certgen::Curve::P521
+                    }
                 },
             )
             .and_then(|(_cert, _key)| {

@@ -4,7 +4,7 @@ A from-scratch Rust implementation of the Decred full-node daemon, built as a
 drop-in replacement for [dcrd](https://github.com/decred/dcrd).
 
 Parity target: **dcrd v2.2**, which upstream has not yet released: until it is
-tagged, the pin follows dcrd master, now **`46e9df48`** (version 2.2.0-pre) —
+tagged, the pin follows dcrd master, now **`fb1f4b70`** (version 2.2.0-pre) —
 wire protocol 12, JSON-RPC API 8.3.0. dcrd's behavior at the pinned commit is
 the specification; see [QUIRKS.md](docs/QUIRKS.md) for deliberate bug-for-bug
 reproductions and [PARITY.md](docs/PARITY.md) for per-package status. The full
@@ -620,7 +620,7 @@ work). Currently implemented:
   `check_decode`, `encode` and `check_encode` against `decred/base58`,
   on addresses, extended public keys and 1,000-character strings
 - `tools/oracle` — Go shim linking dcrd's own packages (pinned to the
-  parity pin, master `46e9df48`: each dcrd module at that commit's
+  parity pin, master `fb1f4b70`: each dcrd module at that commit's
   pseudo-version or at a tag whose source is byte-identical to it, as the
   header of `tools/oracle/go.mod` records) as a test oracle over
   line-delimited JSON

@@ -54,8 +54,8 @@ Application Options:
                               /home/user/.dcroxide/rpc.cert)
       --rpckey=               File containing the certificate key (default:
                               /home/user/.dcroxide/rpc.key)
-      --tlscurve=             Curve to use when generating TLS keypairs
-                              (default: P-256)
+      --tlscurve=             Curve to use when generating TLS keypairs; (one
+                              of: P-256, P-384, P-521) (default: P-521)
       --altdnsnames=          Specify additional DNS names to use when
                               generating the RPC server certificate
                               [$DCRD_ALT_DNSNAMES]

@@ -221,7 +221,7 @@ fn template_parent_texts_name_the_tips_parent() {
 
     let (_, errs) = chain.process_block(bfb, *now, &params);
     assert!(errs.is_empty(), "bfb: {errs:?}");
-    let tip = "680805cdff04a7153821b89a4b2da8f519e9c6f3b0ae3d8920979e13fbaf3585";
+    let tip = "17dec0c8de3fe9fd657e46195581bdd14e412407878bc29bd139b06cf8dbf910";
     assert_eq!(bfb.header.block_hash().to_string(), tip);
     let err = chain
         .check_connect_block_template(&template, *now, &params)

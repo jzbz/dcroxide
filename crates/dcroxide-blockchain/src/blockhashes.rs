@@ -1105,7 +1105,7 @@ mod tests {
     fn cached_hashes_equal_fresh_hashing_for_every_fixture_block() {
         let params = dcroxide_chaincfg::regnet_params();
         let blocks = fixture_blocks();
-        assert_eq!(blocks.len(), 561, "the battery's blocks");
+        assert_eq!(blocks.len(), 566, "the battery's blocks");
 
         let (mut merkle_ok, mut merkle_bad) = (0usize, 0usize);
         let mut duplicates = Vec::new();
@@ -1174,10 +1174,16 @@ mod tests {
                 Ok(()) => assert_eq!(repeated, None, "{name}: a duplicate went unnoticed"),
                 Err(err) if err.kind == RuleErrorKind::DuplicateTx => {
                     let hash = repeated.expect("a duplicate the reference loop finds too");
-                    assert_eq!(
-                        err.description,
-                        format!("block contains duplicate transaction {hash}"),
-                        "{name}"
+                    assert!(
+                        err.description
+                            == format!("regular tree contains duplicate transaction {hash}")
+                            || err.description
+                                == format!(
+                                    "stake tree transaction {hash} duplicates a transaction in \
+                                     the block"
+                                ),
+                        "{name}: {}",
+                        err.description
                     );
                     duplicates.push(name.as_str());
                 }
@@ -1198,7 +1204,7 @@ mod tests {
     #[test]
     fn a_hashed_block_carries_the_hashes_of_its_own_block() {
         let blocks = fixture_blocks();
-        assert_eq!(blocks.len(), 561, "the battery's blocks");
+        assert_eq!(blocks.len(), 566, "the battery's blocks");
         for (name, block) in blocks {
             let shared = Arc::new(block.clone());
             let hashed = HashedBlock::new(Arc::clone(&shared));
@@ -1892,7 +1898,7 @@ mod tests {
     #[test]
     fn carried_sig_op_counts_are_the_counts_of_the_block_check() {
         let blocks = fixture_blocks();
-        assert_eq!(blocks.len(), 561, "the battery's blocks");
+        assert_eq!(blocks.len(), 566, "the battery's blocks");
         let (mut within, mut over) = (0usize, Vec::new());
         for (name, block) in &blocks {
             let hashed = HashedBlock::new(Arc::new(block.clone()));
@@ -2547,7 +2553,7 @@ mod tests {
                 }
             }
         }
-        assert_eq!((passed, failed, recorded), (597, 114, 138));
+        assert_eq!((passed, failed, recorded), (593, 123, 138));
         assert_eq!(
             kinds.into_iter().collect::<Vec<_>>(),
             [
@@ -2555,6 +2561,7 @@ mod tests {
                 "ErrDuplicateTx",
                 "ErrDuplicateTxInputs",
                 "ErrFreshStakeMismatch",
+                "ErrMissingTxOut",
                 "ErrNoTransactions",
                 "ErrNoTxInputs",
                 "ErrNoTxOutputs",

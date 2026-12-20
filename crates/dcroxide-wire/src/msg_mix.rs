@@ -825,6 +825,11 @@ impl MsgMixDCNet {
         let session_id = r.take_array()?;
         let run = r.read_u32()?;
         let dc_net = read_mix_vects(r, OP)?;
+        if dc_net.is_empty() {
+            return Err(WireError::InvalidMsg(
+                MessageText::new(OP, "too few mixed messages [%v]").with_arg(dc_net.len() as u64),
+            ));
+        }
         let seen_slot_reserves = read_seen_hashes(r, OP)?;
         Ok(MsgMixDCNet {
             signature,
@@ -844,14 +849,10 @@ impl MsgMixDCNet {
     /// skipped when the destination is a hasher rather than a wire
     /// buffer (`msgmixdcnet.go:130-145`, each guarded by `!hashing`).
     ///
-    /// That mode is not a convenience: a `mixdcnet` with a zero outer
-    /// dimension decodes but does not re-encode (QK-0010), and dcrd
-    /// still hashes and signs it, so it reaches `AcceptMessage` with a
-    /// real identity hash, gets its signature verified, and is pooled or
-    /// orphaned. Hashing it through the validating encoder instead made
-    /// the hash fail, which dropped the message at intake as an untyped
-    /// error -- unbannable, where a bad signature on it is bannable at
-    /// any service level.
+    /// Upstream `047522e2` closed QK-0010 by rejecting a zero outer
+    /// dimension in `BtcDecode`, so an empty `mixdcnet` can no longer
+    /// arrive from the wire, while in-memory hashing still matches
+    /// dcrd's unchecked `WriteHash` path.
     pub(crate) fn write_no_signature(
         &self,
         w: &mut Vec<u8>,

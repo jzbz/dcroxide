@@ -242,7 +242,7 @@ fn utxoview_vectors() {
                     dcroxide_blockchain::utxoview::collect_tx_hashes(&blk.transactions);
                 // Mirror connectBlock: the fetch decides which in-block
                 // spends are zero-confirmation spends.
-                view.fetch_regular_input_utxos(&blk, &regular_hashes, &none_resolver, TREASURY);
+                view.fetch_regular_input_utxos(&blk, &regular_hashes, &none_resolver);
                 view.connect_regular_transactions(
                     &blk,
                     &regular_hashes,

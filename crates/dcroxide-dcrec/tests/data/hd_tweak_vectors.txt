@@ -1,7 +1,7 @@
 # The secp256k1 entry points of HD key derivation at their edges,
 # judged by dcrd: as tests/hd_tweak_differential.rs constructs them,
 # each answer given by dcrd's dcrec/secp256k1/v4 at the parity pin
-# 46e9df48 through tools/oracle (ModNScalar.SetByteSlice and its
+# fb1f4b70 through tools/oracle (ModNScalar.SetByteSlice and its
 # flags; PrivKeyFromBytes, Serialize and PubKey().SerializeCompressed();
 # hdkeychain v3.1.3's private and public child sums composed of
 # ModNScalar.Add, ScalarBaseMultNonConst, ParsePubKey and AddNonConst).

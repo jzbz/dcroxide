@@ -185,19 +185,12 @@ proptest! {
     }
 }
 
-/// QK-0010: a `mixdcnet` frame declaring zero mix vectors decodes, and the
-/// message it produces cannot be re-encoded.
-///
-/// `readMixVects` returns with no vectors and no error the moment the outer
-/// dimension reads zero, never reaching the inner dimensions or any minimum
-/// check, while `writeMessageNoSignature` rejects `mcount == 0` outright.
-/// Both directions are observable to a peer — the decoder decides whether
-/// the sender is banned, the encoder whether the node relays — so the
-/// asymmetry is reproduced rather than smoothed over, and pinned here so it
-/// cannot silently change in either direction.
+/// Upstream `047522e2` (retiring QK-0010): a `mixdcnet` frame declaring
+/// zero mix vectors is rejected on both decode and encode with
+/// `ErrInvalidMsg` (`too few mixed messages [0]`).
 #[test]
-fn qk_0010_empty_mixdcnet_decodes_but_does_not_reencode() {
-    use dcroxide_wire::{CurrencyNet, PROTOCOL_VERSION, write_message};
+fn empty_mixdcnet_is_rejected_on_decode_and_encode() {
+    use dcroxide_wire::{CurrencyNet, Message, MsgMixDCNet, PROTOCOL_VERSION, write_message};
 
     // signature(64) + identity(33) + session id(32) + run(4), then a
     // single-byte varint 0 for the mix-vector count, then a varint 0 for
@@ -221,50 +214,47 @@ fn qk_0010_empty_mixdcnet_decodes_but_does_not_reencode() {
     frame.extend_from_slice(&checksum[..4]);
     frame.extend_from_slice(&payload);
 
-    let (msg, consumed) = dcroxide_wire::read_message(&frame, PROTOCOL_VERSION, net)
-        .expect("dcrd's readMixVects accepts a zero outer dimension");
-    assert_eq!(consumed, frame.len());
-
-    let dcnet = match &msg {
-        dcroxide_wire::Message::MixDCNet(m) => m,
-        other => panic!("expected a mixdcnet message, got {other:?}"),
-    };
+    let err = dcroxide_wire::read_message(&frame, PROTOCOL_VERSION, net)
+        .expect_err("dcrd 047522e2 rejects a zero outer dimension on decode");
     assert!(
-        dcnet.dc_net.is_empty(),
-        "the decoder must produce an empty DC-net, not reject the frame"
+        matches!(err, dcroxide_wire::WireError::InvalidMsg(_)),
+        "expected dcrd's ErrInvalidMsg identity, got {err:?}"
+    );
+    assert_eq!(
+        err.to_string(),
+        "MsgMixDCNet.BtcDecode: too few mixed messages [0]"
     );
 
+    let msg = Message::MixDCNet(MsgMixDCNet {
+        signature: [0u8; 64],
+        identity: [0u8; 33],
+        session_id: [0u8; 32],
+        run: 0,
+        dc_net: Vec::new(),
+        seen_slot_reserves: Vec::new(),
+    });
     let err = write_message(&msg, PROTOCOL_VERSION, net)
         .expect_err("dcrd's writeMessageNoSignature rejects mcount == 0");
     assert!(
         matches!(err, dcroxide_wire::WireError::InvalidMsg(_)),
         "expected dcrd's ErrInvalidMsg identity, got {err:?}"
     );
+    assert_eq!(
+        err.to_string(),
+        "MsgMixDCNet.BtcEncode: too few mixed messages [0]"
+    );
 }
 
-/// An empty `mixdcnet` still hashes, because dcrd's hasher path skips
-/// the checks the wire path enforces (RVW-002).
+/// An in-memory empty `mixdcnet` still hashes, because dcrd's hasher
+/// path skips the checks the wire path enforces (RVW-002).
 ///
 /// `writeMessageNoSignature` gates its structural checks on the
 /// destination not being a `hash.Hash` (`msgmixdcnet.go:130-145`), and
 /// `WriteHash` discards the error it could not produce anyway
-/// (`:113-117`). So the message QK-0010 describes — decodable, not
-/// re-encodable — reaches dcrd's `AcceptMessage` carrying a real
-/// identity hash, gets its signature verified, and is pooled or
-/// orphaned like any other.
-///
-/// Hashing it through the validating encoder instead made the hash
-/// fail, and the pool dropped it at intake as an untyped error. That is
-/// not merely a different code path: a bad signature on this message is
-/// bannable at every service level, and an intake drop is not, so a peer
-/// could send unlimited badly-signed empty DC-nets for free.
-///
-/// The re-encode assertion is the guard on the other side: the fix must
-/// not become "delete the mcount check", which would relay a message
-/// dcrd drops.
+/// (`:113-117`).
 #[test]
 fn an_empty_mixdcnet_hashes_even_though_it_cannot_be_re_encoded() {
-    use dcroxide_wire::{CurrencyNet, PROTOCOL_VERSION, write_message};
+    use dcroxide_wire::{CurrencyNet, Message, MsgMixDCNet, PROTOCOL_VERSION, write_message};
 
     let mut payload = Vec::new();
     payload.extend_from_slice(&[0u8; 64]);
@@ -275,28 +265,17 @@ fn an_empty_mixdcnet_hashes_even_though_it_cannot_be_re_encoded() {
     payload.push(0); // seen slot reserves count
 
     let net = CurrencyNet::MAIN_NET;
-    let checksum = dcroxide_chainhash::hash_b(&payload);
-    let mut frame = Vec::new();
-    frame.extend_from_slice(&net.0.to_le_bytes());
-    let mut command = [0u8; 12];
-    command[.."mixdcnet".len()].copy_from_slice(b"mixdcnet");
-    frame.extend_from_slice(&command);
-    frame.extend_from_slice(&(payload.len() as u32).to_le_bytes());
-    frame.extend_from_slice(&checksum[..4]);
-    frame.extend_from_slice(&payload);
-
-    let (msg, _) = dcroxide_wire::read_message(&frame, PROTOCOL_VERSION, net).expect("decodes");
-    let dcnet = match &msg {
-        dcroxide_wire::Message::MixDCNet(m) => m,
-        other => panic!("expected a mixdcnet message, got {other:?}"),
+    let dcnet = MsgMixDCNet {
+        signature: [0u8; 64],
+        identity: [0u8; 33],
+        session_id: [0u8; 32],
+        run: 0,
+        dc_net: Vec::new(),
+        seen_slot_reserves: Vec::new(),
     };
-    assert!(
-        dcnet.dc_net.is_empty(),
-        "the fixture must be the empty case"
-    );
+    let msg = Message::MixDCNet(dcnet.clone());
 
-    // dcrd hashes exactly the bytes it would have written, which for
-    // this message are the payload it was decoded from.
+    // dcrd hashes exactly the bytes it would have written.
     let hash = dcnet
         .mix_hash()
         .expect("the hasher path has no checks to fail");

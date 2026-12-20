@@ -513,6 +513,7 @@ fn without_public_key(der: &[u8]) -> Vec<u8> {
 fn as_pkcs8(curve: Curve, sec1: &[u8]) -> Vec<u8> {
     let named: &[u8] = match curve {
         Curve::P256 => &[0x2a, 0x86, 0x48, 0xce, 0x3d, 0x03, 0x01, 0x07],
+        Curve::P384 => &[0x2b, 0x81, 0x04, 0x00, 0x22],
         Curve::P521 => &[0x2b, 0x81, 0x04, 0x00, 0x23],
     };
     let ec_public_key = [0x2a, 0x86, 0x48, 0xce, 0x3d, 0x02, 0x01];
@@ -565,6 +566,7 @@ fn assert_go_reads(
 fn go_reads_ecdsa(curve: Curve) -> &'static str {
     match curve {
         Curve::P256 => "ok ECDSA P-256",
+        Curve::P384 => "ok ECDSA P-384",
         Curve::P521 => "ok ECDSA P-521",
     }
 }
@@ -577,7 +579,7 @@ fn go_reads_ecdsa(curve: Curve) -> &'static str {
 #[test]
 fn a_key_without_its_public_key_builds_on_either_curve() {
     let mut go = TlsOracle::start();
-    for curve in [Curve::P521, Curve::P256] {
+    for curve in [Curve::P521, Curve::P384, Curve::P256] {
         let (cert_pem, key_pem) = pair_with_edited_key(curve, without_public_key);
         if let Err(err) = dcroxide_node::rpcrun::tls_server_config(&cert_pem, &key_pem, None) {
             panic!("{curve:?}: {err}");
@@ -598,7 +600,7 @@ fn a_key_without_its_public_key_builds_on_either_curve() {
 #[test]
 fn a_key_builds_under_every_label_go_takes() {
     let mut go = TlsOracle::start();
-    for curve in [Curve::P521, Curve::P256] {
+    for curve in [Curve::P521, Curve::P384, Curve::P256] {
         let (cert_pem, sec1) = generated_pair(curve);
         let pkcs8 = as_pkcs8(curve, &sec1);
         for (label, der) in [
@@ -904,7 +906,7 @@ fn a_p256_key_still_builds() {
 }
 
 /// `tls_curve` stays a faithful port of dcrd's `tlsCurve`, which knows
-/// both curves.
+/// P-256, P-384, and P-521 (`51fd11f7`).
 #[test]
 fn the_curve_mapping_still_matches_dcrd() {
     assert_eq!(
@@ -912,10 +914,14 @@ fn the_curve_mapping_still_matches_dcrd() {
         dcroxide_node::config::TlsCurve::P521,
     );
     assert_eq!(
+        dcroxide_node::config::tls_curve("P-384").expect("and P-384"),
+        dcroxide_node::config::TlsCurve::P384,
+    );
+    assert_eq!(
         dcroxide_node::config::tls_curve("P-256").expect("and P-256"),
         dcroxide_node::config::TlsCurve::P256,
     );
-    assert!(dcroxide_node::config::tls_curve("P-384").is_err());
+    assert!(dcroxide_node::config::tls_curve("P-224").is_err());
 }
 
 /// Loading a configuration with `--tlscurve=P-521` succeeds, as it does in

@@ -19,7 +19,7 @@
 //! go1.27.3, the release the citations below are read in, makes the same
 //! ones:
 //!
-//! * At `46e9df48`, the parity pin, as on master, dcrd's `debug.go` sets
+//! * At `fb1f4b70`, the parity pin, as on master, dcrd's `debug.go` sets
 //!   `//go:debug default=go1.26`, and a build there offers X25519MLKEM768,
 //!   SecP256r1MLKEM768, SecP384r1MLKEM1024, X25519, P-256, P-384 and
 //!   P-521, in that order (`crypto/tls/defaults.go:23-43`), the hybrids in
@@ -3461,6 +3461,7 @@ mod tests {
         fn ec_private_scalar(&mut self, curve: dcroxide_certgen::Curve) -> Vec<u8> {
             let len = match curve {
                 dcroxide_certgen::Curve::P256 => 32,
+                dcroxide_certgen::Curve::P384 => 48,
                 dcroxide_certgen::Curve::P521 => 66,
             };
             let mut scalar = vec![0u8; len];

@@ -397,3 +397,20 @@ fn zero_conf_view_entries_over_no_or_spent_cache_entries_leave_the_cache_as_it_w
     assert_eq!(view.entries().count(), 0, "want an empty view");
     assert_eq!(cache_of(&chain), vec![(key_of(&outpoint1200()), None)]);
 }
+
+/// `5d19ba36`: with commit assertions enabled, committing a modified
+/// view entry that was not verified by the block assertions panics with
+/// dcrd's exact text (`utxocache.go:665-672`).
+#[test]
+fn commit_assertions_reject_unverified_modified_entry() {
+    let outpoint = outpoint1200();
+    let mut chain = chain_with(&[], &[]);
+    let mut view = view_with(&[(outpoint, entry1200(UTXO_STATE_MODIFIED))]);
+    view.enable_commit_assertions();
+    let want = format!(
+        "output {outpoint} (tree 0) from view@{} is marked modified without being verified by the \
+         block assertions",
+        Hash::ZERO
+    );
+    assert_eq!(commit_panic_text(&mut chain, &mut view), Some(want));
+}

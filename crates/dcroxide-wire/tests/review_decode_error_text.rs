@@ -335,9 +335,8 @@ fn block_errors_match_dcrd_text() {
 /// `MessageError` text, which `sendrawmixmessage` returns: one row per
 /// check each `BtcDecode` (and `readMixVects`, `readMixVect`,
 /// `ReadVarBytes`, `ReadAsciiVarString`, `readTxOut`, `ReadOutPoint`)
-/// makes, plus the
-/// one encode check a decodable message can fail, a `mixdcnet` with no
-/// mixed messages, which dcrd's `WriteMessage` rejects.
+/// makes, including `047522e2`'s decode rejection of a `mixdcnet` with
+/// no mixed messages.
 #[test]
 fn coded_mix_errors_match_dcrd_text() {
     let Some(mut oracle) = oracle_or_skip() else {
@@ -397,7 +396,7 @@ fn coded_mix_errors_match_dcrd_text() {
         ("mixdcnet", format!("{session_run}01{mcount}14")),
         ("mixdcnet", format!("{session_run}{mcount}0114")),
         ("mixdcnet", format!("{session_run}010115")),
-        ("mixdcnet", format!("{session_run}00{peers}")),
+        ("mixdcnet", format!("{session_run}010014{peers}")),
         ("mixdcnet", format!("{session_run}0000")),
         ("mixconfirm", format!("{session_run}01000300")),
         (

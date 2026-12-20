@@ -2,7 +2,7 @@
 // The dcrd -h vector generator: renders the help text dcroxide's -h
 // must reproduce, through the exact path dcrd's loadConfig takes — a
 // parser over the config struct (extracted verbatim from dcrd's
-// config.go at the parity pin, master 46e9df48; the service group is
+// config.go at the parity pin, master fb1f4b70; the service group is
 // NOT added, matching dcrd's dedicated help pre-parse), filled with
 // loadConfig's defaults first so go-flags prints their "(default: X)"
 // notes, with the HelpFlag error written out.
@@ -69,7 +69,7 @@ type config struct {
 	RPCLimitPass         string   `long:"rpclimitpass" default-mask:"-" description:"Password for limited RPC connections"`
 	RPCCert              string   `long:"rpccert" description:"File containing the certificate file"`
 	RPCKey               string   `long:"rpckey" description:"File containing the certificate key"`
-	TLSCurve             string   `long:"tlscurve" description:"Curve to use when generating TLS keypairs"`
+	TLSCurve             string   `long:"tlscurve" description:"Curve to use when generating TLS keypairs; (one of: P-256, P-384, P-521)"`
 	AltDNSNames          []string `long:"altdnsnames" description:"Specify additional DNS names to use when generating the RPC server certificate" env:"DCRD_ALT_DNSNAMES" env-delim:","`
 	DisableTLS           bool     `long:"notls" description:"Disable TLS for the RPC server -- NOTE: This is only allowed if the RPC server is bound to localhost"`
 	RPCMaxClients        int      `long:"rpcmaxclients" description:"Max number of RPC clients for standard connections"`
@@ -172,7 +172,7 @@ func main() {
 		RPCKey:               filepath.Join(helpHome, "rpc.key"),
 		RPCAuthType:          "basic",
 		RPCClientCAs:         filepath.Join(helpHome, "clients.pem"),
-		TLSCurve:             "P-256",
+		TLSCurve:             "P-521",
 		RPCMaxClients:        10,
 		RPCMaxWebsockets:     25,
 		RPCMaxConcurrentReqs: 20,

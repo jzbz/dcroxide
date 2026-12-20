@@ -153,7 +153,7 @@ fn main() {
         local: false,
         signs: false,
         org: "gencerts".to_string(),
-        algo: "P-256".to_string(),
+        algo: "P-521".to_string(),
         years: 10,
         force: false,
     };

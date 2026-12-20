@@ -374,34 +374,34 @@ fn a_data_sanity_failure_marks_a_header_whose_commitment_is_proven() {
 /// it before its data commitment counts as proven, and so is not
 /// marked, even where the data sanity checks, which dcrd makes only
 /// after the commitment is proven, would refuse it for something they
-/// check before the size (`validate.go:884-895`, `:910-914`).  `bsd0`
-/// (a ticket below the stake difficulty) under a header that names a
-/// byte more: the sanity checks, made in dcrd's order, give
-/// `ErrNotEnoughStake`, which by its code is dcrd's verdict and, with
-/// the agenda forced to "no", marks the header there; the port gives
-/// `ErrWrongBlockSize` and leaves the header unmarked, so the block
-/// sent again is refused the same way.  On regnet as shipped nothing is
-/// proven, and the port gives the sanity checks' verdict, as dcrd does.
+/// check before the size (`validate.go:881-885`, `:897-901`).  `bmf2`
+/// (no regular transactions) under a header that names a byte more: the
+/// sanity checks, made in dcrd's order, give `ErrNoTransactions`, which
+/// by its code is dcrd's verdict and, with the agenda forced to "no",
+/// marks the header there; the port gives `ErrWrongBlockSize` and
+/// leaves the header unmarked, so the block sent again is refused the
+/// same way.  On regnet as shipped nothing is proven, and the port
+/// gives the sanity checks' verdict, as dcrd does.
 /// dcrd was not run on this block.
 #[test]
 fn a_header_that_names_another_size_is_refused_for_it_before_other_data_checks() {
     let rows = battery();
     for force_no in [false, true] {
         let params = regnet(force_no);
-        let (mut chain, now) = replay_rows_until(&rows, &params, "bsd0", true);
-        let mut resized = battery_block(&rows, "bsd0");
+        let (mut chain, now) = replay_rows_until(&rows, &params, "bmf2", true);
+        let mut resized = battery_block(&rows, "bmf2");
         resized.header.size += 1;
         grind(&mut resized.header, &params);
         let hash = resized.header.block_hash();
         assert_eq!(
             check_block_data_sanity(&resized, &params).map_err(|err| err.kind),
-            Err(RuleErrorKind::NotEnoughStake)
+            Err(RuleErrorKind::NoTransactions)
         );
 
         let want = if force_no {
             "ErrWrongBlockSize"
         } else {
-            "ErrNotEnoughStake"
+            "ErrNoTransactions"
         };
         let (_, errs) = chain.process_block(&resized, now, &params);
         assert_eq!(first_kind(&errs), want, "force_no {force_no}");

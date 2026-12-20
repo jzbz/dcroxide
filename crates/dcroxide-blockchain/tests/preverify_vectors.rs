@@ -355,7 +355,7 @@ fn the_full_block_battery_gives_the_same_outcomes_after_preverification() {
         assert_eq!(tip_hash(&racing), tip_hash(&plain), "{name}");
         rows += 1;
     }
-    assert_eq!(rows, 561);
+    assert_eq!(rows, 566);
     assert_eq!((checked, verified), (BATTERY_CHECKED, BATTERY_VERIFIED));
     #[cfg(feature = "std")]
     if let Some(preverifier) = &preverifier {

@@ -411,46 +411,55 @@ pub fn check_transaction(tx: &MsgTx, params: &Params, flags: AgendaFlags) -> Res
     check_transaction_context(tx, params, flags)
 }
 
+/// Ensure a single ticket purchase pays at least the stake difficulty
+/// committed by the block header and the network minimum (dcrd
+/// `checkProofOfStake`, `validate.go:845-872`, since `5fe714b0`).
+///
+/// The caller must pass a validated ticket purchase (`is_sstx(ticket)`).
+fn check_proof_of_stake_tx(
+    ticket: &MsgTx,
+    ticket_hash: &Hash,
+    header: &dcroxide_wire::BlockHeader,
+    min_stake_diff: i64,
+) -> Result<(), RuleError> {
+    // The ticket price must not be below the stake difficulty
+    // claimed by the block header.
+    let ticket_paid_amt = ticket.tx_out[SUBMISSION_OUTPUT_IDX as usize].value;
+    if ticket_paid_amt < header.sbits {
+        return Err(rule_error(
+            RuleErrorKind::NotEnoughStake,
+            format!(
+                "ticket {ticket_hash} pays less than the stake difficulty committed to by the \
+                 block header ({ticket_paid_amt} < {})",
+                header.sbits
+            ),
+        ));
+    }
+
+    // The ticket price must not be below the network minimum.
+    if ticket_paid_amt < min_stake_diff {
+        return Err(rule_error(
+            RuleErrorKind::StakeBelowMinimum,
+            format!(
+                "ticket {ticket_hash} pays less than the network minimum stake difficulty of \
+                 ({ticket_paid_amt} < {min_stake_diff})"
+            ),
+        ));
+    }
+
+    Ok(())
+}
+
 /// Ensure ticket purchases in the block commit at least the stake
-/// difficulty specified by the header and the network minimum (dcrd
-/// `checkProofOfStake`; the exported `CheckProofOfStake` wrapper is
-/// gone upstream since `26ea49aa`).
+/// difficulty specified by the header and the network minimum (block-level
+/// wrapper over per-ticket [`check_proof_of_stake_tx`]).
 pub fn check_proof_of_stake(block: &MsgBlock, min_stake_diff: i64) -> Result<(), RuleError> {
     let header = &block.header;
     for stx in &block.stransactions {
         if !dcroxide_stake::is_sstx(stx) {
             continue;
         }
-
-        // The ticket price must not be below the stake difficulty
-        // claimed by the block header.
-        let ticket_paid_amt = stx.tx_out[SUBMISSION_OUTPUT_IDX as usize].value;
-        if ticket_paid_amt < header.sbits {
-            return Err(rule_error(
-                RuleErrorKind::NotEnoughStake,
-                format!(
-                    "ticket {} pays less than the stake difficulty committed to by the \
-                     block header ({} < {})",
-                    stx.tx_hash(),
-                    ticket_paid_amt,
-                    header.sbits
-                ),
-            ));
-        }
-
-        // The ticket price must not be below the network minimum.
-        if ticket_paid_amt < min_stake_diff {
-            return Err(rule_error(
-                RuleErrorKind::StakeBelowMinimum,
-                format!(
-                    "ticket {} pays less than the network minimum stake difficulty of \
-                     ({} < {})",
-                    stx.tx_hash(),
-                    ticket_paid_amt,
-                    min_stake_diff
-                ),
-            ));
-        }
+        check_proof_of_stake_tx(stx, &stx.tx_hash(), header, min_stake_diff)?;
     }
     Ok(())
 }
@@ -696,12 +705,36 @@ pub fn check_block_data_sanity(block: &MsgBlock, params: &Params) -> Result<(), 
     check_block_data_sanity_with_hashes(block, &tx_hashes, params)
 }
 
+/// Which network's historical SBSS violation table applies to a block's
+/// context-free data sanity checks (`check_block_data_sanity_by`).
+/// Mainnet and testnet3 each carry a fixed table; simnet, regnet and
+/// other networks carry none.  Keeping this 1-byte tag beside
+/// `max_tx_size: u32` keeps [`DataSanityParams`] at 16 bytes and
+/// [`crate::blockhashes::DataSanityVerdict`] at 48 bytes.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+#[repr(u8)]
+enum SbssNet {
+    None,
+    MainNet,
+    TestNet3,
+}
+
+impl SbssNet {
+    fn of(net: dcroxide_wire::CurrencyNet) -> Self {
+        match net {
+            dcroxide_wire::CurrencyNet::MAIN_NET => Self::MainNet,
+            dcroxide_wire::CurrencyNet::TEST_NET3 => Self::TestNet3,
+            _ => Self::None,
+        }
+    }
+}
+
 /// The values of the chain parameters that the context-free checks of a
 /// block's data read ([`check_block_data_sanity`]), and nothing else of
-/// them: the network's minimum stake difficulty and its largest
-/// transaction.  The checks read no chain state, no time and no agenda,
-/// so their verdict on a block is fixed by the block and these two
-/// values.
+/// them: the network's minimum stake difficulty, its largest
+/// transaction, and which historical SBSS violation table applies.  The
+/// checks read no chain state, no time and no agenda, so their verdict
+/// on a block is fixed by the block and these values.
 ///
 /// A [`crate::HashedBlock`] may be checked with these
 /// ([`crate::HashedBlock::check_data_sanity`]) before it reaches the
@@ -710,13 +743,15 @@ pub fn check_block_data_sanity(block: &MsgBlock, params: &Params) -> Result<(), 
 /// processes the block with, and checks the block itself otherwise.
 ///
 /// The fields are private and [`DataSanityParams::of`] is the only
-/// constructor, so a value is always the pair some parameters hold.
+/// constructor, so a value is always the tuple some parameters hold.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub struct DataSanityParams {
     /// `Params::minimum_stake_diff`.
     minimum_stake_diff: i64,
-    /// `Params::max_tx_size`.
-    max_tx_size: usize,
+    /// `Params::max_tx_size` (capped at `u32::MAX` for compact layout).
+    max_tx_size: u32,
+    /// Which historical SBSS violation table applies (`Params::net`).
+    sbss_net: SbssNet,
 }
 
 impl DataSanityParams {
@@ -724,7 +759,8 @@ impl DataSanityParams {
     pub fn of(params: &Params) -> DataSanityParams {
         DataSanityParams {
             minimum_stake_diff: params.minimum_stake_diff,
-            max_tx_size: params.max_tx_size,
+            max_tx_size: u32::try_from(params.max_tx_size).unwrap_or(u32::MAX),
+            sbss_net: SbssNet::of(params.net),
         }
     }
 }
@@ -778,9 +814,10 @@ pub(crate) fn check_block_data_sanity_with_verdict(
 }
 
 /// The context-free checks of a block's data and of each of its
-/// transactions (dcrd `checkBlockDataSanity`, `validate.go:878-965`),
-/// reading of the chain parameters only the values `params` holds: the
-/// body of [`check_block_data_sanity_with_hashes`], and of the verdict a
+/// transactions (dcrd `checkBlockDataSanity`, `validate.go:877-1054`,
+/// since `5fe714b0`, `d1527d24`, and `c0320089`), reading of the chain
+/// parameters only the values `params` holds: the body of
+/// [`check_block_data_sanity_with_hashes`], and of the verdict a
 /// [`crate::HashedBlock`] may carry.  The hashes must have been computed
 /// from this very block.
 pub(crate) fn check_block_data_sanity_by(
@@ -789,11 +826,6 @@ pub(crate) fn check_block_data_sanity_by(
     params: &DataSanityParams,
 ) -> Result<(), RuleError> {
     tx_hashes.assert_for(block);
-
-    // All ticket purchases via the stake tree must meet both the
-    // stake difficulty committed by the header and the network
-    // minimum.
-    check_proof_of_stake(block, params.minimum_stake_diff)?;
 
     // A block must have at least one regular transaction.
     if block.transactions.is_empty() {
@@ -810,14 +842,53 @@ pub(crate) fn check_block_data_sanity_by(
     let header = &block.header;
     check_block_size_commitment(header, serialized_size)?;
 
-    // Perform preliminary sanity checks on each transaction.
-    let max_tx_size = params.max_tx_size as u64;
-    for tx in &block.transactions {
+    // Track the transaction tree and index within the tree at which
+    // each transaction is encountered for duplicate detection and
+    // explicit same-block spend ordering checks.
+    #[derive(Clone, Copy)]
+    struct TxLoc {
+        tree: i8,
+        index: u32,
+    }
+    let mut block_txns: alloc::collections::BTreeMap<[u8; 32], TxLoc> =
+        alloc::collections::BTreeMap::new();
+
+    // Perform preliminary sanity checks on each regular transaction
+    // and ensure there are no duplicate transactions.
+    let max_tx_size = u64::from(params.max_tx_size);
+    for (tx_idx, (tx, hash)) in block
+        .transactions
+        .iter()
+        .zip(tx_hashes.regular())
+        .enumerate()
+    {
         dcroxide_standalone::check_transaction_sanity(tx, max_tx_size)
             .map_err(standalone_to_chain_rule_error)?;
+        if block_txns.contains_key(&hash.0) {
+            return Err(rule_error(
+                RuleErrorKind::DuplicateTx,
+                format!("regular tree contains duplicate transaction {hash}"),
+            ));
+        }
+        block_txns.insert(
+            hash.0,
+            TxLoc {
+                tree: dcroxide_wire::TX_TREE_REGULAR,
+                index: tx_idx as u32,
+            },
+        );
     }
+
+    // Perform preliminary sanity checks on each stake transaction,
+    // verify proof of stake difficulty on ticket purchases while
+    // tallying tickets, and ensure there are no duplicate transactions.
     let mut total_tickets: i64 = 0;
-    for stx in &block.stransactions {
+    for (tx_idx, (stx, hash)) in block
+        .stransactions
+        .iter()
+        .zip(tx_hashes.stake())
+        .enumerate()
+    {
         dcroxide_standalone::check_transaction_sanity(stx, max_tx_size)
             .map_err(standalone_to_chain_rule_error)?;
         #[allow(
@@ -825,8 +896,22 @@ pub(crate) fn check_block_data_sanity_by(
             reason = "total_tickets counts at most block.stransactions.len()"
         )]
         if dcroxide_stake::is_sstx(stx) {
+            check_proof_of_stake_tx(stx, hash, header, params.minimum_stake_diff)?;
             total_tickets += 1;
         }
+        if block_txns.contains_key(&hash.0) {
+            return Err(rule_error(
+                RuleErrorKind::DuplicateTx,
+                format!("stake tree transaction {hash} duplicates a transaction in the block"),
+            ));
+        }
+        block_txns.insert(
+            hash.0,
+            TxLoc {
+                tree: dcroxide_wire::TX_TREE_STAKE,
+                index: tx_idx as u32,
+            },
+        );
     }
 
     // The number of tickets in the block must match the header
@@ -842,15 +927,70 @@ pub(crate) fn check_block_data_sanity_by(
         ));
     }
 
-    // Check for duplicate transactions: the regular tree's hashes, then
-    // the stake tree's, in block order.
-    let mut existing_tx_hashes: alloc::collections::BTreeSet<[u8; 32]> =
-        alloc::collections::BTreeSet::new();
-    for hash in tx_hashes.regular().iter().chain(tx_hashes.stake()) {
-        if !existing_tx_hashes.insert(hash.0) {
+    // Explicitly enforce allowed same-block spend ordering
+    // (dcrd `validate.go:976-1052`, since `c0320089`):
+    // - Regular txs must not spend outputs of the same or a later
+    //   regular tx, nor outputs of any stake tx in the same block.
+    // - Stake txs must not spend outputs of any tx in the same block,
+    //   regardless of tree or position, except historical SBSS
+    //   violations (`Tree == TxTreeRegular && Index == 0`).
+    for (tx_idx, (tx, hash)) in block
+        .transactions
+        .iter()
+        .zip(tx_hashes.regular())
+        .enumerate()
+    {
+        for (tx_in_idx, tx_in) in tx.tx_in.iter().enumerate() {
+            let prev_out = &tx_in.previous_out_point;
+            let Some(loc) = block_txns.get(&prev_out.hash.0) else {
+                continue;
+            };
+            if loc.tree != prev_out.tree {
+                continue;
+            }
+            if loc.tree == dcroxide_wire::TX_TREE_REGULAR && loc.index >= tx_idx as u32 {
+                return Err(rule_error(
+                    RuleErrorKind::MissingTxOut,
+                    format!(
+                        "regular transaction input {hash}:{tx_in_idx} spends output {prev_out} \
+                         created by the same or a later regular tree transaction"
+                    ),
+                ));
+            }
+            if loc.tree == dcroxide_wire::TX_TREE_STAKE {
+                return Err(rule_error(
+                    RuleErrorKind::MissingTxOut,
+                    format!(
+                        "regular transaction input {hash}:{tx_in_idx} spends output {prev_out} \
+                         created by a stake transaction in the same block"
+                    ),
+                ));
+            }
+        }
+    }
+    let height = i64::from(header.height);
+    for (stx, hash) in block.stransactions.iter().zip(tx_hashes.stake()) {
+        for (tx_in_idx, tx_in) in stx.tx_in.iter().enumerate() {
+            let prev_out = &tx_in.previous_out_point;
+            if prev_out.tree == dcroxide_wire::TX_TREE_REGULAR
+                && prev_out.index == 0
+                && sbss_violation_hash_for_table(params.sbss_net, height)
+                    .is_some_and(|h| *h == prev_out.hash)
+            {
+                continue;
+            }
+            // Intentionally ignores `prev_out.tree`, matching dcrd:
+            // stake transactions must not spend outputs of any
+            // transaction in the same block.
+            if !block_txns.contains_key(&prev_out.hash.0) {
+                continue;
+            }
             return Err(rule_error(
-                RuleErrorKind::DuplicateTx,
-                format!("block contains duplicate transaction {hash}"),
+                RuleErrorKind::MissingTxOut,
+                format!(
+                    "stake transaction input {hash}:{tx_in_idx} spends output {prev_out} created \
+                     by a transaction in the same block"
+                ),
             ));
         }
     }
@@ -1089,10 +1229,16 @@ pub fn is_sbss_violation_for(params: &Params, height: i64, utxo_hash: &Hash) -> 
 /// a block at any other height costs the callers that run once per
 /// block this one lookup and nothing more.
 pub(crate) fn sbss_violation_hash(params: &Params, height: i64) -> Option<&'static Hash> {
-    let table = match params.net {
-        dcroxide_wire::CurrencyNet::MAIN_NET => SBSS_VIOLATIONS,
-        dcroxide_wire::CurrencyNet::TEST_NET3 => SBSS_VIOLATIONS_TESTNET3,
-        _ => return None,
+    sbss_violation_hash_for_table(SbssNet::of(params.net), height)
+}
+
+/// [`sbss_violation_hash`] keyed directly on [`SbssNet`] so
+/// [`check_block_data_sanity_by`] can run from [`DataSanityParams`].
+fn sbss_violation_hash_for_table(sbss_net: SbssNet, height: i64) -> Option<&'static Hash> {
+    let table = match sbss_net {
+        SbssNet::MainNet => SBSS_VIOLATIONS,
+        SbssNet::TestNet3 => SBSS_VIOLATIONS_TESTNET3,
+        SbssNet::None => return None,
     };
     table
         .iter()

@@ -246,17 +246,20 @@ impl ViewScratch {
     }
 }
 
-/// The buffers [`UtxoView::assert_block_utxo_view`] fills for each
-/// block it is called for, the second once for each ticket the block
-/// buys, kept by its caller from one block to the next so that a call
-/// allocates one only when it needs more room than the calls before
-/// it did.  What they hold between calls means nothing: each call
-/// empties a buffer before it fills it.
+/// The buffers [`UtxoView::assert_block_connected`] and
+/// [`UtxoView::assert_block_disconnected`] fill for each block they are
+/// called for, kept by the caller from one block to the next so that a
+/// call allocates only when it needs more room than the calls before it
+/// did.  What they hold between calls means nothing: each call empties
+/// a buffer before it fills it.
 #[derive(Default)]
 pub(crate) struct AssertScratch {
     /// Every output the block's regular tree spends, with the index of
     /// the transaction that spends it.
     spent_regular_outs: Vec<(UtxoKey, u32)>,
+    /// Every spendable output the block's regular tree creates, with
+    /// the index of the transaction that creates it.
+    created_regular_outs: Vec<(UtxoKey, u32)>,
     /// The minimal outputs of a ticket, serialized to compare with the
     /// ones the ticket's entry carries.
     want_data: Vec<u8>,
@@ -266,13 +269,19 @@ pub(crate) struct AssertScratch {
 impl AssertScratch {
     /// The address, capacity and length of each buffer, as
     /// [`ViewScratch::allocations`] gives them.
-    pub(crate) fn allocations(&self) -> [(&'static str, usize, usize, usize); 2] {
+    pub(crate) fn allocations(&self) -> [(&'static str, usize, usize, usize); 3] {
         [
             (
                 "spent_regular_outs",
                 self.spent_regular_outs.as_ptr().addr(),
                 self.spent_regular_outs.capacity(),
                 self.spent_regular_outs.len(),
+            ),
+            (
+                "created_regular_outs",
+                self.created_regular_outs.as_ptr().addr(),
+                self.created_regular_outs.capacity(),
+                self.created_regular_outs.len(),
             ),
             (
                 "want_data",
@@ -282,6 +291,28 @@ impl AssertScratch {
             ),
         ]
     }
+}
+
+/// Net change to the UTXO set recorded by block and commit assertions
+/// (dcrd `utxoSetDelta`, `utxoviewpoint.go:22-29`, since `6853ba82`).
+#[derive(Debug, Default, Clone, Copy, PartialEq, Eq)]
+pub(crate) struct UtxoSetDelta {
+    /// Net change in the number of UTXOs.
+    pub(crate) count: i64,
+    /// Net change in the total value (in atoms) of all UTXOs.
+    pub(crate) amount: i64,
+}
+
+/// Expectations accumulated by block assertions for verification when
+/// the view is committed (dcrd `utxoViewCommitAssertions`,
+/// `utxoviewpoint.go:31-43`, since `5d19ba36` and `6853ba82`).
+#[derive(Default)]
+struct UtxoViewCommitAssertions {
+    /// Outpoints expected to be marked modified when the view is
+    /// committed.
+    expected_modified: BTreeSet<UtxoKey>,
+    /// Expected net change to the UTXO set based only on the block data.
+    expected_delta: UtxoSetDelta,
 }
 
 /// A view into the set of unspent transaction outputs from a specific
@@ -311,6 +342,9 @@ pub struct UtxoView {
     /// allocation here.  The view's entries and their states are not
     /// affected.
     disconnected_outs: BTreeSet<UtxoKey>,
+    /// Expectations checked when the view is committed to the cache;
+    /// `None` until enabled via [`Self::enable_commit_assertions`].
+    commit_assertions: Option<UtxoViewCommitAssertions>,
     /// The buffers the view fills for each block, empty between uses;
     /// see [`ViewScratch`].
     scratch: ViewScratch,
@@ -319,16 +353,17 @@ pub struct UtxoView {
 impl Clone for UtxoView {
     /// A copy of the view's entries and best hash (dcrd `clone`,
     /// `utxoviewpoint.go:1291-1304`), without the zero-confirmation
-    /// set, which dcrd's copy does not carry either.  The record of
-    /// the outputs a disconnect marked spent describes the entries, so
-    /// it goes with them.  The copy starts without buffers of its own:
-    /// the original keeps the ones it holds.
+    /// set or commit assertions, which dcrd's copy does not carry
+    /// either.  The record of the outputs a disconnect marked spent
+    /// describes the entries, so it goes with them.  The copy starts
+    /// without buffers of its own: the original keeps the ones it holds.
     fn clone(&self) -> UtxoView {
         UtxoView {
             entries: self.entries.clone(),
             best_hash: self.best_hash,
             zero_conf_outs: BTreeSet::new(),
             disconnected_outs: self.disconnected_outs.clone(),
+            commit_assertions: None,
             scratch: ViewScratch::default(),
         }
     }
@@ -382,6 +417,78 @@ impl UtxoView {
         self.entries.remove(&key(outpoint));
     }
 
+    /// Enable additional commit-time assertions on this view (dcrd
+    /// `enableCommitAssertions`, `utxoviewpoint.go:108-125`, since
+    /// `5d19ba36` and `6853ba82`).
+    ///
+    /// # Panics
+    ///
+    /// When the view already carries expected modified entries or a
+    /// non-zero UTXO set delta expectation, with dcrd's texts.
+    #[doc(hidden)]
+    pub fn enable_commit_assertions(&mut self) {
+        match &self.commit_assertions {
+            None => {
+                self.commit_assertions = Some(UtxoViewCommitAssertions::default());
+            }
+            Some(ca) => {
+                let num_entries = ca.expected_modified.len();
+                if num_entries != 0 {
+                    panic!(
+                        "attempt to enable commit assertions on view@{} that already has \
+                         {num_entries} expected modified entries",
+                        self.best_hash
+                    );
+                }
+                if ca.expected_delta.count != 0 || ca.expected_delta.amount != 0 {
+                    panic!(
+                        "attempt to enable commit assertions on view@{} that already has utxo set \
+                         delta expectations",
+                        self.best_hash
+                    );
+                }
+            }
+        }
+    }
+
+    /// Record that `outpoint` is expected to be marked modified when
+    /// the view is committed (dcrd `expectModified`).
+    fn expect_modified(&mut self, outpoint: &UtxoKey) {
+        if let Some(ca) = &mut self.commit_assertions {
+            ca.expected_modified.insert(*outpoint);
+        }
+    }
+
+    /// Record the expected UTXO set count and value delta resulting
+    /// from creating or spending an output (dcrd `expectUtxoSetDelta`).
+    #[allow(
+        clippy::arithmetic_side_effects,
+        reason = "net UTXO count and atom delta within a single block fit well inside i64"
+    )]
+    fn expect_utxo_set_delta(&mut self, created: bool, amount: i64) {
+        let Some(ca) = &mut self.commit_assertions else {
+            return;
+        };
+        let (count, amount) = if created { (1, amount) } else { (-1, -amount) };
+        ca.expected_delta.count += count;
+        ca.expected_delta.amount += amount;
+    }
+
+    /// Whether commit assertions are enabled on this view.
+    pub(crate) fn commit_assertions_enabled(&self) -> bool {
+        self.commit_assertions.is_some()
+    }
+
+    /// Take the expected UTXO set delta and clear the accumulated
+    /// commit assertion expectations (leaving assertions enabled for
+    /// subsequent blocks on the same view, matching dcrd
+    /// `utxocache.go:766-767`).
+    pub(crate) fn take_commit_expected_delta(&mut self) -> Option<UtxoSetDelta> {
+        let ca = self.commit_assertions.as_mut()?;
+        ca.expected_modified.clear();
+        Some(core::mem::take(&mut ca.expected_delta))
+    }
+
     /// Drain the view's committed changes with dcrd `UtxoCache.Commit`
     /// semantics: modified entries leave the view and are returned as
     /// upserts — spent ones as spent tombstones exactly like dcrd's
@@ -427,6 +534,21 @@ impl UtxoView {
             if !entry.is_modified() {
                 self.entries.insert(key, entry);
                 continue;
+            }
+            if let Some(ca) = &self.commit_assertions
+                && !ca.expected_modified.contains(&key)
+            {
+                let (hash, index, tree) = key.0;
+                let outpoint = OutPoint {
+                    hash: Hash(hash),
+                    index,
+                    tree,
+                };
+                panic!(
+                    "output {outpoint} (tree {}) from view@{} is marked modified without being \
+                     verified by the block assertions",
+                    outpoint.tree, self.best_hash
+                );
             }
             if entry.is_spent_by_zero_conf() {
                 // Zero-confirmation spends must also be marked spent and
@@ -1111,13 +1233,25 @@ impl UtxoView {
                 is_treasury_spend = tx_type == TxType::TSpend && stake_tree;
                 is_treasury_base = tx_type == TxType::TreasuryBase && stake_tree && tx_idx == 0;
             }
+
+            // Treasurybase transactions don't have any inputs to spend
+            // or outputs to add since their outputs are not represented
+            // as utxos (dcrd `63a0fc73`).
+            if is_treasury_base {
+                continue;
+            }
+
             let tree: i8 = if tx_type != TxType::Regular { 1 } else { 0 };
             let is_coin_base = !stake_tree && tx_idx == 0;
             let has_expiry = tx.expiry != dcroxide_wire::NO_EXPIRY_VALUE;
 
             // Mark every spendable output of this transaction spent.
             for (tx_out_idx, tx_out) in tx.tx_out.iter().enumerate() {
-                if dcroxide_txscript::is_unspendable(tx_out.value, &tx_out.pk_script) {
+                // Treasury adds and provably unspendable outputs are
+                // never represented as utxos (dcrd `63a0fc73`).
+                if is_treasury_add_output(tx_type, tx_out_idx as u32)
+                    || dcroxide_txscript::is_unspendable(tx_out.value, &tx_out.pk_script)
+                {
                     continue;
                 }
                 let outpoint = OutPoint {
@@ -1293,21 +1427,25 @@ impl UtxoView {
         })
     }
 
-    /// Queue the missing utxos for the regular transactions' inputs,
-    /// adding outputs created earlier in the same block to the view
-    /// directly and replacing the view's zero-confirmation set with the
-    /// ones eligible to bypass cache updates (the set-construction
-    /// half of dcrd `fetchRegularInputUtxos`, `addRegularInputUtxos`,
-    /// `utxoviewpoint.go:1132-1202`).  `regular_tx_hashes` carries the
-    /// hash of each regular transaction, computed once per block.
-    fn queue_regular_input_utxos(
+    /// Queue the missing utxos for the regular transactions' inputs
+    /// that are not created by an earlier transaction in that same tree
+    /// and are not already in the view, and replace the view's
+    /// zero-confirmation set with outputs eligible to bypass cache
+    /// updates when spent (dcrd `neededRegularInputUtxos`,
+    /// `utxoviewpoint.go:1581-1645`, since `4eba968f`).
+    ///
+    /// Outputs of earlier transactions in the regular tree are
+    /// intentionally NOT added to the view here: they are added when
+    /// those transactions are connected or reconstructed from the spend
+    /// journal on disconnects and disapprovals.  `regular_tx_hashes`
+    /// carries the hash of each regular transaction, computed once per
+    /// block.
+    fn needed_regular_input_utxos(
         &mut self,
         block: &MsgBlock,
         regular_tx_hashes: &[Hash],
         needed: &mut Vec<OutPoint>,
-        is_treasury_enabled: bool,
     ) {
-        let height = i64::from(block.header.height);
         let mut tx_in_flight: BTreeMap<[u8; 32], usize> = BTreeMap::new();
         for (i, tx_hash) in regular_tx_hashes.iter().enumerate() {
             tx_in_flight.insert(tx_hash.0, i);
@@ -1317,54 +1455,34 @@ impl UtxoView {
         for (i, tx) in block.transactions.iter().enumerate().skip(1) {
             for tx_in in &tx.tx_in {
                 let prev_out = &tx_in.previous_out_point;
-                if let Some(&in_flight_index) = tx_in_flight.get(&prev_out.hash.0) {
-                    // Only a transaction earlier in the block may be
-                    // referenced.  dcrd compares the index of the
-                    // coinbase-skipping slice (`i >= inFlightIdx`),
-                    // which is one less than the block position used
-                    // here, so the two comparisons are the same rule.
-                    if i > in_flight_index {
-                        // A spend may bypass the cache only when the
-                        // output exists in the view alone, which is
-                        // guaranteed only for outputs the transaction
-                        // newly creates: the creating transaction is
-                        // eligible when the view holds none of its
-                        // outputs before any of them is added here
-                        // (`utxoviewpoint.go:1165-1187`).  The answer
-                        // is kept per transaction, since later
-                        // transactions can spend several of its
-                        // outputs.
-                        let origin_tx = &block.transactions[in_flight_index];
-                        let origin_hash = &regular_tx_hashes[in_flight_index];
-                        let eligible = match zero_conf_eligible.get(&prev_out.hash.0) {
-                            Some(&eligible) => eligible,
-                            None => {
-                                let eligible = !self.has_any_regular_tx_out(origin_tx, origin_hash);
-                                zero_conf_eligible.insert(prev_out.hash.0, eligible);
-                                eligible
-                            }
-                        };
-                        if eligible {
-                            zero_conf_outs.insert(key(prev_out));
+                if let Some(&in_flight_index) = tx_in_flight.get(&prev_out.hash.0)
+                    && prev_out.tree == dcroxide_wire::TX_TREE_REGULAR
+                    && i > in_flight_index
+                {
+                    // A spend may bypass the cache only when the
+                    // output exists in the view alone, which is
+                    // guaranteed only for outputs the transaction
+                    // newly creates: the creating transaction is
+                    // eligible when the view holds none of its
+                    // outputs before any of them is added here
+                    // (`utxoviewpoint.go:1600-1632`).  The answer
+                    // is kept per transaction, since later
+                    // transactions can spend several of its
+                    // outputs.
+                    let origin_tx = &block.transactions[in_flight_index];
+                    let origin_hash = &regular_tx_hashes[in_flight_index];
+                    let eligible = match zero_conf_eligible.get(&prev_out.hash.0) {
+                        Some(&eligible) => eligible,
+                        None => {
+                            let eligible = !self.has_any_regular_tx_out(origin_tx, origin_hash);
+                            zero_conf_eligible.insert(prev_out.hash.0, eligible);
+                            eligible
                         }
-
-                        // Add only the referenced output (dcrd
-                        // `AddTxOut(originTx, originIdx)`, since
-                        // 01208035).  Adding every output would also
-                        // mark unspent any sibling output a disapproved
-                        // parent's disconnect left spent in the view,
-                        // and it would keep such siblings out of the
-                        // fetch set, where dcrd resolves them to nil.
-                        self.add_tx_out_with_hash(
-                            origin_tx,
-                            origin_hash,
-                            prev_out.index,
-                            height,
-                            in_flight_index as u32,
-                            is_treasury_enabled,
-                        );
-                        continue;
+                    };
+                    if eligible {
+                        zero_conf_outs.insert(key(prev_out));
                     }
+                    continue;
                 }
                 self.queue_missing(needed, prev_out);
             }
@@ -1402,15 +1520,10 @@ impl UtxoView {
     }
 
     /// Load the utxos for the regular transactions' inputs into the
-    /// view (dcrd `fetchRegularInputUtxos`, `utxoviewpoint.go:1204-1226`,
-    /// over the resolver: the missing outpoints collect into one set
-    /// and resolve in one batch).  `regular_tx_hashes` carries the hash
-    /// of each regular transaction, computed once per block.
-    ///
-    /// Outputs a transaction of the regular tree creates and a later
-    /// one spends are added from the creating transaction and replace
-    /// any entries the view holds for them; every other entry already
-    /// in the view is left as it is.
+    /// view from the backing store as needed (dcrd
+    /// `fetchRegularInputUtxos`, `utxoviewpoint.go:1647-1660`, since
+    /// `4eba968f`).  `regular_tx_hashes` carries the hash of each
+    /// regular transaction, computed once per block.
     ///
     /// The view's zero-confirmation set is replaced with the outputs
     /// eligible to bypass cache updates when spent.  Eligibility
@@ -1423,16 +1536,15 @@ impl UtxoView {
         block: &MsgBlock,
         regular_tx_hashes: &[Hash],
         resolver: &impl UtxoResolver,
-        is_treasury_enabled: bool,
     ) {
         let mut needed = self.take_needed(0);
-        self.queue_regular_input_utxos(block, regular_tx_hashes, &mut needed, is_treasury_enabled);
+        self.needed_regular_input_utxos(block, regular_tx_hashes, &mut needed);
         self.resolve_queued(resolver, &needed);
         self.keep_needed(needed);
     }
 
     /// Load the utxos for all of the block's inputs into the view
-    /// (dcrd `fetchInputUtxos`, `utxoviewpoint.go:1228-1289`, over the
+    /// (dcrd `fetchInputUtxos`, `utxoviewpoint.go:1662-1717`, over the
     /// resolver: every missing outpoint across both trees resolves in
     /// one batch, so a database-backed resolver reads them all in one
     /// transaction).  `regular_tx_hashes` carries the hash of each
@@ -1442,9 +1554,8 @@ impl UtxoView {
     /// The regular tree is fetched as [`Self::fetch_regular_input_utxos`]
     /// fetches it, with the same requirements on callers.  The stake
     /// tree may not spend outputs created in the same block, so all of
-    /// its inputs are resolved, except the historical grandfathered
-    /// outputs, which callers add first (`add_sbss_violations`) so they
-    /// exist when eligibility is decided.
+    /// its inputs are resolved unless already in the view, such as the
+    /// historical grandfathered outputs added via `add_sbss_violations`.
     pub fn fetch_input_utxos(
         &mut self,
         block: &MsgBlock,
@@ -1453,7 +1564,7 @@ impl UtxoView {
         is_treasury_enabled: bool,
     ) {
         let mut needed = self.take_needed(block_input_count(block));
-        self.queue_regular_input_utxos(block, regular_tx_hashes, &mut needed, is_treasury_enabled);
+        self.needed_regular_input_utxos(block, regular_tx_hashes, &mut needed);
         self.queue_stake_input_utxos(block, &mut needed, is_treasury_enabled);
         self.resolve_queued(resolver, &needed);
         self.keep_needed(needed);
@@ -1476,12 +1587,7 @@ impl UtxoView {
         is_treasury_enabled: bool,
     ) -> Result<(), RuleError> {
         let parent_regular_tx_hashes = collect_tx_hashes(&parent.transactions);
-        self.fetch_regular_input_utxos(
-            parent,
-            &parent_regular_tx_hashes,
-            resolver,
-            is_treasury_enabled,
-        );
+        self.fetch_regular_input_utxos(parent, &parent_regular_tx_hashes, resolver);
         assert_eq!(
             parent_stxos.len(),
             count_spent_outputs(parent),
@@ -1543,364 +1649,242 @@ impl UtxoView {
     }
 
     /// Panic unless the view is consistent with the completed
-    /// transition the block represents (dcrd `assertBlockUtxoView`,
-    /// `utxoviewpoint.go:636-920`, since `22fd2431`): every input the
-    /// block spends must have a spent entry whose details match the
-    /// input's fraud proof, and every spendable output it creates must
-    /// have an entry with the output's details, marked modified, and
-    /// spent exactly when a later transaction in the regular tree spends
-    /// it.  The grandfathered same-block stake spends are the one
-    /// exception (see [`Self::add_sbss_violations`]): the regular tree
-    /// adds their output back unspent after the stake tree spends it.
+    /// transition that connected `block` (dcrd `assertBlockConnected`,
+    /// `utxoviewpoint.go:1019-1075`, since `64ae2d17`, `08c5b039`,
+    /// `2e85ebfb`, `5d19ba36`, `6853ba82`).
     ///
-    /// Only for a fully validated block whose transactions have been
-    /// applied to the view.  The reorganization calls it for every block
-    /// it attaches, just before the block is connected
-    /// (`chain.go:1246-1248`).  These are assertions rather than errors,
-    /// as dcrd's commit gives the reason: there is no recovering from a
-    /// view that violates them, and processing more blocks over it could
-    /// corrupt the utxo set.  The texts are dcrd's.
+    /// Every non-excepted transaction input must reference a spent and
+    /// modified entry matching its witness details, every spendable
+    /// output must have an entry matching its details and spent state,
+    /// and outputs never represented as UTXOs (treasurybase, treasury
+    /// add output 0, provably unspendable) must not have entries in the
+    /// view.  When `block` disapproves `parent`, the regular tree of
+    /// `parent` is also asserted as disconnected, with `block` taking
+    /// precedence for any outpoint it spends or creates.
     ///
-    /// Each stake transaction's type is read from `tx_types`, which must
-    /// be this very block's, where dcrd classifies each stake transaction
-    /// twice, once for its inputs and once for its outputs.
-    ///
-    /// `scratch` holds the two buffers the assertions fill, which the
-    /// caller keeps from one block to the next; what it holds on entry
-    /// is not read.
-    pub(crate) fn assert_block_utxo_view(
-        &self,
+    /// When commit assertions are enabled via
+    /// [`Self::enable_commit_assertions`], also accumulates
+    /// `expected_modified` and `expected_delta` for verification during
+    /// [`crate::process::Chain::commit_view`].
+    #[allow(clippy::too_many_arguments)]
+    pub(crate) fn assert_block_connected(
+        &mut self,
         params: &Params,
         block: &MsgBlock,
         tx_hashes: &crate::blockhashes::BlockTxHashes,
         tx_types: &crate::blockhashes::BlockTxTypes,
+        parent: &MsgBlock,
         is_treasury_enabled: bool,
+        is_parent_treasury_enabled: bool,
         scratch: &mut AssertScratch,
     ) {
-        self.assert_block_utxo_view_with(
+        self.assert_block_connected_with(
             &sbss_violation_lookup(params),
             block,
             tx_hashes,
             tx_types,
+            parent,
             is_treasury_enabled,
+            is_parent_treasury_enabled,
             scratch,
         );
     }
 
-    /// [`Self::assert_block_utxo_view`] over the given lookup of the
+    /// [`Self::assert_block_connected`] over the given lookup of the
     /// grandfathered same-block stake spends.
-    fn assert_block_utxo_view_with(
-        &self,
+    #[allow(clippy::too_many_arguments)]
+    fn assert_block_connected_with(
+        &mut self,
         sbss_violation: &impl Fn(i64) -> Option<Hash>,
         block: &MsgBlock,
         tx_hashes: &crate::blockhashes::BlockTxHashes,
         tx_types: &crate::blockhashes::BlockTxTypes,
+        parent: &MsgBlock,
         is_treasury_enabled: bool,
+        is_parent_treasury_enabled: bool,
         scratch: &mut AssertScratch,
     ) {
         tx_hashes.assert_for(block);
         tx_types.assert_for(block);
-        let AssertScratch {
-            spent_regular_outs,
-            want_data,
-        } = scratch;
-        let height = i64::from(block.header.height);
-        // The header is hashed only for a panic's text.
-        let block_hash = || block.header.block_hash();
 
-        // Every output the regular tree spends, with the index of the
-        // transaction that spends it, which decides which of the
-        // block's own outputs must be spent.  Sorted, a lookup finds
-        // the last spender of an output, as a later write to dcrd's map
-        // replaces an earlier one.
-        spent_regular_outs.clear();
-        spent_regular_outs.reserve(count_spent_regular_outputs(block));
-        for (tx_idx, tx) in block.transactions.iter().enumerate() {
-            // A coinbase has a single null input instead of real ones,
-            // and the input checks below make sure of it.  Only its
-            // first input is skipped, so that a mistake in detecting
-            // the coinbase cannot let other inputs through.
-            let is_coin_base = tx_idx == 0;
-            if is_coin_base && !dcroxide_standalone::is_coin_base_tx(tx, is_treasury_enabled) {
-                panic!(
-                    "block {} first tx {} is not a coinbase",
-                    block_hash(),
-                    tx_hashes.regular()[0]
-                );
-            }
-            for (tx_in_idx, tx_in) in tx.tx_in.iter().enumerate() {
-                if is_coin_base && tx_in_idx == 0 {
-                    continue;
-                }
-                spent_regular_outs.push((key(&tx_in.previous_out_point), tx_idx as u32));
-            }
-        }
-        spent_regular_outs.sort_unstable();
-        let regular_spender = |outpoint: &UtxoKey| {
-            let end = spent_regular_outs.partition_point(|(spent, _)| spent <= outpoint);
-            let (spent, spender) = spent_regular_outs.get(end.checked_sub(1)?)?;
-            (spent == outpoint).then_some(*spender)
-        };
-
-        // Every input the block spends that has a real input must have
-        // a spent entry in the view with the details the input commits
-        // to.
-        let assert_inputs = |transactions: &[MsgTx], hashes: &[Hash], stake_tree: bool| {
-            let tree_name = if stake_tree { "stake" } else { "regular" };
-            for (tx_idx, (tx, tx_hash)) in transactions.iter().zip(hashes).enumerate() {
-                let tx_type = if stake_tree {
-                    tx_types.stake()[tx_idx]
-                } else {
-                    TxType::Regular
-                };
-                let is_coin_base = !stake_tree && tx_idx == 0;
-                for (tx_in_idx, tx_in) in tx.tx_in.iter().enumerate() {
-                    // Coinbases, the stakebase of votes, treasurybases
-                    // and treasury spends spend a null outpoint, and
-                    // only at their first input; every other input
-                    // spends a real one.
-                    let prev_out = &tx_in.previous_out_point;
-                    let want_null_out = tx_in_idx == 0
-                        && (is_coin_base
-                            || matches!(
-                                tx_type,
-                                TxType::SSGen | TxType::TreasuryBase | TxType::TSpend
-                            ));
-                    let got_null = crate::validate::is_null_outpoint(prev_out);
-                    if got_null != want_null_out {
-                        let spends = if got_null {
-                            alloc::string::String::from("null outpoint")
-                        } else {
-                            alloc::format!("non-null outpoint {prev_out} (tree {})", prev_out.tree)
-                        };
-                        panic!(
-                            "block {} {tree_name} tree idx {tx_idx}: tx {tx_hash}:{tx_in_idx} \
-                             spends {spends}",
-                            block_hash()
-                        );
-                    }
-                    if want_null_out {
-                        continue;
-                    }
-                    let input = || {
-                        alloc::format!(
-                            "block {} {tree_name} tree idx {tx_idx}: tx {tx_hash}:{tx_in_idx} \
-                             spending input {prev_out} (tree {})",
-                            block_hash(),
-                            prev_out.tree
-                        )
-                    };
-
-                    let Some(entry) = self.entries.get(&key(prev_out)) else {
-                        panic!("{}: input is missing from utxo view", input());
-                    };
-
-                    // A spent input is marked spent, except the
-                    // grandfathered output a stake transaction spends in
-                    // its own block, which the regular tree adds back.
-                    // The assertion would have caught those spends had
-                    // it been in place, though it does not test the rule
-                    // they broke.
-                    let is_historical_sbss = stake_tree
-                        && prev_out.index == 0
-                        && prev_out.tree == dcroxide_wire::TX_TREE_REGULAR
-                        && sbss_violation(height) == Some(prev_out.hash);
-                    if !entry.is_spent() && !is_historical_sbss {
-                        panic!("{}: utxo is not marked spent", input());
-                    }
-
-                    // The entry is the one the input's fraud proof names.
-                    if entry.amount() != tx_in.value_in {
-                        panic!(
-                            "{}: utxo amount mismatch (entry {}, input witness {})",
-                            input(),
-                            entry.amount(),
-                            tx_in.value_in
-                        );
-                    }
-                    if entry.block_height() != i64::from(tx_in.block_height) {
-                        panic!(
-                            "{}: utxo block height mismatch (entry {}, input witness {})",
-                            input(),
-                            entry.block_height(),
-                            tx_in.block_height
-                        );
-                    }
-                    if entry.block_index() != tx_in.block_index {
-                        panic!(
-                            "{}: utxo block index mismatch (entry {}, input witness {})",
-                            input(),
-                            entry.block_index(),
-                            tx_in.block_index
-                        );
-                    }
-
-                    // A stake transaction does not spend an output of its
-                    // own block, the grandfathered spends aside.
-                    if stake_tree && i64::from(tx_in.block_height) == height && !is_historical_sbss
-                    {
-                        panic!("{}: stake tx spends output from same block", input());
-                    }
-                }
-            }
-        };
-
-        // Every spendable output the block creates must have an entry
-        // with the output's details and the spent state the block leaves
-        // it in.
-        let mut assert_outputs = |transactions: &[MsgTx], hashes: &[Hash], stake_tree: bool| {
-            let (tx_tree, tree_name) = if stake_tree {
-                (dcroxide_wire::TX_TREE_STAKE, "stake")
-            } else {
-                (dcroxide_wire::TX_TREE_REGULAR, "regular")
+        let spent_buf = core::mem::take(&mut scratch.spent_regular_outs);
+        let created_buf = core::mem::take(&mut scratch.created_regular_outs);
+        let mut a_idx = OutpointIndex::new(
+            block,
+            tx_hashes.regular(),
+            is_treasury_enabled,
+            spent_buf,
+            created_buf,
+        );
+        if !crate::validate::header_approves_parent(&block.header) {
+            // The final state of outpoints is decided by the child when
+            // connecting a block that disapproves its parent, including
+            // any outpoint spent by the child's stake tree.
+            a_idx.add_stake_spends(block);
+            let parent_regular_hashes = collect_tx_hashes(&parent.transactions);
+            let p_idx = OutpointIndex::new(
+                parent,
+                &parent_regular_hashes,
+                is_parent_treasury_enabled,
+                Vec::new(),
+                Vec::new(),
+            );
+            let mut p = BlockUtxoViewAsserter {
+                view: self,
+                sbss_violation,
+                block: parent,
+                regular_hashes: &parent_regular_hashes,
+                stake_hashes: &[],
+                stake_types: &[],
+                outpoint_idx: &p_idx,
+                decided_by_idx: Some(&a_idx),
+                is_treasury_enabled: is_parent_treasury_enabled,
+                is_disconnect: true,
+                want_data: &mut scratch.want_data,
             };
-            for (tx_idx, (tx, tx_hash)) in transactions.iter().zip(hashes).enumerate() {
-                let tx_type = if stake_tree {
-                    tx_types.stake()[tx_idx]
-                } else {
-                    TxType::Regular
-                };
+            p.assert_regular_inputs();
+            p.assert_regular_outputs();
+        }
 
-                // A treasurybase creates no utxos.
-                if stake_tree && is_treasury_enabled && tx_idx == 0 {
-                    continue;
-                }
+        {
+            let mut a = BlockUtxoViewAsserter {
+                view: self,
+                sbss_violation,
+                block,
+                regular_hashes: tx_hashes.regular(),
+                stake_hashes: tx_hashes.stake(),
+                stake_types: tx_types.stake(),
+                outpoint_idx: &a_idx,
+                decided_by_idx: None,
+                is_treasury_enabled,
+                is_disconnect: false,
+                want_data: &mut scratch.want_data,
+            };
+            a.assert_regular_inputs();
+            a.assert_stake_inputs();
+            a.assert_regular_outputs();
+            a.assert_stake_outputs();
+        }
 
-                let is_coin_base = !stake_tree && tx_idx == 0;
-                let has_expiry = tx.expiry != dcroxide_wire::NO_EXPIRY_VALUE;
-                let want_packed_flags = encode_utxo_flags(is_coin_base, has_expiry, tx_type);
-                for (tx_out_idx, tx_out) in tx.tx_out.iter().enumerate() {
-                    // A treasury add and a provably unspendable output are
-                    // never utxos.
-                    let tx_out_idx = tx_out_idx as u32;
-                    if is_treasury_add_output(tx_type, tx_out_idx)
-                        || dcroxide_txscript::is_unspendable(tx_out.value, &tx_out.pk_script)
-                    {
-                        continue;
-                    }
+        scratch.spent_regular_outs = a_idx.spent_outs;
+        scratch.created_regular_outs = a_idx.created_outs;
+    }
 
-                    let outpoint = OutPoint {
-                        hash: *tx_hash,
-                        index: tx_out_idx,
-                        tree: tx_tree,
-                    };
-                    let output = || {
-                        alloc::format!(
-                            "block {} {tree_name} tree idx {tx_idx}: output {outpoint}",
-                            block_hash()
-                        )
-                    };
-                    let out_key = key(&outpoint);
-                    let Some(entry) = self.entries.get(&out_key) else {
-                        panic!("{}: output is missing from utxo view", output());
-                    };
+    /// Panic unless the view is consistent with the completed
+    /// transition that disconnected `block` (dcrd
+    /// `assertBlockDisconnected`, `utxoviewpoint.go:1117-1137`, since
+    /// `1b65df19`, `2e85ebfb`, `5d19ba36`, `6853ba82`).
+    ///
+    /// Every spendable output created by `block` must be spent and
+    /// modified, every input spent by `block` must be restored unspent
+    /// and modified with its witness details (except historical SBSS
+    /// violations and same-block regular spends), and outputs never
+    /// represented as UTXOs must not have entries.  When `block`
+    /// disapproved `parent`, `parent`'s regular tree is asserted as
+    /// reconnected and takes precedence over `block` for any outpoint
+    /// `parent` spends or creates.
+    #[allow(clippy::too_many_arguments)]
+    pub(crate) fn assert_block_disconnected(
+        &mut self,
+        params: &Params,
+        block: &MsgBlock,
+        parent: &MsgBlock,
+        is_treasury_enabled: bool,
+        is_parent_treasury_enabled: bool,
+        scratch: &mut AssertScratch,
+    ) {
+        let tx_hashes = crate::blockhashes::BlockTxHashes::compute(block);
+        let tx_types = crate::blockhashes::BlockTxTypes::compute(block);
+        self.assert_block_disconnected_with(
+            &sbss_violation_lookup(params),
+            block,
+            &tx_hashes,
+            &tx_types,
+            parent,
+            is_treasury_enabled,
+            is_parent_treasury_enabled,
+            scratch,
+        );
+    }
 
-                    // An output a later transaction of the regular tree
-                    // spends is spent, and every other output is not.
-                    let want_spent = !stake_tree
-                        && regular_spender(&out_key).is_some_and(|spender| spender > tx_idx as u32);
-                    if entry.is_spent() != want_spent {
-                        panic!(
-                            "{}: spent state mismatch (entry {}, want {want_spent})",
-                            output(),
-                            entry.is_spent()
-                        );
-                    }
+    /// [`Self::assert_block_disconnected`] over the given lookup of the
+    /// grandfathered same-block stake spends.
+    #[allow(clippy::too_many_arguments)]
+    fn assert_block_disconnected_with(
+        &mut self,
+        sbss_violation: &impl Fn(i64) -> Option<Hash>,
+        block: &MsgBlock,
+        tx_hashes: &crate::blockhashes::BlockTxHashes,
+        tx_types: &crate::blockhashes::BlockTxTypes,
+        parent: &MsgBlock,
+        is_treasury_enabled: bool,
+        is_parent_treasury_enabled: bool,
+        scratch: &mut AssertScratch,
+    ) {
+        tx_hashes.assert_for(block);
+        tx_types.assert_for(block);
 
-                    // Every output is marked modified.
-                    if !entry.is_modified() {
-                        panic!("{}: utxo is not marked modified", output());
-                    }
+        let spent_buf = core::mem::take(&mut scratch.spent_regular_outs);
+        let created_buf = core::mem::take(&mut scratch.created_regular_outs);
+        let a_idx = OutpointIndex::new(
+            block,
+            tx_hashes.regular(),
+            is_treasury_enabled,
+            spent_buf,
+            created_buf,
+        );
 
-                    // The entry carries the output's details.
-                    if entry.amount() != tx_out.value {
-                        panic!(
-                            "{}: amount mismatch (entry {}, tx output {})",
-                            output(),
-                            entry.amount(),
-                            tx_out.value
-                        );
-                    }
-                    if entry.script_version() != tx_out.version {
-                        panic!(
-                            "{}: script version mismatch (entry {}, tx output {})",
-                            output(),
-                            entry.script_version(),
-                            tx_out.version
-                        );
-                    }
-                    if entry.pk_script() != tx_out.pk_script.as_slice() {
-                        panic!(
-                            "{}: public key script mismatch (entry {}, tx output {})",
-                            output(),
-                            crate::validate::hex_string(entry.pk_script()),
-                            crate::validate::hex_string(&tx_out.pk_script)
-                        );
-                    }
-                    if entry.block_height() != height {
-                        panic!(
-                            "{}: block height mismatch (entry {}, block {height})",
-                            output(),
-                            entry.block_height()
-                        );
-                    }
-                    if entry.block_index() != tx_idx as u32 {
-                        panic!(
-                            "{}: block index mismatch (entry {}, tx idx {tx_idx})",
-                            output(),
-                            entry.block_index()
-                        );
-                    }
-                    if entry.packed_flags != want_packed_flags {
-                        panic!(
-                            "{}: packed flags mismatch (entry {:x}, want {want_packed_flags:x})",
-                            output(),
-                            entry.packed_flags
-                        );
-                    }
-
-                    // A ticket submission output carries the ticket's
-                    // minimal outputs, and no other output does.
-                    let want_min_outs = is_ticket_submission_output(tx_type as u8, tx_out_idx);
-                    let min_outs = entry.ticket_minimal_outputs_data();
-                    if min_outs.is_some() != want_min_outs {
-                        panic!(
-                            "{}: ticket minimal outputs presence mismatch (entry present {}, \
-                             want {want_min_outs})",
-                            output(),
-                            min_outs.is_some()
-                        );
-                    }
-                    if let Some(min_outs) = min_outs.filter(|_| want_min_outs) {
-                        want_data.clear();
-                        want_data.resize(crate::chainio::serialize_size_for_minimal_outputs(tx), 0);
-                        let written = crate::chainio::put_tx_to_minimal_outputs(want_data, tx);
-                        if written != want_data.len() {
-                            panic!(
-                                "{}: ticket minimal outputs serialization size mismatch \
-                                 (written {written}, expected {})",
-                                output(),
-                                want_data.len()
-                            );
-                        }
-                        if min_outs != want_data.as_slice() {
-                            panic!(
-                                "{}: ticket minimal outputs data mismatch (entry size {}, \
-                                 expected size {})",
-                                output(),
-                                min_outs.len(),
-                                want_data.len()
-                            );
-                        }
-                    }
-                }
-            }
+        let parent_idx = if !crate::validate::header_approves_parent(&block.header) {
+            let parent_regular_hashes = collect_tx_hashes(&parent.transactions);
+            let p_idx = OutpointIndex::new(
+                parent,
+                &parent_regular_hashes,
+                is_parent_treasury_enabled,
+                Vec::new(),
+                Vec::new(),
+            );
+            let mut p = BlockUtxoViewAsserter {
+                view: self,
+                sbss_violation,
+                block: parent,
+                regular_hashes: &parent_regular_hashes,
+                stake_hashes: &[],
+                stake_types: &[],
+                outpoint_idx: &p_idx,
+                decided_by_idx: None,
+                is_treasury_enabled: is_parent_treasury_enabled,
+                is_disconnect: false,
+                want_data: &mut scratch.want_data,
+            };
+            p.assert_regular_inputs();
+            p.assert_regular_outputs();
+            Some(p_idx)
+        } else {
+            None
         };
 
-        assert_inputs(&block.transactions, tx_hashes.regular(), false);
-        assert_inputs(&block.stransactions, tx_hashes.stake(), true);
-        assert_outputs(&block.transactions, tx_hashes.regular(), false);
-        assert_outputs(&block.stransactions, tx_hashes.stake(), true);
+        {
+            let mut a = BlockUtxoViewAsserter {
+                view: self,
+                sbss_violation,
+                block,
+                regular_hashes: tx_hashes.regular(),
+                stake_hashes: tx_hashes.stake(),
+                stake_types: tx_types.stake(),
+                outpoint_idx: &a_idx,
+                decided_by_idx: parent_idx.as_ref(),
+                is_treasury_enabled,
+                is_disconnect: true,
+                want_data: &mut scratch.want_data,
+            };
+            a.assert_regular_inputs();
+            a.assert_stake_inputs();
+            a.assert_regular_outputs();
+            a.assert_stake_outputs();
+        }
+
+        scratch.spent_regular_outs = a_idx.spent_outs;
+        scratch.created_regular_outs = a_idx.created_outs;
     }
 
     /// Mark spent the output [`Self::add_sbss_violations`] adds, once
@@ -2178,12 +2162,7 @@ impl UtxoView {
         self.remove_sbss_violations_with(sbss_violation, block, &regular_tx_hashes);
         if !crate::validate::header_approves_parent(&block.header) {
             let parent_regular_tx_hashes = collect_tx_hashes(&parent.transactions);
-            self.fetch_regular_input_utxos(
-                parent,
-                &parent_regular_tx_hashes,
-                resolver,
-                is_parent_treasury_enabled,
-            );
+            self.fetch_regular_input_utxos(parent, &parent_regular_tx_hashes, resolver);
             self.connect_regular_transactions(
                 parent,
                 &parent_regular_tx_hashes,
@@ -2216,6 +2195,482 @@ fn block_input_count(block: &MsgBlock) -> usize {
 /// given network, by height.
 fn sbss_violation_lookup(params: &Params) -> impl Fn(i64) -> Option<Hash> + '_ {
     |height| crate::validate::sbss_violation_hash(params, height).copied()
+}
+
+/// Sorted index of outpoints spent and created by a block's regular
+/// tree, and optionally those spent by its stake tree when connecting
+/// a block that disapproves its parent (dcrd `outpointIndex`,
+/// `utxoviewpoint.go:239-346`, since `64ae2d17`).
+struct OutpointIndex {
+    spent_outs: Vec<(UtxoKey, u32)>,
+    stake_spent_outs: Vec<UtxoKey>,
+    created_outs: Vec<(UtxoKey, u32)>,
+}
+
+impl OutpointIndex {
+    fn new(
+        block: &MsgBlock,
+        regular_tx_hashes: &[Hash],
+        is_treasury_enabled: bool,
+        mut spent_outs: Vec<(UtxoKey, u32)>,
+        mut created_outs: Vec<(UtxoKey, u32)>,
+    ) -> Self {
+        spent_outs.clear();
+        spent_outs.reserve(count_spent_regular_outputs(block));
+        created_outs.clear();
+        for (tx_idx, (tx, tx_hash)) in block.transactions.iter().zip(regular_tx_hashes).enumerate()
+        {
+            let is_coin_base = tx_idx == 0;
+            if is_coin_base && !dcroxide_standalone::is_coin_base_tx(tx, is_treasury_enabled) {
+                panic!(
+                    "block {} first tx {} is not a coinbase",
+                    block.header.block_hash(),
+                    regular_tx_hashes[0]
+                );
+            }
+            for (tx_in_idx, tx_in) in tx.tx_in.iter().enumerate() {
+                if is_coin_base && tx_in_idx == 0 {
+                    continue;
+                }
+                spent_outs.push((key(&tx_in.previous_out_point), tx_idx as u32));
+            }
+            for (tx_out_idx, tx_out) in tx.tx_out.iter().enumerate() {
+                if dcroxide_txscript::is_unspendable(tx_out.value, &tx_out.pk_script) {
+                    continue;
+                }
+                let outpoint = OutPoint {
+                    hash: *tx_hash,
+                    index: tx_out_idx as u32,
+                    tree: dcroxide_wire::TX_TREE_REGULAR,
+                };
+                created_outs.push((key(&outpoint), tx_idx as u32));
+            }
+        }
+        spent_outs.sort_unstable();
+        created_outs.sort_unstable();
+        OutpointIndex {
+            spent_outs,
+            stake_spent_outs: Vec::new(),
+            created_outs,
+        }
+    }
+
+    fn add_stake_spends(&mut self, block: &MsgBlock) {
+        self.stake_spent_outs.clear();
+        for tx in &block.stransactions {
+            for tx_in in &tx.tx_in {
+                let prev_out = &tx_in.previous_out_point;
+                if crate::validate::is_null_outpoint(prev_out) {
+                    continue;
+                }
+                self.stake_spent_outs.push(key(prev_out));
+            }
+        }
+        self.stake_spent_outs.sort_unstable();
+        self.stake_spent_outs.dedup();
+    }
+
+    fn spender(&self, outpoint: &UtxoKey) -> Option<u32> {
+        let end = self
+            .spent_outs
+            .partition_point(|(spent, _)| spent <= outpoint);
+        let (spent, spender) = self.spent_outs.get(end.checked_sub(1)?)?;
+        (spent == outpoint).then_some(*spender)
+    }
+
+    fn creator(&self, outpoint: &UtxoKey) -> Option<u32> {
+        let end = self
+            .created_outs
+            .partition_point(|(created, _)| created <= outpoint);
+        let (created, creator) = self.created_outs.get(end.checked_sub(1)?)?;
+        (created == outpoint).then_some(*creator)
+    }
+
+    fn modifies(&self, outpoint: &UtxoKey) -> bool {
+        self.spender(outpoint).is_some()
+            || self.stake_spent_outs.binary_search(outpoint).is_ok()
+            || self.creator(outpoint).is_some()
+    }
+}
+
+/// Stateful asserter verifying a [`UtxoView`] against a block connect
+/// or disconnect transition (dcrd `blockUtxoViewAsserter`,
+/// `utxoviewpoint.go:351-981`, since `64ae2d17`..`6853ba82`).
+struct BlockUtxoViewAsserter<'a, F: Fn(i64) -> Option<Hash>> {
+    view: &'a mut UtxoView,
+    sbss_violation: &'a F,
+    block: &'a MsgBlock,
+    regular_hashes: &'a [Hash],
+    stake_hashes: &'a [Hash],
+    stake_types: &'a [TxType],
+    outpoint_idx: &'a OutpointIndex,
+    decided_by_idx: Option<&'a OutpointIndex>,
+    is_treasury_enabled: bool,
+    is_disconnect: bool,
+    want_data: &'a mut Vec<u8>,
+}
+
+impl<F: Fn(i64) -> Option<Hash>> BlockUtxoViewAsserter<'_, F> {
+    fn assert_tree_inputs(&mut self, stake_tree: bool) {
+        let block = self.block;
+        let height = i64::from(block.header.height);
+        let block_hash = || block.header.block_hash();
+        let (tree_name, transactions, hashes) = if stake_tree {
+            ("stake", block.stransactions.as_slice(), self.stake_hashes)
+        } else {
+            (
+                "regular",
+                block.transactions.as_slice(),
+                self.regular_hashes,
+            )
+        };
+
+        for (tx_idx, (tx, tx_hash)) in transactions.iter().zip(hashes).enumerate() {
+            let tx_type = if stake_tree {
+                self.stake_types[tx_idx]
+            } else {
+                TxType::Regular
+            };
+            let is_coin_base = !stake_tree && tx_idx == 0;
+            for (tx_in_idx, tx_in) in tx.tx_in.iter().enumerate() {
+                let prev_out = &tx_in.previous_out_point;
+                let want_null_out = tx_in_idx == 0
+                    && (is_coin_base
+                        || matches!(
+                            tx_type,
+                            TxType::SSGen | TxType::TreasuryBase | TxType::TSpend
+                        ));
+                let got_null = crate::validate::is_null_outpoint(prev_out);
+                if got_null != want_null_out {
+                    let spends = if got_null {
+                        alloc::string::String::from("null outpoint")
+                    } else {
+                        alloc::format!("non-null outpoint {prev_out} (tree {})", prev_out.tree)
+                    };
+                    panic!(
+                        "block {} {tree_name} tree idx {tx_idx}: tx {tx_hash}:{tx_in_idx} spends \
+                         {spends}",
+                        block_hash()
+                    );
+                }
+                if want_null_out {
+                    continue;
+                }
+
+                let is_historical_sbss = stake_tree
+                    && prev_out.index == 0
+                    && prev_out.tree == dcroxide_wire::TX_TREE_REGULAR
+                    && (self.sbss_violation)(height) == Some(prev_out.hash);
+                if !is_historical_sbss {
+                    self.view
+                        .expect_utxo_set_delta(self.is_disconnect, tx_in.value_in);
+                }
+
+                let prev_key = key(prev_out);
+                if self.is_disconnect
+                    && self
+                        .decided_by_idx
+                        .is_some_and(|idx| idx.modifies(&prev_key))
+                {
+                    continue;
+                }
+
+                let input = || {
+                    alloc::format!(
+                        "block {} {tree_name} tree idx {tx_idx}: tx {tx_hash}:{tx_in_idx} \
+                         spending input {prev_out} (tree {})",
+                        block_hash(),
+                        prev_out.tree
+                    )
+                };
+
+                if !stake_tree
+                    && prev_out.tree == dcroxide_wire::TX_TREE_REGULAR
+                    && let Some(creator_idx) = self.outpoint_idx.creator(&prev_key)
+                {
+                    if creator_idx >= tx_idx as u32 {
+                        panic!(
+                            "{}: input spends output created by tx idx {creator_idx} that is not \
+                             earlier in the regular tree",
+                            input()
+                        );
+                    }
+                    if self.is_disconnect {
+                        continue;
+                    }
+                }
+                if self.is_disconnect && is_historical_sbss {
+                    continue;
+                }
+
+                let Some(entry) = self.view.entries.get(&prev_key) else {
+                    panic!("{}: input is missing from utxo view", input());
+                };
+                let want_spent = !self.is_disconnect;
+                if entry.is_spent() != want_spent && !is_historical_sbss {
+                    panic!(
+                        "{}: spent state mismatch (entry {}, want {want_spent})",
+                        input(),
+                        entry.is_spent()
+                    );
+                }
+
+                let is_modified = entry.is_modified();
+                let entry_amount = entry.amount();
+                let entry_height = entry.block_height();
+                let entry_index = entry.block_index();
+
+                self.view.expect_modified(&prev_key);
+                if !is_modified {
+                    panic!("{}: utxo is not marked modified", input());
+                }
+                if entry_amount != tx_in.value_in {
+                    panic!(
+                        "{}: utxo amount mismatch (entry {entry_amount}, input witness {})",
+                        input(),
+                        tx_in.value_in
+                    );
+                }
+                if entry_height != i64::from(tx_in.block_height) {
+                    panic!(
+                        "{}: utxo block height mismatch (entry {entry_height}, input witness {})",
+                        input(),
+                        tx_in.block_height
+                    );
+                }
+                if entry_index != tx_in.block_index {
+                    panic!(
+                        "{}: utxo block index mismatch (entry {entry_index}, input witness {})",
+                        input(),
+                        tx_in.block_index
+                    );
+                }
+                if stake_tree && i64::from(tx_in.block_height) == height && !is_historical_sbss {
+                    panic!("{}: stake tx spends output from same block", input());
+                }
+            }
+        }
+    }
+
+    fn assert_regular_inputs(&mut self) {
+        self.assert_tree_inputs(false);
+    }
+
+    fn assert_stake_inputs(&mut self) {
+        self.assert_tree_inputs(true);
+    }
+
+    fn assert_tree_outputs(&mut self, stake_tree: bool) {
+        let block = self.block;
+        let height = i64::from(block.header.height);
+        let block_hash = || block.header.block_hash();
+        let (tx_tree, tree_name, transactions, hashes) = if stake_tree {
+            (
+                dcroxide_wire::TX_TREE_STAKE,
+                "stake",
+                block.stransactions.as_slice(),
+                self.stake_hashes,
+            )
+        } else {
+            (
+                dcroxide_wire::TX_TREE_REGULAR,
+                "regular",
+                block.transactions.as_slice(),
+                self.regular_hashes,
+            )
+        };
+
+        for (tx_idx, (tx, tx_hash)) in transactions.iter().zip(hashes).enumerate() {
+            let tx_type = if stake_tree {
+                self.stake_types[tx_idx]
+            } else {
+                TxType::Regular
+            };
+
+            // Treasurybase transactions create no UTXOs, so their
+            // outputs must not have entries (`c1f44ac6`).
+            if stake_tree && self.is_treasury_enabled && tx_idx == 0 {
+                for tx_out_idx in 0..tx.tx_out.len() as u32 {
+                    let outpoint = OutPoint {
+                        hash: *tx_hash,
+                        index: tx_out_idx,
+                        tree: tx_tree,
+                    };
+                    if self.view.entries.contains_key(&key(&outpoint)) {
+                        panic!(
+                            "block {} {tree_name} tree idx {tx_idx}: output {outpoint}: \
+                             unexpected treasurybase output exists in utxo view",
+                            block_hash()
+                        );
+                    }
+                }
+                continue;
+            }
+
+            let is_coin_base = !stake_tree && tx_idx == 0;
+            let has_expiry = tx.expiry != dcroxide_wire::NO_EXPIRY_VALUE;
+            let want_packed_flags = encode_utxo_flags(is_coin_base, has_expiry, tx_type);
+
+            for (tx_out_idx, tx_out) in tx.tx_out.iter().enumerate() {
+                let tx_out_idx = tx_out_idx as u32;
+                let outpoint = OutPoint {
+                    hash: *tx_hash,
+                    index: tx_out_idx,
+                    tree: tx_tree,
+                };
+                let out_key = key(&outpoint);
+                let output = || {
+                    alloc::format!(
+                        "block {} {tree_name} tree idx {tx_idx}: output {outpoint}",
+                        block_hash()
+                    )
+                };
+
+                // Treasury adds and provably unspendable outputs are
+                // never represented as UTXOs, so they must not have
+                // entries (`c1f44ac6`).
+                let is_tadd_out = is_treasury_add_output(tx_type, tx_out_idx);
+                if is_tadd_out || dcroxide_txscript::is_unspendable(tx_out.value, &tx_out.pk_script)
+                {
+                    if self.view.entries.contains_key(&out_key) {
+                        let output_name = if is_tadd_out {
+                            "treasury add"
+                        } else {
+                            "unspendable"
+                        };
+                        panic!("{}: {output_name} output exists in utxo view", output());
+                    }
+                    continue;
+                }
+
+                self.view
+                    .expect_utxo_set_delta(!self.is_disconnect, tx_out.value);
+
+                if self.is_disconnect
+                    && self
+                        .decided_by_idx
+                        .is_some_and(|idx| idx.modifies(&out_key))
+                {
+                    continue;
+                }
+
+                let Some(entry) = self.view.entries.get(&out_key) else {
+                    panic!("{}: output is missing from utxo view", output());
+                };
+
+                let spent = !stake_tree
+                    && self
+                        .outpoint_idx
+                        .spender(&out_key)
+                        .is_some_and(|spender| spender > tx_idx as u32);
+                let want_spent = self.is_disconnect || spent;
+                if entry.is_spent() != want_spent {
+                    panic!(
+                        "{}: spent state mismatch (entry {}, want {want_spent})",
+                        output(),
+                        entry.is_spent()
+                    );
+                }
+
+                let is_modified = entry.is_modified();
+                if !is_modified {
+                    panic!("{}: utxo is not marked modified", output());
+                }
+                if entry.amount() != tx_out.value {
+                    panic!(
+                        "{}: amount mismatch (entry {}, tx output {})",
+                        output(),
+                        entry.amount(),
+                        tx_out.value
+                    );
+                }
+                if entry.script_version() != tx_out.version {
+                    panic!(
+                        "{}: script version mismatch (entry {}, tx output {})",
+                        output(),
+                        entry.script_version(),
+                        tx_out.version
+                    );
+                }
+                if entry.pk_script() != tx_out.pk_script.as_slice() {
+                    panic!(
+                        "{}: public key script mismatch (entry {}, tx output {})",
+                        output(),
+                        crate::validate::hex_string(entry.pk_script()),
+                        crate::validate::hex_string(&tx_out.pk_script)
+                    );
+                }
+                if entry.block_height() != height {
+                    panic!(
+                        "{}: block height mismatch (entry {}, block {height})",
+                        output(),
+                        entry.block_height()
+                    );
+                }
+                if entry.block_index() != tx_idx as u32 {
+                    panic!(
+                        "{}: block index mismatch (entry {}, tx idx {tx_idx})",
+                        output(),
+                        entry.block_index()
+                    );
+                }
+                if entry.packed_flags != want_packed_flags {
+                    panic!(
+                        "{}: packed flags mismatch (entry {:x}, want {want_packed_flags:x})",
+                        output(),
+                        entry.packed_flags
+                    );
+                }
+
+                let want_min_outs = is_ticket_submission_output(tx_type as u8, tx_out_idx);
+                let min_outs = entry.ticket_minimal_outputs_data();
+                if min_outs.is_some() != want_min_outs {
+                    panic!(
+                        "{}: ticket minimal outputs presence mismatch (entry present {}, want \
+                         {want_min_outs})",
+                        output(),
+                        min_outs.is_some()
+                    );
+                }
+                if let Some(min_outs) = min_outs.filter(|_| want_min_outs) {
+                    self.want_data.clear();
+                    self.want_data
+                        .resize(crate::chainio::serialize_size_for_minimal_outputs(tx), 0);
+                    let written = crate::chainio::put_tx_to_minimal_outputs(self.want_data, tx);
+                    if written != self.want_data.len() {
+                        panic!(
+                            "{}: ticket minimal outputs serialization size mismatch (written \
+                             {written}, expected {})",
+                            output(),
+                            self.want_data.len()
+                        );
+                    }
+                    if min_outs != self.want_data.as_slice() {
+                        panic!(
+                            "{}: ticket minimal outputs data mismatch (entry size {}, expected \
+                             size {})",
+                            output(),
+                            min_outs.len(),
+                            self.want_data.len()
+                        );
+                    }
+                }
+
+                // Mark expected modified after the entry checks pass
+                // (we already checked `is_modified` above so panics stay
+                // identical to dcrd).
+                self.view.expect_modified(&out_key);
+            }
+        }
+    }
+
+    fn assert_regular_outputs(&mut self) {
+        self.assert_tree_outputs(false);
+    }
+
+    fn assert_stake_outputs(&mut self) {
+        self.assert_tree_outputs(true);
+    }
 }
 
 #[cfg(test)]
@@ -2770,7 +3225,7 @@ mod tests {
         let hashes = collect_tx_hashes(&block.transactions);
         let mut view = UtxoView::new();
         let mut needed = Vec::new();
-        view.queue_regular_input_utxos(&block, &hashes, &mut needed, false);
+        view.needed_regular_input_utxos(&block, &hashes, &mut needed);
         view.queue_stake_input_utxos(&block, &mut needed, false);
         // The first transaction is taken for the coinbase.
         assert_eq!(needed.len(), 6);
@@ -3446,7 +3901,7 @@ mod tests {
                 if both_trees {
                     view.fetch_input_utxos(&block, &hashes, &resolve, false);
                 } else {
-                    view.fetch_regular_input_utxos(&block, &hashes, &resolve, false);
+                    view.fetch_regular_input_utxos(&block, &hashes, &resolve);
                 }
             };
             let mut view = UtxoView::new();
@@ -3934,7 +4389,7 @@ mod tests {
         alloc::vec![sbss_external(), ticket_external()]
     }
 
-    /// The text `assert_block_utxo_view` panics with over the view and
+    /// The text `assert_block_connected` panics with over the view and
     /// block with the given treasury flag, or `None` when it holds.
     fn assertion_text(
         view: &UtxoView,
@@ -3942,14 +4397,18 @@ mod tests {
         is_treasury_enabled: bool,
     ) -> Option<String> {
         let tx_hashes = crate::blockhashes::BlockTxHashes::compute(block);
+        let parent = stake_block(Vec::new());
         let text_with = |scratch: &mut AssertScratch| {
+            let mut v = view.clone();
             std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
-                view.assert_block_utxo_view_with(
+                v.assert_block_connected_with(
                     &no_violation,
                     block,
                     &tx_hashes,
                     &crate::blockhashes::BlockTxTypes::compute(block),
+                    &parent,
                     is_treasury_enabled,
+                    false,
                     scratch,
                 );
             }))
@@ -3965,11 +4424,26 @@ mod tests {
 
         // The assertion's buffers are kept from block to block, and what
         // an earlier block left in them must not reach this one.  Here
-        // they are left holding a later spender for every output the
-        // block's regular tree creates, which would make each of them
-        // read as spent, and bytes no ticket serializes to.
+        // they are left holding a later spender and creator for every
+        // output the block's regular tree creates, which would make each
+        // of them read as spent, and bytes no ticket serializes to.
         let mut left_over = AssertScratch {
             spent_regular_outs: block
+                .transactions
+                .iter()
+                .zip(tx_hashes.regular())
+                .flat_map(|(tx, hash)| {
+                    (0..tx.tx_out.len() as u32).map(|index| {
+                        let created = OutPoint {
+                            hash: *hash,
+                            index,
+                            tree: dcroxide_wire::TX_TREE_REGULAR,
+                        };
+                        (key(&created), u32::MAX)
+                    })
+                })
+                .collect(),
+            created_regular_outs: block
                 .transactions
                 .iter()
                 .zip(tx_hashes.regular())
@@ -4090,7 +4564,14 @@ mod tests {
                     view.entries.get_mut(&key(&external)).expect("input").state =
                         UTXO_STATE_MODIFIED;
                 }),
-                alloc::format!("{a_input}: utxo is not marked spent"),
+                alloc::format!("{a_input}: spent state mismatch (entry false, want true)"),
+            ),
+            (
+                "an input is not modified",
+                Box::new(move |_: &mut MsgBlock, view: &mut UtxoView| {
+                    view.entries.get_mut(&key(&external)).expect("input").state = UTXO_STATE_SPENT;
+                }),
+                alloc::format!("{a_input}: utxo is not marked modified"),
             ),
             (
                 "an input's amount differs from its witness",
@@ -4123,7 +4604,7 @@ mod tests {
                         .expect("input")
                         .state = UTXO_STATE_MODIFIED;
                 }),
-                alloc::format!("{ticket_spend}: utxo is not marked spent"),
+                alloc::format!("{ticket_spend}: spent state mismatch (entry false, want true)"),
             ),
             (
                 "a stake input was created in the same block",
@@ -4163,7 +4644,7 @@ mod tests {
                 }),
                 alloc::format!(
                     "block {block_hash} regular tree idx 2: tx {b}:0 spending input {a_out} \
-                     (tree 0): utxo is not marked spent"
+                     (tree 0): spent state mismatch (entry false, want true)"
                 ),
             ),
             (
@@ -4440,7 +4921,7 @@ mod tests {
                 }),
                 alloc::format!(
                     "block {block_hash} stake tree idx 1: tx {tadd}:0 spending input \
-                     {ticket_input} (tree 0): utxo is not marked spent"
+                     {ticket_input} (tree 0): spent state mismatch (entry false, want true)"
                 ),
             ),
             (
@@ -4531,28 +5012,40 @@ mod tests {
             (block, view)
         };
 
-        // B's output is spent by A, which comes before B.
+        // B's output is spent by A, which comes before B: since `08c5b039`
+        // `assertTreeInputs` explicitly rejects regular inputs spending
+        // outputs created at or after their position in the regular tree.
         let b = spending(external, 5_000, 100, 1);
         let b_out = origin_out(b.tx_hash(), 0);
         let a = spending(b_out, 5_000, ZERO_CONF_HEIGHT, 2);
+        let a_hash = a.tx_hash();
         let (block, view) = laid_out(alloc::vec![a, b]);
         assert_eq!(
             assertion_text(&view, &block, false),
             Some(alloc::format!(
-                "block {} regular tree idx 2: output {b_out}: spent state mismatch (entry true, \
-                 want false)",
+                "block {} regular tree idx 1: tx {a_hash}:0 spending input {b_out} (tree 0): \
+                 input spends output created by tx idx 2 that is not earlier in the regular tree",
                 block.header.block_hash()
             ))
         );
 
-        // A's output is spent by P before A and by Q after it.
+        // A's output is spent by P before A and by Q after it: P is
+        // rejected first by `08c5b039`'s spend-order assertion.
         let a = spending(other, 3_000, 100, 2);
         let a_out = origin_out(a.tx_hash(), 0);
         let p = spending(a_out, 3_000, ZERO_CONF_HEIGHT, 2);
+        let p_hash = p.tx_hash();
         let mut q = spending(a_out, 3_000, ZERO_CONF_HEIGHT, 2);
         q.tx_out[0].value = 2_999;
         let (block, view) = laid_out(alloc::vec![p, a, q]);
-        assert_eq!(assertion_text(&view, &block, false), None);
+        assert_eq!(
+            assertion_text(&view, &block, false),
+            Some(alloc::format!(
+                "block {} regular tree idx 1: tx {p_hash}:0 spending input {a_out} (tree 0): \
+                 input spends output created by tx idx 2 that is not earlier in the regular tree",
+                block.header.block_hash()
+            ))
+        );
 
         // The ticket's payment is spent by C after it, in the regular
         // tree, and the view holds it spent: an output of the stake tree
@@ -4618,22 +5111,27 @@ mod tests {
         .expect("connect");
 
         let tx_types = crate::blockhashes::BlockTxTypes::compute(&block);
-        view.assert_block_utxo_view_with(
+        view.assert_block_connected_with(
             &lookup,
             &block,
             &tx_hashes,
             &tx_types,
+            &parent,
+            false,
             false,
             &mut AssertScratch::default(),
         );
 
         let ticket = tx_hashes.stake()[0];
         let text = panic_text(|| {
-            view.assert_block_utxo_view_with(
+            let mut v = view.clone();
+            v.assert_block_connected_with(
                 &no_violation,
                 &block,
                 &tx_hashes,
                 &tx_types,
+                &parent,
+                false,
                 false,
                 &mut AssertScratch::default(),
             );
@@ -4642,7 +5140,7 @@ mod tests {
             text,
             alloc::format!(
                 "block {} stake tree idx 0: tx {ticket}:0 spending input {origin_hash}:0 (tree 0): \
-                 utxo is not marked spent",
+                 spent state mismatch (entry false, want true)",
                 block.header.block_hash()
             )
         );
@@ -4663,11 +5161,14 @@ mod tests {
         let spend_hashes = crate::blockhashes::BlockTxHashes::compute(&regular_spend);
         let spender = spend_hashes.regular()[2];
         let text = panic_text(|| {
-            view.assert_block_utxo_view_with(
+            let mut v = view.clone();
+            v.assert_block_connected_with(
                 &lookup,
                 &regular_spend,
                 &spend_hashes,
                 &crate::blockhashes::BlockTxTypes::compute(&regular_spend),
+                &parent,
+                false,
                 false,
                 &mut AssertScratch::default(),
             );
@@ -4676,7 +5177,7 @@ mod tests {
             text,
             alloc::format!(
                 "block {} regular tree idx 2: tx {spender}:0 spending input {origin_hash}:0 \
-                 (tree 0): utxo is not marked spent",
+                 (tree 0): spent state mismatch (entry false, want true)",
                 block.header.block_hash()
             )
         );
@@ -4693,11 +5194,14 @@ mod tests {
         let changed_hashes = crate::blockhashes::BlockTxHashes::compute(&changed);
         let changed_ticket = changed_hashes.stake()[0];
         let text = panic_text(|| {
-            view.assert_block_utxo_view_with(
+            let mut v = view.clone();
+            v.assert_block_connected_with(
                 &lookup,
                 &changed,
                 &changed_hashes,
                 &crate::blockhashes::BlockTxTypes::compute(&changed),
+                &parent,
+                false,
                 false,
                 &mut AssertScratch::default(),
             );
@@ -4706,7 +5210,7 @@ mod tests {
             text,
             alloc::format!(
                 "block {} stake tree idx 0: tx {changed_ticket}:0 spending input {origin_hash}:1 \
-                 (tree 0): utxo is not marked spent",
+                 (tree 0): spent state mismatch (entry false, want true)",
                 block.header.block_hash()
             )
         );
@@ -4737,11 +5241,14 @@ mod tests {
         let changed_hashes = crate::blockhashes::BlockTxHashes::compute(&changed);
         let changed_ticket = changed_hashes.stake()[0];
         let text = panic_text(|| {
-            stake_view.assert_block_utxo_view_with(
+            let mut v = stake_view.clone();
+            v.assert_block_connected_with(
                 &lookup,
                 &changed,
                 &changed_hashes,
                 &crate::blockhashes::BlockTxTypes::compute(&changed),
+                &parent,
+                false,
                 false,
                 &mut AssertScratch::default(),
             );
@@ -4750,7 +5257,7 @@ mod tests {
             text,
             alloc::format!(
                 "block {} stake tree idx 0: tx {changed_ticket}:0 spending input {origin_hash}:0 \
-                 (tree 1): utxo is not marked spent",
+                 (tree 1): spent state mismatch (entry false, want true)",
                 block.header.block_hash()
             )
         );
@@ -4824,5 +5331,167 @@ mod tests {
         );
         drop(view.commit(no_cache_entry));
         assert!(view.disconnected_outs.is_empty(), "the commit clears it");
+    }
+
+    /// `c1f44ac6` & `1b65df19`: non-existence assertions catch spurious
+    /// treasurybase, treasury-add, and provably-unspendable entries in
+    /// the view, and `assert_block_disconnected` validates a disconnected
+    /// view and rejects unspent removed outputs or spent restored inputs.
+    #[test]
+    fn non_existence_and_disconnect_assertions_panic_with_dcrds_texts() {
+        let block = asserted_treasury_block();
+        let mut view = asserted_view(&block, &no_violation, &asserted_externals(), true);
+        let block_hash = block.header.block_hash();
+        let hashes = crate::blockhashes::BlockTxHashes::compute(&block);
+        let (tbase, tadd) = (hashes.stake()[0], hashes.stake()[1]);
+
+        let dummy_entry = UtxoEntry::new(
+            1,
+            alloc::vec![0x51],
+            ZERO_CONF_HEIGHT,
+            0,
+            0,
+            false,
+            false,
+            TxType::Regular,
+            None,
+        );
+        // Spurious treasurybase output in view panics.
+        let mut v = view.clone();
+        v.insert_entry(
+            &OutPoint {
+                hash: tbase,
+                index: 0,
+                tree: 1,
+            },
+            dummy_entry.clone(),
+        );
+        assert_eq!(
+            assertion_text(&v, &block, true),
+            Some(alloc::format!(
+                "block {block_hash} stake tree idx 0: output {tbase}:0: unexpected treasurybase \
+                 output exists in utxo view"
+            ))
+        );
+
+        // Spurious treasury-add output 0 in view panics.
+        let mut v = view.clone();
+        v.insert_entry(
+            &OutPoint {
+                hash: tadd,
+                index: 0,
+                tree: 1,
+            },
+            dummy_entry.clone(),
+        );
+        assert_eq!(
+            assertion_text(&v, &block, true),
+            Some(alloc::format!(
+                "block {block_hash} stake tree idx 1: output {tadd}:0: treasury add output \
+                 exists in utxo view"
+            ))
+        );
+
+        // Spurious unspendable output (tspend OP_RETURN output 0) panics.
+        let tspend = hashes.stake()[2];
+        let mut v = view.clone();
+        v.insert_entry(
+            &OutPoint {
+                hash: tspend,
+                index: 0,
+                tree: 1,
+            },
+            dummy_entry,
+        );
+        assert_eq!(
+            assertion_text(&v, &block, true),
+            Some(alloc::format!(
+                "block {block_hash} stake tree idx 2: output {tspend}:0: unspendable output \
+                 exists in utxo view"
+            ))
+        );
+
+        // Disconnect assertion (`1b65df19`): connect then disconnect
+        // `asserted_block` and verify `assert_block_disconnected` passes,
+        // and panics when a restored input is still spent or a removed
+        // output is still unspent.
+        let block = asserted_block();
+        let parent = stake_block(Vec::new());
+        let mut backend: BTreeMap<OutPointKey, UtxoEntry> = asserted_externals()
+            .into_iter()
+            .map(|(op, e)| ((op.hash.0, op.index, op.tree), e))
+            .collect();
+        let mut stxos = Vec::new();
+        let tx_hashes = crate::blockhashes::BlockTxHashes::compute(&block);
+        let tx_types = crate::blockhashes::BlockTxTypes::compute(&block);
+        view = UtxoView::new();
+        {
+            let resolve = |op: &OutPoint| backend.get(&(op.hash.0, op.index, op.tree)).cloned();
+            view.connect_block_with_lookup(
+                &no_violation,
+                &block,
+                &tx_hashes,
+                &parent,
+                |_| Ok(Vec::new()),
+                &resolve,
+                Some(&mut stxos),
+                false,
+                false,
+            )
+            .expect("connect");
+        }
+        commit_to(&mut backend, &mut view);
+        let resolve = |op: &OutPoint| backend.get(&(op.hash.0, op.index, op.tree)).cloned();
+        let mut disc_view = UtxoView::new();
+        disc_view
+            .disconnect_block_with_lookup(
+                &no_violation,
+                &block,
+                &parent,
+                &stxos,
+                &resolve,
+                false,
+                false,
+            )
+            .expect("disconnect");
+        disc_view.assert_block_disconnected_with(
+            &no_violation,
+            &block,
+            &tx_hashes,
+            &tx_types,
+            &parent,
+            false,
+            false,
+            &mut AssertScratch::default(),
+        );
+
+        let (external, _) = sbss_external();
+        let mut broken = disc_view.clone();
+        broken
+            .entries
+            .get_mut(&key(&external))
+            .expect("restored input")
+            .spend();
+        let text = panic_text(|| {
+            broken.assert_block_disconnected_with(
+                &no_violation,
+                &block,
+                &tx_hashes,
+                &tx_types,
+                &parent,
+                false,
+                false,
+                &mut AssertScratch::default(),
+            );
+        });
+        assert_eq!(
+            text,
+            alloc::format!(
+                "block {} regular tree idx 1: tx {}:0 spending input {external} (tree 0): spent \
+                 state mismatch (entry true, want false)",
+                block.header.block_hash(),
+                tx_hashes.regular()[1]
+            )
+        );
     }
 }

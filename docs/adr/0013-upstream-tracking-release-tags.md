@@ -5,10 +5,10 @@
   tags v2.2.0. Until then the pin follows master as set on 2026-10-25 (see
   "Until the tag"). Nothing the first tag move needs is built yet: "What
   the first tag move needs" lists it, and that move waits on it. On
-  2026-11-12 the pin moved to master `46e9df48` under that cadence; "Until
-  the tag" names the pin of 2026-10-26, and the two `go.mod` headers it
-  cites now end at `:48` and `:27`.
-- **Date:** 2026-10-26, 2026-11-12 (status: the pin's move)
+  2026-11-12 the pin moved to master `46e9df48` under that cadence, and on
+  2026-12-20 to master `fb1f4b70`; "Until the tag" names the pin of
+  2026-10-26.
+- **Date:** 2026-10-26, 2026-11-12 (status: the pin's move), 2026-12-20 (status: the pin's move)
 
 ## Context
 

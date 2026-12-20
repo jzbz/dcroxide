@@ -221,9 +221,11 @@ fn forward_reference_rejected_with_missing_tx_out() {
 }
 
 #[test]
-fn in_flight_reference_adds_only_the_referenced_output() {
-    // [cb, tx2, tx4] with tx4 spending tx2:1: only tx2:1 enters the
-    // view; tx2:0 is neither added nor fetched.
+fn in_flight_reference_defers_output_addition_until_connect() {
+    // [cb, tx2, tx4] with tx4 spending tx2:1: since `4eba968f`
+    // (`neededRegularInputUtxos`), neither tx2:1 nor tx2:0 enters the
+    // view during fetch — earlier regular outputs are added only when
+    // connecting the regular tree.
     let (ext, _) = external();
     let tx2 = tx(vec![input(ext, 5 * OUT_VALUE, 50, 1)], 2);
     let tx4 = tx(vec![input(op(&tx2, 1), OUT_VALUE, HEIGHT, 1)], 1);
@@ -232,14 +234,24 @@ fn in_flight_reference_adds_only_the_referenced_output() {
     let mut view = UtxoView::new();
     view.fetch_input_utxos(&block, &hashes, &backend, false);
     assert!(
-        view.lookup_entry(&op(&tx2, 1)).is_some(),
-        "tx2:1 is referenced"
+        view.lookup_entry(&op(&tx2, 1)).is_none(),
+        "tx2:1 is deferred until regular-tree connect"
     );
     assert!(view.lookup_entry(&op(&tx2, 0)).is_none(), "tx2:0 is not");
 
     // The same block is valid and connects.
     let mut view = UtxoView::new();
     connect(&mut view, &block, &backend).expect("valid in-block spend");
+    assert!(
+        view.lookup_entry(&op(&tx2, 1))
+            .is_some_and(|entry| entry.is_spent()),
+        "tx2:1 is added and spent when connected"
+    );
+    assert!(
+        view.lookup_entry(&op(&tx2, 0))
+            .is_some_and(|entry| !entry.is_spent()),
+        "tx2:0 is added unspent when connected"
+    );
 }
 
 /// Parent `P = [cbP, T1]` with T1 spending the external output into
