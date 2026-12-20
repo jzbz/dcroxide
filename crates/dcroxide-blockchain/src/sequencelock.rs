@@ -56,6 +56,22 @@ impl<V: VoteChainView> VersionChainView for AsVersionView<'_, V> {
     fn walk_back(&self, height: i64, visit: &mut dyn FnMut(&VersionNode) -> bool) {
         VersionChainView::walk_back(self.0, height, visit);
     }
+
+    fn is_majority_block_version(
+        &self,
+        start_height: i64,
+        min_ver: i32,
+        num_to_check: u64,
+        num_required: u64,
+    ) -> Option<bool> {
+        VersionChainView::is_majority_block_version(
+            self.0,
+            start_height,
+            min_ver,
+            num_to_check,
+            num_required,
+        )
+    }
 }
 
 /// Compute the relative lock times for the passed transaction from the

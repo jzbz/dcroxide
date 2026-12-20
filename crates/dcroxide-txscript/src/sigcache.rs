@@ -76,6 +76,98 @@ pub enum SigCacheSuite {
     SchnorrSecp256k1,
 }
 
+/// Compact inline-or-heap byte buffer for cached signatures (up to 75
+/// bytes inline, covering all DER ECDSA, Schnorr, and Ed25519
+/// signatures) and public keys (up to 65 bytes inline, covering all
+/// compressed/uncompressed secp256k1 and Ed25519 keys) with zero heap
+/// allocations on the hot path.
+#[cfg(any(test, feature = "std"))]
+enum SmallBytes<const N: usize> {
+    Inline { len: u8, buf: [u8; N] },
+    Heap(Vec<u8>),
+}
+
+#[cfg(any(test, feature = "std"))]
+impl<const N: usize> SmallBytes<N> {
+    #[inline]
+    fn from_slice(src: &[u8]) -> Self {
+        if src.len() <= N && src.len() <= u8::MAX as usize {
+            let mut buf = [0u8; N];
+            buf[..src.len()].copy_from_slice(src);
+            Self::Inline {
+                len: src.len() as u8,
+                buf,
+            }
+        } else {
+            Self::Heap(src.to_vec())
+        }
+    }
+
+    #[inline]
+    fn as_slice(&self) -> &[u8] {
+        match self {
+            Self::Inline { len, buf } => &buf[..usize::from(*len)],
+            Self::Heap(v) => v.as_slice(),
+        }
+    }
+}
+
+/// Fast per-cache keyed hasher for 32-byte signature hashes.
+#[cfg(any(test, feature = "std"))]
+#[derive(Clone, Copy)]
+struct SigHashBuildHasher {
+    seed: u64,
+}
+
+#[cfg(any(test, feature = "std"))]
+impl SigHashBuildHasher {
+    fn new() -> Self {
+        use std::hash::BuildHasher;
+        Self {
+            seed: std::collections::hash_map::RandomState::new().hash_one(0u64),
+        }
+    }
+}
+
+#[cfg(any(test, feature = "std"))]
+struct SigHashHasher(u64);
+
+#[cfg(any(test, feature = "std"))]
+impl core::hash::Hasher for SigHashHasher {
+    #[inline]
+    fn write(&mut self, bytes: &[u8]) {
+        let (chunks, rem) = bytes.as_chunks::<8>();
+        for chunk in chunks {
+            self.0 = (self.0 ^ u64::from_ne_bytes(*chunk)).wrapping_mul(0x517cc1b727220a95);
+        }
+        if !rem.is_empty() {
+            let mut tail = [0u8; 8];
+            tail[..rem.len()].copy_from_slice(rem);
+            self.0 = (self.0 ^ u64::from_ne_bytes(tail)).wrapping_mul(0x517cc1b727220a95);
+        }
+    }
+
+    #[inline]
+    fn finish(&self) -> u64 {
+        let x = self.0;
+        x ^ (x >> 32)
+    }
+}
+
+#[cfg(any(test, feature = "std"))]
+impl core::hash::BuildHasher for SigHashBuildHasher {
+    type Hasher = SigHashHasher;
+
+    #[inline]
+    fn build_hasher(&self) -> Self::Hasher {
+        SigHashHasher(self.seed)
+    }
+}
+
+/// Number of cache-line-aligned shards used when `max_entries >= SHARDS`.
+#[cfg(any(test, feature = "std"))]
+const SHARDS: usize = 64;
+
 /// One cached successful verification: the suite plus the raw
 /// signature and public key bytes compared on a key hit (dcrd
 /// `sigCacheEntry`; the `shortTxHash` field only feeds the unported
@@ -83,18 +175,18 @@ pub enum SigCacheSuite {
 #[cfg(any(test, feature = "std"))]
 struct SigCacheEntry {
     suite: SigCacheSuite,
-    signature: Vec<u8>,
-    pub_key: Vec<u8>,
+    signature: SmallBytes<75>,
+    pub_key: SmallBytes<65>,
     /// The entry's position in [`ValidSigs::keys`].
     slot: usize,
 }
 
 /// The cached verifications (dcrd `validSigs`) and the state random
-/// eviction draws on.
+/// eviction draws on, held inside one cache shard.
 #[cfg(any(test, feature = "std"))]
 struct ValidSigs {
     /// The cached successful verifications by signature hash.
-    entries: std::collections::HashMap<[u8; 32], SigCacheEntry>,
+    entries: std::collections::HashMap<[u8; 32], SigCacheEntry, SigHashBuildHasher>,
     /// Every key of `entries`, each at its entry's `slot`, so that a
     /// victim can be drawn by index.
     keys: Vec<[u8; 32]>,
@@ -103,16 +195,25 @@ struct ValidSigs {
     draws: u64,
 }
 
+/// One independently locked shard of [`SigCache`], aligned to a 64-byte
+/// cache line to prevent false sharing across script-validation workers.
+#[cfg(any(test, feature = "std"))]
+#[repr(align(64))]
+struct SigCacheShard {
+    valid_sigs: std::sync::RwLock<ValidSigs>,
+    max_entries: usize,
+}
+
 /// The signature verification cache (dcrd `SigCache`): a bounded map
 /// from signature hash to the signature and public key bytes of a
 /// verification that succeeded, with random-entry eviction when full.
-/// Safe for concurrent use — readers only block while a writer is
-/// adding an entry, matching dcrd's `RWMutex`.
+/// Safe for concurrent use — partitioned across 64 cache-line-aligned
+/// `RwLock` shards (or 1 shard when `max_entries < 64`) so parallel
+/// pre-verification and block script checks do not contend on a single
+/// lock.
 #[cfg(any(test, feature = "std"))]
 pub struct SigCache {
-    /// The cached successful verifications by signature hash (dcrd
-    /// `validSigs`).
-    valid_sigs: std::sync::RwLock<ValidSigs>,
+    shards: Box<[SigCacheShard]>,
     /// The secret key of the eviction draw, standing in for the
     /// runtime randomness Go seeds each map iteration with.
     draw_key: std::hash::RandomState,
@@ -128,24 +229,52 @@ impl SigCache {
     /// `NewSigCache`).  Random entries are evicted to make room once
     /// the maximum is reached.
     pub fn new(max_entries: usize) -> SigCache {
-        // dcrd's `make(map, maxEntries)` is a hint: Go leaves the map
-        // to grow on demand when the hinted table cannot be allocated,
-        // where `with_capacity` would abort the process.
-        let mut entries = std::collections::HashMap::new();
-        let mut keys = Vec::new();
-        if entries.try_reserve(max_entries).is_err() || keys.try_reserve_exact(max_entries).is_err()
-        {
-            entries = std::collections::HashMap::new();
-            keys = Vec::new();
+        let shard_count = if max_entries >= SHARDS { SHARDS } else { 1 };
+        #[allow(
+            clippy::arithmetic_side_effects,
+            reason = "shard_count is either 1 or SHARDS (64), never zero"
+        )]
+        let (base, rem) = (max_entries / shard_count, max_entries % shard_count);
+        let mut shards = Vec::with_capacity(shard_count);
+        for i in 0..shard_count {
+            #[allow(
+                clippy::arithmetic_side_effects,
+                reason = "base + 1 <= max_entries when rem > 0"
+            )]
+            let shard_max = base + usize::from(i < rem);
+            let hasher = SigHashBuildHasher::new();
+            // dcrd's `make(map, maxEntries)` is a hint: Go leaves the
+            // map to grow on demand when the hinted table cannot be
+            // allocated, where `with_capacity` would abort the process.
+            let mut entries = std::collections::HashMap::with_hasher(hasher);
+            let mut keys = Vec::new();
+            if entries.try_reserve(shard_max).is_err() || keys.try_reserve_exact(shard_max).is_err()
+            {
+                entries = std::collections::HashMap::with_hasher(hasher);
+                keys = Vec::new();
+            }
+            shards.push(SigCacheShard {
+                valid_sigs: std::sync::RwLock::new(ValidSigs {
+                    entries,
+                    keys,
+                    draws: 0,
+                }),
+                max_entries: shard_max,
+            });
         }
         SigCache {
-            valid_sigs: std::sync::RwLock::new(ValidSigs {
-                entries,
-                keys,
-                draws: 0,
-            }),
+            shards: shards.into_boxed_slice(),
             draw_key: std::hash::RandomState::new(),
             max_entries,
+        }
+    }
+
+    #[inline]
+    fn shard(&self, sig_hash: &[u8; 32]) -> &SigCacheShard {
+        if self.shards.len() == 1 {
+            &self.shards[0]
+        } else {
+            &self.shards[usize::from(sig_hash[0]) & (SHARDS - 1)]
         }
     }
 
@@ -159,9 +288,18 @@ impl SigCache {
         signature: &[u8],
         pub_key: &[u8],
     ) -> bool {
-        let valid_sigs = self.valid_sigs.read().expect("sigcache lock poisoned");
+        if self.max_entries == 0 {
+            return false;
+        }
+        let valid_sigs = self
+            .shard(sig_hash)
+            .valid_sigs
+            .read()
+            .expect("sigcache lock poisoned");
         valid_sigs.entries.get(sig_hash).is_some_and(|entry| {
-            entry.suite == suite && entry.signature == signature && entry.pub_key == pub_key
+            entry.suite == suite
+                && entry.signature.as_slice() == signature
+                && entry.pub_key.as_slice() == pub_key
         })
     }
 
@@ -170,11 +308,17 @@ impl SigCache {
     /// exports no count; this one is for tests that must tell whether a
     /// run put entries in the cache that a later run found.
     pub fn len(&self) -> usize {
-        self.valid_sigs
-            .read()
-            .expect("sigcache lock poisoned")
-            .entries
-            .len()
+        self.shards
+            .iter()
+            .map(|shard| {
+                shard
+                    .valid_sigs
+                    .read()
+                    .expect("sigcache lock poisoned")
+                    .entries
+                    .len()
+            })
+            .sum()
     }
 
     /// Whether no verification is cached.
@@ -203,16 +347,17 @@ impl SigCache {
             return;
         }
 
-        let signature = signature.to_vec();
-        let pub_key = pub_key.to_vec();
+        let signature = SmallBytes::from_slice(signature);
+        let pub_key = SmallBytes::from_slice(pub_key);
 
-        let mut guard = self.valid_sigs.write().expect("sigcache lock poisoned");
+        let shard = self.shard(sig_hash);
+        let mut guard = shard.valid_sigs.write().expect("sigcache lock poisoned");
         let valid_sigs = &mut *guard;
 
-        // If adding this new entry would put the cache over the
+        // If adding this new entry would put the shard over its
         // maximum number of allowed entries, evict one, even when the
         // entry replaces one under the same hash, as dcrd does.
-        if valid_sigs.entries.len() >= self.max_entries {
+        if valid_sigs.entries.len() >= shard.max_entries {
             self.evict_random(valid_sigs);
         }
 
@@ -329,15 +474,19 @@ mod tests {
     };
     use dcroxide_wire::{MsgTx, OutPoint, TxIn, TxOut, TxSerializeType};
 
-    /// The number of cached entries, after checking that the key
-    /// vector the eviction draws from indexes exactly the map.
+    /// The number of cached entries, after checking that every shard's
+    /// key vector indexes exactly its map.
     fn entry_count(cache: &SigCache) -> usize {
-        let valid_sigs = cache.valid_sigs.read().expect("lock");
-        assert_eq!(valid_sigs.keys.len(), valid_sigs.entries.len());
-        for (slot, key) in valid_sigs.keys.iter().enumerate() {
-            assert_eq!(valid_sigs.entries.get(key).map(|e| e.slot), Some(slot));
+        let mut total = 0usize;
+        for shard in &cache.shards {
+            let valid_sigs = shard.valid_sigs.read().expect("lock");
+            assert_eq!(valid_sigs.keys.len(), valid_sigs.entries.len());
+            for (slot, key) in valid_sigs.keys.iter().enumerate() {
+                assert_eq!(valid_sigs.entries.get(key).map(|e| e.slot), Some(slot));
+            }
+            total += valid_sigs.entries.len();
         }
-        valid_sigs.entries.len()
+        total
     }
 
     #[test]

@@ -194,13 +194,38 @@ use crate::validate::DataSanityParams;
 /// The fields are private and the only constructors hash a block, so a
 /// value is always the true hash list of some block; see the module
 /// documentation for the rule that keeps it with that block.
-#[derive(Debug, Clone, PartialEq, Eq)]
+#[derive(Debug)]
 pub struct BlockTxHashes {
     /// The hash of `block.transactions[i]`.
     regular: Vec<Hash>,
     /// The hash of `block.stransactions[i]`.
     stake: Vec<Hash>,
+    /// Lock-free pre-verified script verdicts attached for this exact
+    /// `(Arc<MsgBlock>, Arc<BlockTxHashes>)` allocation pair when
+    /// submitted to [`crate::preverify::Preverifier`].  Not copied on
+    /// [`Clone`] and ignored by [`PartialEq`].
+    #[cfg(any(test, feature = "std"))]
+    preverified: std::sync::OnceLock<Arc<crate::preverify::PreverifiedBlock>>,
 }
+
+impl Clone for BlockTxHashes {
+    fn clone(&self) -> Self {
+        Self {
+            regular: self.regular.clone(),
+            stake: self.stake.clone(),
+            #[cfg(any(test, feature = "std"))]
+            preverified: std::sync::OnceLock::new(),
+        }
+    }
+}
+
+impl PartialEq for BlockTxHashes {
+    fn eq(&self, other: &Self) -> bool {
+        self.regular == other.regular && self.stake == other.stake
+    }
+}
+
+impl Eq for BlockTxHashes {}
 
 /// The stake classification of every transaction of one block
 /// (`dcroxide_stake::determine_tx_type`), per tree and in block order.
@@ -700,6 +725,8 @@ impl BlockTxHashes {
         BlockTxHashes {
             regular: prefix_hashes(&block.transactions),
             stake: prefix_hashes(&block.stransactions),
+            #[cfg(any(test, feature = "std"))]
+            preverified: std::sync::OnceLock::new(),
         }
     }
 
@@ -714,7 +741,12 @@ impl BlockTxHashes {
         let (regular, regular_full) = prefix_and_full_hashes(&block.transactions);
         let (stake, stake_full) = prefix_and_full_hashes(&block.stransactions);
         (
-            BlockTxHashes { regular, stake },
+            BlockTxHashes {
+                regular,
+                stake,
+                #[cfg(any(test, feature = "std"))]
+                preverified: std::sync::OnceLock::new(),
+            },
             BlockMerkleLeaves {
                 regular: regular_full,
                 stake: stake_full,
@@ -730,6 +762,19 @@ impl BlockTxHashes {
     /// The hashes of the block's stake transactions, in block order.
     pub fn stake(&self) -> &[Hash] {
         &self.stake
+    }
+
+    /// Attach pre-verified script verdicts produced for this exact
+    /// `(Arc<MsgBlock>, Arc<BlockTxHashes>)` allocation pair.
+    #[cfg(any(test, feature = "std"))]
+    pub(crate) fn set_preverified(&self, verdicts: Arc<crate::preverify::PreverifiedBlock>) {
+        let _ = self.preverified.set(verdicts);
+    }
+
+    /// Pre-verified script verdicts attached to this exact hash list, if any.
+    #[cfg(any(test, feature = "std"))]
+    pub(crate) fn preverified(&self) -> Option<&Arc<crate::preverify::PreverifiedBlock>> {
+        self.preverified.get()
     }
 
     /// Whether there is exactly one hash per transaction of each of the

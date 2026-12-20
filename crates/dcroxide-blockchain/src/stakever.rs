@@ -82,6 +82,20 @@ pub trait VersionChainView {
         }
     }
 
+    /// Fast path for [`is_majority_version`]: return `Some(answer)`
+    /// directly without materializing full [`VersionNode`]s (including
+    /// their vote lists) at every ancestor.  Returns `None` by default
+    /// so generic views fall back to [`Self::walk_back`].
+    fn is_majority_block_version(
+        &self,
+        _start_height: i64,
+        _min_ver: i32,
+        _num_to_check: u64,
+        _num_required: u64,
+    ) -> Option<bool> {
+        None
+    }
+
     /// The hash identifying the node at the height along this branch,
     /// used as the memoization key exactly as dcrd keys its caches by
     /// block hash.  `None` when the branch has no node at the height;
@@ -439,6 +453,11 @@ pub fn is_majority_version(
     if let Some(start_height) = start_height
         && more(i, num_found)
     {
+        if let Some(ans) =
+            view.is_majority_block_version(start_height, min_ver, num_to_check, num_required)
+        {
+            return ans;
+        }
         view.walk_back(start_height, &mut |node| {
             if node.block_version >= min_ver {
                 num_found += 1;

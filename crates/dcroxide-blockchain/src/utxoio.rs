@@ -38,29 +38,38 @@ pub const UTXO_PREFIX_UTXO_STATE: [u8; 2] = [2, 1];
 /// unversioned (dcrd `utxoPrefixDbInfo`).
 pub const UTXO_PREFIX_DB_INFO: [u8; 2] = [1, 0];
 
-/// The key for an outpoint in the UTXO set (dcrd `outpointKey`):
-/// prefix || hash || VLQ(tree) || VLQ(index).
+/// Stack buffer size guaranteed to hold any serialized outpoint key
+/// (2-byte prefix + 32-byte hash + up to 10-byte tree VLQ + up to
+/// 5-byte u32 index VLQ = 49 bytes max).
+pub(crate) const MAX_OUTPOINT_KEY_LEN: usize = 64;
+
+/// Serialize an outpoint key into a caller-supplied stack buffer and
+/// return the populated slice, avoiding per-key heap allocations in
+/// batched UTXO database reads and flushes.
 #[allow(
     clippy::arithmetic_side_effects,
-    reason = "the key is at most 2 + 32 + 10 + 10 bytes and offset stays within it"
+    reason = "2 + 32 + at most 10 + at most 5 = 49 <= MAX_OUTPOINT_KEY_LEN"
 )]
-pub fn outpoint_key(outpoint: &OutPoint) -> Vec<u8> {
+pub(crate) fn outpoint_key_into<'a>(
+    outpoint: &OutPoint,
+    buf: &'a mut [u8; MAX_OUTPOINT_KEY_LEN],
+) -> &'a [u8] {
     let tree = outpoint.tree as u64;
     let idx = u64::from(outpoint.index);
-    let mut key = vec![
-        0u8;
-        UTXO_PREFIX_UTXO_SET.len()
-            + HASH_SIZE
-            + serialize_size_vlq(tree)
-            + serialize_size_vlq(idx)
-    ];
-    key[..2].copy_from_slice(&UTXO_PREFIX_UTXO_SET);
+    buf[..2].copy_from_slice(&UTXO_PREFIX_UTXO_SET);
     let mut offset = UTXO_PREFIX_UTXO_SET.len();
-    key[offset..offset + HASH_SIZE].copy_from_slice(&outpoint.hash.0);
+    buf[offset..offset + HASH_SIZE].copy_from_slice(&outpoint.hash.0);
     offset += HASH_SIZE;
-    offset += put_vlq(&mut key[offset..], tree);
-    put_vlq(&mut key[offset..], idx);
-    key
+    offset += put_vlq(&mut buf[offset..], tree);
+    offset += put_vlq(&mut buf[offset..], idx);
+    &buf[..offset]
+}
+
+/// The key for an outpoint in the UTXO set (dcrd `outpointKey`):
+/// prefix || hash || VLQ(tree) || VLQ(index).
+pub fn outpoint_key(outpoint: &OutPoint) -> Vec<u8> {
+    let mut buf = [0u8; MAX_OUTPOINT_KEY_LEN];
+    outpoint_key_into(outpoint, &mut buf).to_vec()
 }
 
 /// Decode an outpoint key back into an outpoint (dcrd

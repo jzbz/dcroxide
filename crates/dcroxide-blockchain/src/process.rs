@@ -44,6 +44,8 @@ use crate::stakever::calc_want_height;
 use crate::thresholdstate::{ThresholdStateTuple, VoteCounts, agenda_state, state_last_changed};
 use crate::utxoentry::UtxoEntry;
 use crate::utxoview::{OutPointKey, UtxoKey, UtxoView, count_spent_outputs};
+#[cfg(feature = "std")]
+use crate::utxoview::{UtxoKeyBuildHasher, UtxoKeyMap, UtxoKeyMapEntry};
 use crate::validate::{
     ForkRejection, check_block_header_positional_with_hash, check_block_header_sanity_with_hash,
 };
@@ -214,44 +216,283 @@ impl AttachScratch {
     }
 }
 
-/// The entries of the UTXO cache in outpoint key order (the map behind
-/// dcrd's `UtxoCache.entries`).
+/// Number of shards for [`UtxoCacheMap`] under `std`.
 ///
-/// The map holds each [`OutPointKey`] in the wrapper the per-block view
-/// holds its keys in, which orders exactly as the key itself does and
-/// whose comparison needs no library call, so a flush still walks the
-/// entries in outpoint key order.  The chain works on the map itself;
-/// the methods are the outpoint-keyed operations code outside the crate
-/// reads and seeds the cache with.
-#[derive(Default)]
-pub struct UtxoCacheMap(pub(crate) BTreeMap<UtxoKey, Option<UtxoEntry>>);
+/// 36 (`9 * 4`) is chosen specifically so that:
+/// - resizing or post-flush compaction touches one ~3–7 MiB shard at a time
+///   instead of doubling a single monolithic 200–450 MiB table;
+/// - at the default 150 MiB `--utxocachemaxsize` (~950k peak entries), each
+///   shard holds ~26.4k entries and fits comfortably below `7/8 * 2^15`
+///   (28,672), keeping total table footprint ~127 MiB instead of crossing
+///   `2^20`/`2^21` power-of-two cliffs.
+#[cfg(feature = "std")]
+const UTXO_CACHE_SHARDS: usize = 36;
+
+/// The entries of the UTXO cache (the map behind dcrd's
+/// `UtxoCache.entries`): a 36-shard keyed `O(1)` hash map under `std`
+/// (with post-flush per-shard compaction so `retain()` tombstones never
+/// force unneeded table doubling) and a `BTreeMap` in `no_std` builds.
+/// Flushes sort the modified entries into outpoint key order before
+/// writing to the database.
+pub struct UtxoCacheMap {
+    #[cfg(feature = "std")]
+    shards: alloc::boxed::Box<[UtxoKeyMap<Option<UtxoEntry>>; UTXO_CACHE_SHARDS]>,
+    #[cfg(feature = "std")]
+    shard_seed: u64,
+    #[cfg(feature = "std")]
+    len: usize,
+    #[cfg(not(feature = "std"))]
+    entries: BTreeMap<UtxoKey, Option<UtxoEntry>>,
+}
+
+#[cfg_attr(not(feature = "std"), allow(clippy::derivable_impls))]
+impl Default for UtxoCacheMap {
+    fn default() -> Self {
+        #[cfg(feature = "std")]
+        {
+            use std::hash::BuildHasher;
+            let base_seed =
+                std::collections::hash_map::RandomState::new().hash_one(0x5554_584f_u64);
+            let shard_seed = base_seed.wrapping_mul(0x9e37_79b9_7f4a_7c15);
+            let shards_vec: Vec<UtxoKeyMap<Option<UtxoEntry>>> = (0..UTXO_CACHE_SHARDS)
+                .map(|i| {
+                    let seed =
+                        base_seed.wrapping_add((i as u64).wrapping_mul(0x517c_c1b7_2722_0a95));
+                    UtxoKeyMap::with_hasher(UtxoKeyBuildHasher::with_seed(seed))
+                })
+                .collect();
+            let shards = shards_vec
+                .into_boxed_slice()
+                .try_into()
+                .expect("exact UTXO cache shard count");
+            Self {
+                shards,
+                shard_seed,
+                len: 0,
+            }
+        }
+        #[cfg(not(feature = "std"))]
+        {
+            Self {
+                entries: BTreeMap::new(),
+            }
+        }
+    }
+}
 
 impl UtxoCacheMap {
+    #[cfg(feature = "std")]
+    #[inline]
+    fn shard_index(&self, key: &OutPointKey) -> usize {
+        let (hash, index, tree) = key;
+        let mut h = u64::from_le_bytes([
+            hash[0], hash[1], hash[2], hash[3], hash[4], hash[5], hash[6], hash[7],
+        ]);
+        h ^= u64::from_le_bytes([
+            hash[8], hash[9], hash[10], hash[11], hash[12], hash[13], hash[14], hash[15],
+        ]);
+        h ^= (u64::from(*index) << 8) | u64::from(*tree as u8);
+        h ^= self.shard_seed;
+        h = h.wrapping_mul(0x9e37_79b9_7f4a_7c15);
+        h ^= h >> 32;
+        ((h >> 48) as usize).wrapping_mul(UTXO_CACHE_SHARDS) >> 16
+    }
+
     /// The number of outpoints the cache holds a state for.
+    #[inline]
     pub fn len(&self) -> usize {
-        self.0.len()
+        #[cfg(feature = "std")]
+        {
+            self.len
+        }
+        #[cfg(not(feature = "std"))]
+        {
+            self.entries.len()
+        }
     }
 
     /// Whether the cache holds no outpoint.
+    #[inline]
     pub fn is_empty(&self) -> bool {
-        self.0.is_empty()
+        self.len() == 0
+    }
+
+    /// Whether the cache holds any state (entry or explicit `None`
+    /// tombstone) for `key`.
+    #[inline]
+    pub(crate) fn contains_key(&self, key: &OutPointKey) -> bool {
+        #[cfg(feature = "std")]
+        {
+            let idx = self.shard_index(key);
+            self.shards[idx].contains_key(&UtxoKey(*key))
+        }
+        #[cfg(not(feature = "std"))]
+        {
+            self.entries.contains_key(&UtxoKey(*key))
+        }
     }
 
     /// What the cache holds for the outpoint: nothing, an entry, or an
     /// explicit `None` for an output known to be absent from the
     /// backend.
+    #[inline]
     pub fn get(&self, key: &OutPointKey) -> Option<&Option<UtxoEntry>> {
-        self.0.get(&UtxoKey(*key))
+        #[cfg(feature = "std")]
+        {
+            let idx = self.shard_index(key);
+            self.shards[idx].get(&UtxoKey(*key))
+        }
+        #[cfg(not(feature = "std"))]
+        {
+            self.entries.get(&UtxoKey(*key))
+        }
+    }
+
+    /// Mutable access to what the cache holds for `key`.
+    #[inline]
+    pub(crate) fn get_mut(&mut self, key: &OutPointKey) -> Option<&mut Option<UtxoEntry>> {
+        #[cfg(feature = "std")]
+        {
+            let idx = self.shard_index(key);
+            self.shards[idx].get_mut(&UtxoKey(*key))
+        }
+        #[cfg(not(feature = "std"))]
+        {
+            self.entries.get_mut(&UtxoKey(*key))
+        }
     }
 
     /// Set what the cache holds for the outpoint, returning what it
     /// held before.
+    #[inline]
     pub fn insert(
         &mut self,
         key: OutPointKey,
         entry: Option<UtxoEntry>,
     ) -> Option<Option<UtxoEntry>> {
-        self.0.insert(UtxoKey(key), entry)
+        #[cfg(feature = "std")]
+        {
+            let idx = self.shard_index(&key);
+            let prev = self.shards[idx].insert(UtxoKey(key), entry);
+            if prev.is_none() {
+                self.len = self.len.saturating_add(1);
+            }
+            prev
+        }
+        #[cfg(not(feature = "std"))]
+        {
+            self.entries.insert(UtxoKey(key), entry)
+        }
+    }
+
+    /// Return a mutable reference to `key`'s slot, inserting `None` if
+    /// absent (one map probe for lookup and store).
+    #[inline]
+    pub(crate) fn get_or_insert_none(&mut self, key: OutPointKey) -> &mut Option<UtxoEntry> {
+        #[cfg(feature = "std")]
+        {
+            let idx = self.shard_index(&key);
+            match self.shards[idx].entry(UtxoKey(key)) {
+                UtxoKeyMapEntry::Occupied(slot) => slot.into_mut(),
+                UtxoKeyMapEntry::Vacant(slot) => {
+                    self.len = self.len.saturating_add(1);
+                    slot.insert(None)
+                }
+            }
+        }
+        #[cfg(not(feature = "std"))]
+        {
+            self.entries.entry(UtxoKey(key)).or_insert(None)
+        }
+    }
+
+    /// Insert `entry()` only when `key` is currently absent, returning
+    /// `true` if inserted.
+    #[inline]
+    pub(crate) fn insert_if_vacant(
+        &mut self,
+        key: OutPointKey,
+        entry: impl FnOnce() -> Option<UtxoEntry>,
+    ) -> bool {
+        #[cfg(feature = "std")]
+        {
+            let idx = self.shard_index(&key);
+            if let UtxoKeyMapEntry::Vacant(slot) = self.shards[idx].entry(UtxoKey(key)) {
+                self.len = self.len.saturating_add(1);
+                slot.insert(entry());
+                true
+            } else {
+                false
+            }
+        }
+        #[cfg(not(feature = "std"))]
+        {
+            if let alloc::collections::btree_map::Entry::Vacant(slot) =
+                self.entries.entry(UtxoKey(key))
+            {
+                slot.insert(entry());
+                true
+            } else {
+                false
+            }
+        }
+    }
+
+    /// Retain entries matching `keep`, compacting any shard that evicted
+    /// entries under `std` so hashbrown `DELETED` tombstones cannot
+    /// accumulate across flushes into an unneeded table doubling.
+    pub(crate) fn retain_and_compact(
+        &mut self,
+        #[cfg_attr(not(feature = "std"), allow(unused_mut))] mut keep: impl FnMut(
+            &UtxoKey,
+            &mut Option<UtxoEntry>,
+        ) -> bool,
+    ) {
+        #[cfg(feature = "std")]
+        {
+            let mut total_len = 0usize;
+            for shard in self.shards.iter_mut() {
+                let before = shard.len();
+                shard.retain(|k, v| keep(k, v));
+                let after = shard.len();
+                total_len = total_len.saturating_add(after);
+                if after < before {
+                    let mut fresh =
+                        UtxoKeyMap::with_capacity_and_hasher(after, shard.hasher().clone());
+                    fresh.extend(shard.drain());
+                    *shard = fresh;
+                }
+            }
+            self.len = total_len;
+        }
+        #[cfg(not(feature = "std"))]
+        {
+            self.entries.retain(keep);
+        }
+    }
+
+    /// Iterate over all `(UtxoKey, Option<UtxoEntry>)` slots in the cache.
+    pub(crate) fn iter(&self) -> impl Iterator<Item = (&UtxoKey, &Option<UtxoEntry>)> {
+        #[cfg(feature = "std")]
+        {
+            self.shards.iter().flat_map(|shard| shard.iter())
+        }
+        #[cfg(not(feature = "std"))]
+        {
+            self.entries.iter()
+        }
+    }
+
+    /// Iterate over all keys in the cache (tests).
+    #[cfg(test)]
+    pub(crate) fn keys(&self) -> impl Iterator<Item = &UtxoKey> {
+        self.iter().map(|(k, _)| k)
+    }
+
+    /// Total hash-table bucket capacity across all shards (tests).
+    #[cfg(all(test, feature = "std"))]
+    pub(crate) fn total_capacity(&self) -> usize {
+        self.shards.iter().map(|s| s.capacity()).sum()
     }
 }
 
@@ -295,15 +536,16 @@ enum UtxoFlushEnd {
 /// What a processing call files for the block it is processing
 /// (`Chain::accepted_tx_hashes`): the `blocks` mirror's own `Arc` of the
 /// block, its transaction hashes, the hash of its header, when it
-/// arrived with them its counts of signature operations, and the
-/// classification of its transactions.
-type AcceptedHashes = (
-    Arc<MsgBlock>,
-    Arc<BlockTxHashes>,
-    Hash,
-    Option<BlockSigOps>,
-    Arc<BlockTxTypes>,
-);
+/// arrived with them its counts of signature operations, the
+/// classification of its transactions, and any pre-verified script
+/// verdicts attached to that exact block allocation.
+struct AcceptedHashes {
+    block: Arc<MsgBlock>,
+    tx_hashes: Arc<BlockTxHashes>,
+    block_hash: Hash,
+    sig_ops: Option<BlockSigOps>,
+    tx_types: Arc<BlockTxTypes>,
+}
 
 /// A committed filter as the chain's recent window shares it
 /// ([`Chain::filters`]).
@@ -2024,14 +2266,14 @@ impl Chain {
         let disconnected = view.take_disconnected_outs();
         // dcrd reads its cache map directly here, so an explicit spent
         // marker counts as no entry, as its nil does.
-        let cache = &self.utxo_cache.get_mut().0;
-        let mut updates = view.commit(
-            |key| matches!(cache.get(&UtxoKey(*key)), Some(Some(entry)) if !entry.is_spent()),
+        let cache = self.utxo_cache.get_mut();
+        let mut updates = view.commit_unordered(
+            |key| matches!(cache.get(key), Some(Some(entry)) if !entry.is_spent()),
         );
         let mut delta = crate::utxoview::UtxoSetDelta::default();
         for (key, entry) in updates.drain(..) {
             if entry.is_spent() {
-                let spent = self.cache_spend_entry(key);
+                let (spent, slot_state) = self.cache_spend_entry(key);
                 if let Some((spent_amount, _)) = spent {
                     #[allow(
                         clippy::arithmetic_side_effects,
@@ -2043,7 +2285,7 @@ impl Chain {
                     }
                 }
                 if assertions_enabled {
-                    self.assert_spend_committed(best_hash, key, spent);
+                    Self::assert_spend_committed(best_hash, key, spent, slot_state);
                 }
             } else {
                 let amount = entry.amount();
@@ -2056,7 +2298,8 @@ impl Chain {
                     delta.amount += amount;
                 }
                 let backend_may_hold = disconnected.contains(&UtxoKey(key));
-                let replaced = self.cache_add_entry(key, entry, backend_may_hold);
+                let (replaced, final_state_bits) =
+                    self.cache_add_entry(key, entry, backend_may_hold);
                 if let Some(replaced_entry) = &replaced
                     && !replaced_entry.is_spent()
                 {
@@ -2070,7 +2313,7 @@ impl Chain {
                     }
                 }
                 if assertions_enabled {
-                    self.assert_add_committed(best_hash, key, replaced.as_ref());
+                    Self::assert_add_committed(best_hash, key, replaced.as_ref(), final_state_bits);
                 }
             }
         }
@@ -2090,21 +2333,21 @@ impl Chain {
 
     /// Assert the cache state after committing a spent entry (dcrd
     /// `UtxoCache.assertSpendCommitted`, `utxocache.go:554-575`, since
-    /// `fb1f4b70`).
+    /// `fb1f4b70`), using the slot state returned directly from
+    /// [`Self::cache_spend_entry`] without a second map lookup.
     fn assert_spend_committed(
-        &mut self,
         best_hash: Hash,
         key: OutPointKey,
         spent: Option<(i64, bool)>,
+        slot_state: Option<Option<u8>>,
     ) {
         let outpoint = || OutPoint {
             hash: Hash(key.0),
             index: key.1,
             tree: key.2,
         };
-        let slot = self.utxo_cache.get_mut().0.get(&UtxoKey(key));
-        if let Some(Some(cached)) = slot
-            && !cached.is_spent()
+        if let Some(Some(bits)) = slot_state
+            && (bits & crate::utxoentry::UTXO_STATE_SPENT) == 0
         {
             let outpoint = outpoint();
             panic!(
@@ -2114,7 +2357,7 @@ impl Chain {
             );
         }
         if let Some((_, true)) = spent
-            && !matches!(slot, Some(None))
+            && !matches!(slot_state, Some(None))
         {
             let outpoint = outpoint();
             panic!(
@@ -2123,8 +2366,8 @@ impl Chain {
                 outpoint.tree
             );
         }
-        if let Some(Some(cached)) = slot
-            && !cached.is_modified()
+        if let Some(Some(bits)) = slot_state
+            && (bits & crate::utxoentry::UTXO_STATE_MODIFIED) == 0
         {
             let outpoint = outpoint();
             panic!(
@@ -2134,7 +2377,12 @@ impl Chain {
             );
         }
         if let Some((_, false)) = spent
-            && !matches!(slot, Some(Some(cached)) if cached.is_spent() && cached.is_modified())
+            && !matches!(
+                slot_state,
+                Some(Some(bits))
+                    if (bits & crate::utxoentry::UTXO_STATE_SPENT) != 0
+                        && (bits & crate::utxoentry::UTXO_STATE_MODIFIED) != 0
+            )
         {
             let outpoint = outpoint();
             panic!(
@@ -2148,27 +2396,22 @@ impl Chain {
 
     /// Assert the cache state after committing an unspent entry (dcrd
     /// `UtxoCache.assertAddCommitted`, `utxocache.go:599-619`, since
-    /// `fb1f4b70`).
+    /// `fb1f4b70`), using the final state bits returned directly from
+    /// [`Self::cache_add_entry`] without a second map lookup.
     fn assert_add_committed(
-        &mut self,
         best_hash: Hash,
         key: OutPointKey,
         replaced: Option<&UtxoEntry>,
+        final_state_bits: u8,
     ) {
         let outpoint = || OutPoint {
             hash: Hash(key.0),
             index: key.1,
             tree: key.2,
         };
-        let Some(Some(cached)) = self.utxo_cache.get_mut().0.get(&UtxoKey(key)) else {
-            let outpoint = outpoint();
-            panic!(
-                "output {outpoint} (tree {}) from view@{best_hash} is not the modified unspent \
-                 entry in the cache after being committed as unspent",
-                outpoint.tree
-            );
-        };
-        if cached.is_spent() || !cached.is_modified() {
+        if (final_state_bits & crate::utxoentry::UTXO_STATE_SPENT) != 0
+            || (final_state_bits & crate::utxoentry::UTXO_STATE_MODIFIED) == 0
+        {
             let outpoint = outpoint();
             panic!(
                 "output {outpoint} (tree {}) from view@{best_hash} is not the modified unspent \
@@ -2176,24 +2419,24 @@ impl Chain {
                 outpoint.tree
             );
         }
+        let is_fresh = (final_state_bits & crate::utxoentry::UTXO_STATE_FRESH) != 0;
         let want_fresh = replaced.is_none_or(UtxoEntry::is_fresh);
-        if cached.is_fresh() != want_fresh {
+        if is_fresh != want_fresh {
             let outpoint = outpoint();
             panic!(
                 "output {outpoint} (tree {}) from view@{best_hash} has incorrect fresh state \
-                 after being committed (entry {}, want {want_fresh})",
+                 after being committed (entry {is_fresh}, want {want_fresh})",
                 outpoint.tree,
-                cached.is_fresh()
             );
         }
     }
 
     /// Add or update an unspent entry in the cache and return any
-    /// replaced entry (dcrd `UtxoCache.addEntry`,
-    /// `utxocache.go:277-315`): new-to-cache entries are marked fresh
-    /// and updates take the existing entry's freshness, clearing any
-    /// fresh bit the incoming entry carries when the existing one is
-    /// not (`utxocache.go:305-310`).
+    /// replaced entry together with the stored entry's final state bits
+    /// (dcrd `UtxoCache.addEntry`, `utxocache.go:277-315`): new-to-cache
+    /// entries are marked fresh and updates take the existing entry's
+    /// freshness, clearing any fresh bit the incoming entry carries when
+    /// the existing one is not (`utxocache.go:305-310`).
     ///
     /// `backend_may_hold` says that the backend may hold a row for the
     /// output even when the cache has no slot for it, as it may for an
@@ -2204,23 +2447,18 @@ impl Chain {
         key: OutPointKey,
         mut entry: UtxoEntry,
         backend_may_hold: bool,
-    ) -> Option<UtxoEntry> {
+    ) -> (Option<UtxoEntry>, u8) {
         entry.set_state_bits(entry.state_bits() | crate::utxoentry::UTXO_STATE_MODIFIED);
         let entry_size = utxo_entry_size(&entry);
         let mut total = self.utxo_total_entry_size.get();
         let missing_slot_backend =
-            if backend_may_hold && !self.utxo_cache.get_mut().0.contains_key(&UtxoKey(key)) {
+            if backend_may_hold && !self.utxo_cache.get_mut().contains_key(&key) {
                 self.backend_fetch_entry(&key)
             } else {
                 None
             };
-        // One descent of the map for the probe and the store alike.
-        let slot = self
-            .utxo_cache
-            .get_mut()
-            .0
-            .entry(UtxoKey(key))
-            .or_insert(None);
+        // One probe of the map for the lookup and store alike.
+        let slot = self.utxo_cache.get_mut().get_or_insert_none(key);
         let replaced = match slot.take() {
             Some(existing) => {
                 if existing.is_fresh() {
@@ -2241,31 +2479,36 @@ impl Chain {
                 }
             }
         };
+        let final_state_bits = entry.state_bits();
         *slot = Some(entry);
         self.utxo_total_entry_size
             .set(total.saturating_add(entry_size));
-        replaced
+        (replaced, final_state_bits)
     }
 
-    /// Spend an output in the cache and return `(amount, was_fresh)`
-    /// when an existing unspent entry was transitioned to spent (dcrd
-    /// `UtxoCache.spendEntry`, `utxocache.go:328-424`).
-    fn cache_spend_entry(&mut self, key: OutPointKey) -> Option<(i64, bool)> {
+    /// Spend an output in the cache and return `(spent, slot_state)`
+    /// where `spent` is `Some((amount, was_fresh))` when an existing
+    /// unspent entry was transitioned to spent and `slot_state` mirrors
+    /// the resulting cache slot (`None` if absent, `Some(None)` for a
+    /// nil tombstone, `Some(Some(state_bits))` for a stored entry) so
+    /// [`Self::assert_spend_committed`] needs no second map lookup
+    /// (dcrd `UtxoCache.spendEntry`, `utxocache.go:328-424`).
+    fn cache_spend_entry(&mut self, key: OutPointKey) -> (Option<(i64, bool)>, Option<Option<u8>>) {
         // What the cache probe decided; the mutating follow-ups run
         // with the probe's borrow released.
         enum SpendAction {
-            Noop,
-            MarkedSpent(i64),
+            Noop(Option<u8>),
+            MarkedSpent(i64, u8),
             FreshToNil(u64, i64),
             BackendLookup,
         }
-        let action = match self.utxo_cache.get_mut().0.get_mut(&UtxoKey(key)) {
+        let action = match self.utxo_cache.get_mut().get_mut(&key) {
             Some(slot) => match slot {
-                None => SpendAction::Noop,
+                None => SpendAction::Noop(None),
                 // Nothing to update when the cache already holds the
                 // output spent, and it is not a double spend (dcrd
                 // `utxocache.go:340-358`).
-                Some(entry) if entry.is_spent() => SpendAction::Noop,
+                Some(entry) if entry.is_spent() => SpendAction::Noop(Some(entry.state_bits())),
                 Some(entry) => {
                     let amount = entry.amount();
                     if entry.is_fresh() {
@@ -2276,27 +2519,26 @@ impl Chain {
                         *slot = None;
                         SpendAction::FreshToNil(removed_size, amount)
                     } else {
-                        entry.set_state_bits(
-                            entry.state_bits()
-                                | crate::utxoentry::UTXO_STATE_SPENT
-                                | crate::utxoentry::UTXO_STATE_MODIFIED,
-                        );
-                        SpendAction::MarkedSpent(amount)
+                        let bits = entry.state_bits()
+                            | crate::utxoentry::UTXO_STATE_SPENT
+                            | crate::utxoentry::UTXO_STATE_MODIFIED;
+                        entry.set_state_bits(bits);
+                        SpendAction::MarkedSpent(amount, bits)
                     }
                 }
             },
             None => SpendAction::BackendLookup,
         };
         match action {
-            SpendAction::Noop => None,
-            SpendAction::MarkedSpent(amount) => Some((amount, false)),
+            SpendAction::Noop(slot) => (None, Some(slot)),
+            SpendAction::MarkedSpent(amount, bits) => (Some((amount, false)), Some(Some(bits))),
             SpendAction::FreshToNil(removed_size, amount) => {
                 self.utxo_total_entry_size.set(
                     self.utxo_total_entry_size
                         .get()
                         .saturating_sub(removed_size),
                 );
-                Some((amount, true))
+                (Some((amount, true)), Some(None))
             }
             // The output has no cache entry at all: pull it from the
             // backend so the next flush removes its row (a missing
@@ -2314,15 +2556,14 @@ impl Chain {
                             .get()
                             .saturating_add(utxo_entry_size(&entry)),
                     );
-                    entry.set_state_bits(
-                        entry.state_bits()
-                            | crate::utxoentry::UTXO_STATE_SPENT
-                            | crate::utxoentry::UTXO_STATE_MODIFIED,
-                    );
+                    let bits = entry.state_bits()
+                        | crate::utxoentry::UTXO_STATE_SPENT
+                        | crate::utxoentry::UTXO_STATE_MODIFIED;
+                    entry.set_state_bits(bits);
                     self.utxo_cache.get_mut().insert(key, Some(entry));
-                    Some((amount, was_fresh))
+                    (Some((amount, was_fresh)), Some(Some(bits)))
                 } else {
-                    None
+                    (None, None)
                 }
             }
         }
@@ -2650,7 +2891,7 @@ impl Chain {
     /// [`utxo_flush_rows`] inside their flush transaction instead.
     fn utxo_flush_to_memory_backend(&mut self) {
         let mut memory_writes: Vec<(OutPointKey, Option<UtxoEntry>)> = Vec::new();
-        for (key, entry) in self.utxo_cache.get_mut().0.iter() {
+        for (key, entry) in self.utxo_cache.get_mut().iter() {
             let Some(entry) = entry else {
                 continue;
             };
@@ -2683,7 +2924,7 @@ impl Chain {
     /// everything retained has its modified and fresh flags cleared.
     fn utxo_flush_finish(&mut self, eviction_height: u32, last_flush_hash: Hash) {
         let mut total = self.utxo_total_entry_size.get();
-        self.utxo_cache.get_mut().0.retain(|_, entry| {
+        self.utxo_cache.get_mut().retain_and_compact(|_, entry| {
             let evict = match entry {
                 None => true,
                 Some(e) => e.is_spent() || e.block_height() < i64::from(eviction_height),
@@ -3184,16 +3425,14 @@ impl Chain {
         for (&i, entry) in missing.iter().zip(fetched) {
             let op = &outpoints[i];
             let key = (op.hash.0, op.index, op.tree);
-            if let alloc::collections::btree_map::Entry::Vacant(slot) = cache.0.entry(UtxoKey(key))
+            if cache.insert_if_vacant(key, || entry.clone())
+                && let Some(entry) = &entry
             {
-                if let Some(entry) = &entry {
-                    self.utxo_total_entry_size.set(
-                        self.utxo_total_entry_size
-                            .get()
-                            .saturating_add(utxo_entry_size(entry)),
-                    );
-                }
-                slot.insert(entry.clone());
+                self.utxo_total_entry_size.set(
+                    self.utxo_total_entry_size
+                        .get()
+                        .saturating_add(utxo_entry_size(entry)),
+                );
             }
             results[i] = entry;
         }
@@ -5399,13 +5638,13 @@ impl Chain {
         self.accepted_tx_hashes = tx_hashes.map(|tx_hashes| {
             tx_hashes.assert_for(&mirrored);
             let tx_types = Arc::new(BlockTxTypes::compute(&mirrored));
-            (
-                Arc::clone(&mirrored),
-                Arc::clone(tx_hashes),
+            AcceptedHashes {
+                block: Arc::clone(&mirrored),
+                tx_hashes: Arc::clone(tx_hashes),
                 block_hash,
                 sig_ops,
                 tx_types,
-            )
+            }
         });
         #[cfg(test)]
         FILED_TX_HASHES.set(tx_hashes.map_or(core::ptr::null(), Arc::as_ptr));
@@ -6702,10 +6941,10 @@ impl Chain {
     /// hashes), and freshly computed ones for any other block, counted
     /// in [`Chain::tx_hash_recomputes`].
     fn tx_hashes_for(&mut self, block: &Arc<MsgBlock>) -> Arc<BlockTxHashes> {
-        if let Some((accepted, tx_hashes, _, _, _)) = &self.accepted_tx_hashes
-            && Arc::ptr_eq(accepted, block)
+        if let Some(accepted) = &self.accepted_tx_hashes
+            && Arc::ptr_eq(&accepted.block, block)
         {
-            return Arc::clone(tx_hashes);
+            return Arc::clone(&accepted.tx_hashes);
         }
         self.tx_hash_recomputes = self.tx_hash_recomputes.wrapping_add(1);
         Arc::new(BlockTxHashes::compute(block))
@@ -6727,8 +6966,8 @@ impl Chain {
     /// contextual checks classify themselves.
     fn accepted_block_tx_types(&self, block: &Arc<MsgBlock>) -> Option<Arc<BlockTxTypes>> {
         match &self.accepted_tx_hashes {
-            Some((accepted, _, _, _, tx_types)) if Arc::ptr_eq(accepted, block) => {
-                Some(Arc::clone(tx_types))
+            Some(accepted) if Arc::ptr_eq(&accepted.block, block) => {
+                Some(Arc::clone(&accepted.tx_types))
             }
             _ => None,
         }
@@ -6742,9 +6981,7 @@ impl Chain {
     /// its hash is needed.
     fn accepted_block_hash(&self, block: &Arc<MsgBlock>) -> Option<Hash> {
         match &self.accepted_tx_hashes {
-            Some((accepted, _, block_hash, _, _)) if Arc::ptr_eq(accepted, block) => {
-                Some(*block_hash)
-            }
+            Some(accepted) if Arc::ptr_eq(&accepted.block, block) => Some(accepted.block_hash),
             _ => None,
         }
     }
@@ -6757,7 +6994,7 @@ impl Chain {
     /// contextual checks then count it themselves.
     fn accepted_block_sig_ops(&self, block: &Arc<MsgBlock>) -> Option<BlockSigOps> {
         match &self.accepted_tx_hashes {
-            Some((accepted, _, _, sig_ops, _)) if Arc::ptr_eq(accepted, block) => *sig_ops,
+            Some(accepted) if Arc::ptr_eq(&accepted.block, block) => accepted.sig_ops,
             _ => None,
         }
     }
@@ -9359,19 +9596,45 @@ fn chain_db_to_db_error(err: crate::chaindb::ChainDbError) -> dcroxide_database:
 /// and the entry itself otherwise, whose serialization ignores the
 /// cache state bits.
 fn utxo_flush_rows(cache: &UtxoCacheMap) -> impl Iterator<Item = (OutPoint, Option<&UtxoEntry>)> {
-    cache.0.iter().filter_map(|(key, entry)| {
-        let entry = entry.as_ref()?;
-        if !entry.is_modified() {
-            return None;
-        }
-        let (hash, index, tree) = key.0;
-        let outpoint = OutPoint {
-            hash: Hash(hash),
-            index,
-            tree,
-        };
-        Some((outpoint, (!entry.is_spent()).then_some(entry)))
-    })
+    #[cfg(feature = "std")]
+    {
+        let mut rows: Vec<(UtxoKey, Option<&UtxoEntry>)> = cache
+            .iter()
+            .filter_map(|(key, entry)| {
+                let entry = entry.as_ref()?;
+                if !entry.is_modified() {
+                    return None;
+                }
+                Some((*key, (!entry.is_spent()).then_some(entry)))
+            })
+            .collect();
+        rows.sort_unstable_by_key(|(a, _)| *a);
+        rows.into_iter().map(|(key, entry)| {
+            let (hash, index, tree) = key.0;
+            let outpoint = OutPoint {
+                hash: Hash(hash),
+                index,
+                tree,
+            };
+            (outpoint, entry)
+        })
+    }
+    #[cfg(not(feature = "std"))]
+    {
+        cache.iter().filter_map(|(key, entry)| {
+            let entry = entry.as_ref()?;
+            if !entry.is_modified() {
+                return None;
+            }
+            let (hash, index, tree) = key.0;
+            let outpoint = OutPoint {
+                hash: Hash(hash),
+                index,
+                tree,
+            };
+            Some((outpoint, (!entry.is_spent()).then_some(entry)))
+        })
+    }
 }
 
 /// Convert a stake rule error from the ticket state machine into a
@@ -10994,10 +11257,9 @@ mod tests {
             chain
                 .utxo_cache
                 .borrow()
-                .0
                 .iter()
                 .map(|(key, entry)| (key.0, entry.clone()))
-                .collect::<Vec<_>>(),
+                .collect::<BTreeMap<_, _>>(),
             chain.utxo_backend.clone(),
             chain.utxo_total_entry_size.get(),
             chain.utxo_cache_hits.get(),
@@ -11065,12 +11327,13 @@ mod tests {
             tally[1] += stayed;
             tally[2] += in_view - applied - stayed;
 
-            // The cache is walked in the order of the outpoint tuple.
-            let cached: Vec<OutPointKey> =
-                chain.utxo_cache.borrow().0.keys().map(|k| k.0).collect();
+            // Flush rows are emitted in outpoint key order.
+            let flushed: Vec<OutPointKey> = utxo_flush_rows(&chain.utxo_cache.borrow())
+                .map(|(op, _)| (op.hash.0, op.index, op.tree))
+                .collect();
             assert!(
-                cached.windows(2).all(|pair| pair[0] < pair[1]),
-                "seed {seed}: the cache is not in outpoint key order"
+                flushed.windows(2).all(|pair| pair[0] < pair[1]),
+                "seed {seed}: flush rows are not in outpoint key order"
             );
 
             let tip = hash_of(seed as u8);
@@ -11634,13 +11897,13 @@ mod tests {
         let hash_a = a.header.block_hash();
         let counts_a = BlockSigOps::compute(&a);
         let types_a = Arc::new(BlockTxTypes::compute(&a));
-        chain.accepted_tx_hashes = Some((
-            Arc::clone(&arc_a),
-            Arc::clone(&filed),
-            hash_a,
-            Some(counts_a),
-            Arc::clone(&types_a),
-        ));
+        chain.accepted_tx_hashes = Some(AcceptedHashes {
+            block: Arc::clone(&arc_a),
+            tx_hashes: Arc::clone(&filed),
+            block_hash: hash_a,
+            sig_ops: Some(counts_a),
+            tx_types: Arc::clone(&types_a),
+        });
 
         // The very allocation: the filed hashes, and nothing is hashed.
         let got = chain.tx_hashes_for(&arc_a);
@@ -11733,13 +11996,13 @@ mod tests {
 
         // Hashes filed for a block that arrived without counts hand out
         // none, for that very allocation too.
-        chain.accepted_tx_hashes = Some((
-            Arc::clone(&arc_a),
-            Arc::clone(&filed),
-            hash_a,
-            None,
-            Arc::clone(&types_a),
-        ));
+        chain.accepted_tx_hashes = Some(AcceptedHashes {
+            block: Arc::clone(&arc_a),
+            tx_hashes: Arc::clone(&filed),
+            block_hash: hash_a,
+            sig_ops: None,
+            tx_types: Arc::clone(&types_a),
+        });
         assert_eq!(chain.accepted_block_hash(&arc_a), Some(hash_a));
         assert_eq!(chain.accepted_block_sig_ops(&arc_a), None);
 
@@ -12056,7 +12319,7 @@ mod tests {
             .iter()
             .filter(|key| chain.utxo_cache.borrow().get(key).is_none())
             .count();
-        keys.extend(chain.utxo_cache.borrow().0.keys().map(|key| key.0));
+        keys.extend(chain.utxo_cache.borrow().keys().map(|key| key.0));
         let mut outpoints: Vec<OutPoint> = keys
             .iter()
             .map(|&(hash, index, tree)| OutPoint {
@@ -12199,7 +12462,8 @@ mod tests {
             let needs = match *name {
                 "needed" => most(1),
                 "stxos" => most(2),
-                "spent_regular_outs" => most(3),
+                // `spent_regular_outs` is now only filled when a block
+                // disapproves its parent or has a same-block regular spend.
                 _ => continue,
             };
             assert!(needs > 100, "{name}: the largest block needs {needs}");
@@ -15376,5 +15640,77 @@ mod tests {
             !chain.header_commitments.contains_key(&side_hash.0),
             "stale side-chain header_commitments was not swept when body was absent from blocks"
         );
+    }
+
+    #[test]
+    fn sharded_utxo_cache_map_tracks_len_and_compacts_after_eviction() {
+        let mut map = UtxoCacheMap::default();
+        assert!(map.is_empty());
+        assert_eq!(map.len(), 0);
+
+        let make_key = |i: u32| -> OutPointKey {
+            let mut h = [0u8; 32];
+            h[..4].copy_from_slice(&i.to_le_bytes());
+            h[8..12].copy_from_slice(&(i.wrapping_mul(0x9e37_79b9)).to_le_bytes());
+            (h, i % 7, (i % 2) as i8)
+        };
+        let make_entry = |h: u32| {
+            UtxoEntry::new(
+                1000,
+                vec![0x76, 0xa9],
+                h,
+                0,
+                0,
+                false,
+                false,
+                dcroxide_stake::TxType::Regular,
+                None,
+            )
+        };
+
+        for i in 0u32..4000 {
+            let k = make_key(i);
+            assert!(map.insert(k, Some(make_entry(i))).is_none());
+        }
+        assert_eq!(map.len(), 4000);
+
+        // Updating existing keys must not increment len.
+        for i in 0u32..500 {
+            let k = make_key(i);
+            assert!(map.insert(k, Some(make_entry(i + 10_000))).is_some());
+            assert!(!map.insert_if_vacant(k, || None));
+            let slot = map.get_or_insert_none(k);
+            assert!(slot.is_some());
+        }
+        assert_eq!(map.len(), 4000);
+
+        // `get_or_insert_none` and `insert_if_vacant` on fresh keys increment len.
+        let fresh1 = make_key(99_001);
+        assert!(map.get_or_insert_none(fresh1).is_none());
+        let fresh2 = make_key(99_002);
+        assert!(map.insert_if_vacant(fresh2, || Some(make_entry(99_002))));
+        assert_eq!(map.len(), 4002);
+
+        #[cfg(feature = "std")]
+        let cap_before = map.total_capacity();
+
+        // Evict all but 200 entries and verify compaction + exact remaining set.
+        map.retain_and_compact(|_, entry| match entry {
+            None => false,
+            Some(e) => e.block_height() >= 3800 && e.block_height() < 4000,
+        });
+        assert_eq!(map.len(), 200);
+        assert_eq!(map.iter().count(), 200);
+        for i in 3800u32..4000 {
+            assert!(map.contains_key(&make_key(i)), "missing retained key {i}");
+        }
+        #[cfg(feature = "std")]
+        {
+            let cap_after = map.total_capacity();
+            assert!(
+                cap_after < cap_before,
+                "expected compaction after 95% eviction: before={cap_before} after={cap_after}"
+            );
+        }
     }
 }

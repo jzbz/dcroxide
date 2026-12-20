@@ -35,8 +35,8 @@ use crate::chainio::{
 };
 use crate::utxoentry::UtxoEntry;
 use crate::utxoio::{
-    UtxoSetState, deserialize_utxo_entry, deserialize_utxo_set_state, outpoint_key,
-    serialize_utxo_entry, serialize_utxo_set_state,
+    UtxoSetState, deserialize_utxo_entry, deserialize_utxo_set_state, serialize_utxo_entry,
+    serialize_utxo_set_state,
 };
 
 /// The current chain database version: dcrd's `currentDatabaseVersion`
@@ -551,17 +551,18 @@ pub fn db_put_utxos<'a>(
     let bucket = meta
         .bucket(UTXO_SET_BUCKET_NAME)
         .ok_or_else(|| ChainDbError::Corrupt("missing utxo set bucket".into()))?;
+    let mut key_buf = [0u8; crate::utxoio::MAX_OUTPOINT_KEY_LEN];
     for (outpoint, entry) in rows {
-        let key = outpoint_key(&outpoint);
+        let key = crate::utxoio::outpoint_key_into(&outpoint, &mut key_buf);
         match entry {
             None => {
-                bucket.delete(&key)?;
+                bucket.delete(key)?;
             }
             Some(entry) => {
                 let serialized = serialize_utxo_entry(entry).ok_or_else(|| {
                     ChainDbError::Corrupt("serializing a spent utxo entry".into())
                 })?;
-                bucket.put_owned(&key, serialized)?;
+                bucket.put_owned(key, serialized)?;
             }
         }
     }
@@ -583,8 +584,9 @@ pub fn db_fetch_utxo_entry(
     let bucket = meta
         .bucket(UTXO_SET_BUCKET_NAME)
         .ok_or_else(|| ChainDbError::Corrupt("missing utxo set bucket".into()))?;
-    let key = outpoint_key(outpoint);
-    let Some(serialized) = bucket.try_get(&key)? else {
+    let mut key_buf = [0u8; crate::utxoio::MAX_OUTPOINT_KEY_LEN];
+    let key = crate::utxoio::outpoint_key_into(outpoint, &mut key_buf);
+    let Some(serialized) = bucket.try_get(key)? else {
         return Ok(None);
     };
     if serialized.is_empty() {
@@ -611,9 +613,10 @@ pub fn db_fetch_utxo_entries(
         .bucket(UTXO_SET_BUCKET_NAME)
         .ok_or_else(|| ChainDbError::Corrupt("missing utxo set bucket".into()))?;
     let mut entries = Vec::with_capacity(outpoints.len());
+    let mut key_buf = [0u8; crate::utxoio::MAX_OUTPOINT_KEY_LEN];
     for outpoint in outpoints {
-        let key = outpoint_key(outpoint);
-        let Some(serialized) = bucket.try_get(&key)? else {
+        let key = crate::utxoio::outpoint_key_into(outpoint, &mut key_buf);
+        let Some(serialized) = bucket.try_get(key)? else {
             entries.push(None);
             continue;
         };

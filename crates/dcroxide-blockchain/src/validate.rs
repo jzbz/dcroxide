@@ -850,6 +850,19 @@ pub(crate) fn check_block_data_sanity_by(
         tree: i8,
         index: u32,
     }
+    #[cfg(feature = "std")]
+    let mut block_txns: std::collections::HashMap<
+        [u8; 32],
+        TxLoc,
+        crate::utxoview::UtxoKeyBuildHasher,
+    > = std::collections::HashMap::with_capacity_and_hasher(
+        block
+            .transactions
+            .len()
+            .saturating_add(block.stransactions.len()),
+        crate::utxoview::UtxoKeyBuildHasher::default(),
+    );
+    #[cfg(not(feature = "std"))]
     let mut block_txns: alloc::collections::BTreeMap<[u8; 32], TxLoc> =
         alloc::collections::BTreeMap::new();
 
@@ -6476,6 +6489,12 @@ std::thread_local! {
     pub(crate) static POOLED_BATCH_OWNERS: core::cell::Cell<PooledBatchOwners> = const {
         core::cell::Cell::new((core::ptr::null(), core::ptr::null(), core::ptr::null()))
     };
+
+    /// How many block script items this thread skipped because their
+    /// exact `(block, tx_hashes, tree, tx_idx, tx_in_idx, pk_script)`
+    /// verdict was already established by [`crate::preverify::Preverifier`].
+    pub(crate) static PREVERIFIED_SCRIPTS_SKIPPED: core::cell::Cell<u64> =
+        const { core::cell::Cell::new(0) };
 }
 
 /// What [`POOLED_BATCH_OWNERS`] holds.
@@ -6490,6 +6509,7 @@ pub(crate) type PooledBatchOwners = (
 /// every input that is not coinbase-style, of every transaction but the
 /// revocations the automatic revocations agenda exempts.  Given the
 /// block's transaction hashes, each item carries its transaction's.
+#[cfg(test)]
 fn block_script_items<'a>(
     block: &'a MsgBlock,
     tx_hashes: Option<&'a crate::blockhashes::BlockTxHashes>,
@@ -6497,22 +6517,58 @@ fn block_script_items<'a>(
     tx_tree_regular: bool,
     is_auto_revocations_enabled: bool,
 ) -> Result<Vec<ValidateItem<'a>>, RuleError> {
+    block_script_items_with_preverified(
+        block,
+        tx_hashes,
+        view,
+        tx_tree_regular,
+        is_auto_revocations_enabled,
+        #[cfg(any(test, feature = "std"))]
+        dcroxide_txscript::ScriptFlags(0),
+        #[cfg(any(test, feature = "std"))]
+        None,
+    )
+}
+
+fn block_script_items_with_preverified<'a>(
+    block: &'a MsgBlock,
+    tx_hashes: Option<&'a crate::blockhashes::BlockTxHashes>,
+    view: &'a crate::utxoview::UtxoView,
+    tx_tree_regular: bool,
+    is_auto_revocations_enabled: bool,
+    #[cfg(any(test, feature = "std"))] script_flags: dcroxide_txscript::ScriptFlags,
+    #[cfg(any(test, feature = "std"))] mut preverified: Option<
+        crate::preverify::PreverifiedCursor<'_>,
+    >,
+) -> Result<Vec<ValidateItem<'a>>, RuleError> {
     // The tree's transactions and their hashes are chosen together, and
     // a hash is read by its transaction's own position in the tree
     // (never by walking the two lists side by side, which would stop at
     // the shorter one and leave transactions unchecked).
     let (txs, hashes) = block_tree(block, tx_hashes, tx_tree_regular);
-    // Room for an item of every input that is not coinbase-style, so
-    // the list is not copied as it grows: every item collected below,
-    // and more only by the inputs of a revocation that is skipped.
-    // dcrd makes room for every input of the tree
-    // (scriptval.go:230-243), the coinbase-style ones included.
-    let room = txs
-        .iter()
-        .flat_map(|tx| &tx.tx_in)
-        .filter(|tx_in| tx_in.previous_out_point.index != u32::MAX)
-        .count();
-    let mut items = Vec::with_capacity(room);
+    // When pre-verified verdicts are attached, almost all P2PKH inputs
+    // are skipped without entering `items`, so avoid allocating a full
+    // buffer up front when none may be needed.
+    #[cfg(any(test, feature = "std"))]
+    let mut items = if preverified.is_some() {
+        Vec::new()
+    } else {
+        let room = txs
+            .iter()
+            .flat_map(|tx| &tx.tx_in)
+            .filter(|tx_in| tx_in.previous_out_point.index != u32::MAX)
+            .count();
+        Vec::with_capacity(room)
+    };
+    #[cfg(not(any(test, feature = "std")))]
+    let mut items = {
+        let room = txs
+            .iter()
+            .flat_map(|tx| &tx.tx_in)
+            .filter(|tx_in| tx_in.previous_out_point.index != u32::MAX)
+            .count();
+        Vec::with_capacity(room)
+    };
     for (tx_idx, tx) in txs.iter().enumerate() {
         let tx_hash = hashes.map(|hashes| &hashes[tx_idx]);
         // Skip version 2+ revocations under the automatic revocations
@@ -6540,14 +6596,29 @@ fn block_script_items<'a>(
                     ),
                 ));
             };
-            items.push(ValidateItem {
+            let item = ValidateItem {
                 tx,
                 tx_hash,
                 tx_idx,
                 tx_in_idx,
                 pk_script: entry.pk_script(),
                 script_version: entry.script_version(),
-            });
+            };
+            #[cfg(any(test, feature = "std"))]
+            if let Some(cursor) = preverified.as_mut()
+                && cursor.is_verified(tx_idx, tx_in_idx, item.script_version, item.pk_script)
+            {
+                // Under debug assertions, re-verify from scratch (without
+                // the sig cache) to confirm full agreement with Engine.
+                debug_assert!(
+                    validate_item(&item, script_flags, None).is_ok(),
+                    "pre-verified script verdict disagreed with full Engine execution"
+                );
+                #[cfg(test)]
+                PREVERIFIED_SCRIPTS_SKIPPED.set(PREVERIFIED_SCRIPTS_SKIPPED.get().wrapping_add(1));
+                continue;
+            }
+            items.push(item);
         }
     }
     Ok(items)
@@ -6565,12 +6636,33 @@ fn check_block_scripts_inner(
     runner: ScriptRunner<'_>,
     is_auto_revocations_enabled: bool,
 ) -> Result<(), RuleError> {
-    let items = block_script_items(
+    #[cfg(any(test, feature = "std"))]
+    let preverified_cursor = match runner {
+        ScriptRunner::Pooled {
+            block: shared_block,
+            tx_hashes: shared_hashes,
+            ..
+        } if script_flags == crate::preverify::FLAGS
+            && core::ptr::eq(Arc::as_ptr(shared_block), block)
+            && tx_hashes.is_some_and(|h| core::ptr::eq(Arc::as_ptr(shared_hashes), h)) =>
+        {
+            shared_hashes
+                .preverified()
+                .filter(|pv| pv.matches_alloc(shared_block, shared_hashes))
+                .map(|pv| pv.cursor(tx_tree_regular))
+        }
+        _ => None,
+    };
+    let items = block_script_items_with_preverified(
         block,
         tx_hashes,
         view,
         tx_tree_regular,
         is_auto_revocations_enabled,
+        #[cfg(any(test, feature = "std"))]
+        script_flags,
+        #[cfg(any(test, feature = "std"))]
+        preverified_cursor,
     )?;
     #[cfg(test)]
     {
@@ -6588,6 +6680,9 @@ fn check_block_scripts_inner(
             BLOCK_SCRIPT_ROUTES.set((pooled_runner.wrapping_add(1), to_pool));
         }
     }
+    if items.is_empty() {
+        return Ok(());
+    }
 
     // The script pool takes the tree when the runner offers it, the
     // tree has enough items for helpers to pay, the machine has more
@@ -6604,6 +6699,7 @@ fn check_block_scripts_inner(
         block: shared_block,
         tx_hashes: shared_hashes,
         sig_cache,
+        ..
     } = runner
         && items.len() >= crate::scriptpool::MIN_POOLED_ITEMS
     {

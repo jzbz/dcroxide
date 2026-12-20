@@ -369,6 +369,37 @@ impl crate::stakever::VersionChainView for NodeBranchView<'_> {
         }
     }
 
+    fn is_majority_block_version(
+        &self,
+        start_height: i64,
+        min_ver: i32,
+        num_to_check: u64,
+        num_required: u64,
+    ) -> Option<bool> {
+        let mut num_found: u64 = 0;
+        let mut i: u64 = 0;
+        let mut id = self.node_id(start_height);
+        #[allow(
+            clippy::arithmetic_side_effects,
+            reason = "i < num_to_check and num_found <= i at every iteration"
+        )]
+        while let Some(cur) = id {
+            if !(i < num_to_check
+                && num_found < num_required
+                && num_found + (num_to_check - i) >= num_required)
+            {
+                break;
+            }
+            let n = self.store.node(cur);
+            if n.block_version >= min_ver {
+                num_found += 1;
+            }
+            i += 1;
+            id = n.parent;
+        }
+        Some(num_found >= num_required)
+    }
+
     fn cache_hash(&self, height: i64) -> Option<[u8; 32]> {
         Some(self.store.node(self.node_id(height)?).hash.0)
     }
@@ -1015,5 +1046,63 @@ mod tests {
             tip: misplaced,
         }
         .active_anchor_cached("agenda", 1);
+    }
+
+    #[test]
+    fn node_branch_view_is_majority_block_version_matches_generic_walk() {
+        use crate::stakever::{VersionChainView, is_majority_version};
+
+        struct GenericOnlyView<'a>(NodeBranchView<'a>);
+        impl VersionChainView for GenericOnlyView<'_> {
+            fn node(&self, height: i64) -> Option<crate::stakever::VersionNode> {
+                self.0.node(height)
+            }
+            fn walk_back(
+                &self,
+                start_height: i64,
+                f: &mut dyn FnMut(&crate::stakever::VersionNode) -> bool,
+            ) {
+                self.0.walk_back(start_height, f);
+            }
+        }
+
+        let mut store = NodeStore::new();
+        let mut prev = None;
+        // Build 32 blocks with alternating / ramping block versions.
+        for h in 0u32..32 {
+            let mut hdr = BlockHeader::from_bytes(&[0u8; 180]).expect("zero header").0;
+            hdr.height = h;
+            hdr.version = if h < 10 {
+                1
+            } else if h % 3 == 0 {
+                4
+            } else {
+                5
+            };
+            if let Some(p) = prev {
+                hdr.prev_block = store.node(p).hash;
+            }
+            prev = Some(store.new_node(&hdr, prev));
+        }
+        let tip = prev.expect("tip");
+
+        let fast = NodeBranchView { store: &store, tip };
+        let generic = GenericOnlyView(NodeBranchView { store: &store, tip });
+
+        for window in [0u64, 1, 5, 10, 20, 50] {
+            let mut params = dcroxide_chaincfg::regnet_params();
+            params.block_upgrade_num_to_check = window;
+            for start in -1i64..=31 {
+                for min_ver in [1i32, 4, 5, 6] {
+                    for req in [0u64, 1, 3, 7, 10, 15, 25] {
+                        assert_eq!(
+                            is_majority_version(&fast, min_ver, Some(start), req, &params),
+                            is_majority_version(&generic, min_ver, Some(start), req, &params),
+                            "mismatch at start={start} min_ver={min_ver} req={req} window={window}"
+                        );
+                    }
+                }
+            }
+        }
     }
 }

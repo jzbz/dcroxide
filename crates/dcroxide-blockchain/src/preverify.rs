@@ -69,10 +69,10 @@
 //! calling thread are here ([`preverify_input`], [`preverify_block`]).
 
 #[cfg(any(test, feature = "std"))]
-use alloc::sync::Arc;
+use alloc::sync::{Arc, Weak};
 use alloc::vec::Vec;
 #[cfg(any(test, feature = "std"))]
-use core::sync::atomic::{AtomicBool, AtomicI64, AtomicU64, AtomicUsize, Ordering};
+use core::sync::atomic::{AtomicBool, AtomicI64, AtomicU8, AtomicU64, AtomicUsize, Ordering};
 
 use dcroxide_chainhash::Hash;
 use dcroxide_txscript::{
@@ -89,8 +89,10 @@ use crate::scriptpool::{LaneHandle, LaneJob, Pool, Refusal};
 
 /// The flags the guessed scripts run under: those of a block connected
 /// with every agenda active (`validate::consensus_script_verify_flags`).
-/// They decide only how far a run gets, never what it adds to the cache.
-const FLAGS: ScriptFlags = ScriptFlags(
+/// Connect-time script checks only reuse a pre-verified verdict when the
+/// block's active consensus flags equal `FLAGS` and the output script
+/// version is 0.
+pub(crate) const FLAGS: ScriptFlags = ScriptFlags(
     ScriptFlags::VERIFY_CLEAN_STACK.0
         | ScriptFlags::VERIFY_CHECK_LOCK_TIME_VERIFY.0
         | ScriptFlags::VERIFY_CHECK_SEQUENCE_VERIFY.0
@@ -179,6 +181,32 @@ fn guessed_tag(spender: &MsgTx, prev: &OutPoint, stake_tree: bool) -> Option<Opt
 
 /// Run input `tx_in_idx` of `tx` against the script guessed for it,
 /// under `tag`, with the cache and the transaction's hash attached.
+/// `None` when the input has no guess; `Some(Some(guess))` when the
+/// guessed script verified; `Some(None)` when the guess failed.
+fn check_input_guess(
+    tx: &MsgTx,
+    tx_in_idx: usize,
+    tx_hash: &Hash,
+    tag: Option<u8>,
+    sig_cache: &SigCache,
+) -> Option<Option<Guess>> {
+    let tx_in = tx.tx_in.get(tx_in_idx)?;
+    let (_, key) = sig_and_key(&tx_in.signature_script)?;
+    let guess = Guess::new(tag, key);
+    let Ok(mut engine) = Engine::new(guess.script(), tx, tx_in_idx, FLAGS, 0) else {
+        return Some(None);
+    };
+    engine.set_sig_cache(sig_cache);
+    engine.set_tx_hash(tx_hash);
+    if engine.execute().is_ok() {
+        Some(Some(guess))
+    } else {
+        Some(None)
+    }
+}
+
+/// Run input `tx_in_idx` of `tx` against the script guessed for it,
+/// under `tag`, with the cache and the transaction's hash attached.
 /// `None` when the input has no guess, and otherwise whether the run
 /// succeeded.
 fn check_input(
@@ -188,15 +216,7 @@ fn check_input(
     tag: Option<u8>,
     sig_cache: &SigCache,
 ) -> Option<bool> {
-    let tx_in = tx.tx_in.get(tx_in_idx)?;
-    let (_, key) = sig_and_key(&tx_in.signature_script)?;
-    let guess = Guess::new(tag, key);
-    let Ok(mut engine) = Engine::new(guess.script(), tx, tx_in_idx, FLAGS, 0) else {
-        return Some(false);
-    };
-    engine.set_sig_cache(sig_cache);
-    engine.set_tx_hash(tx_hash);
-    Some(engine.execute().is_ok())
+    check_input_guess(tx, tx_in_idx, tx_hash, tag, sig_cache).map(|res| res.is_some())
 }
 
 /// Pre-verify input `tx_in_idx` of `tx`, a transaction of the stake tree
@@ -260,13 +280,13 @@ fn candidates(block: &MsgBlock) -> Vec<Candidate> {
 }
 
 /// Check a candidate of `block`, whose transaction hashes `tx_hashes`
-/// are.  Whether the run succeeded.
-fn check_candidate(
+/// are, returning the verified [`Guess`] on success.
+fn check_candidate_guess(
     block: &MsgBlock,
     tx_hashes: &BlockTxHashes,
     candidate: &Candidate,
     sig_cache: &SigCache,
-) -> bool {
+) -> Option<Guess> {
     let (txs, hashes) = if candidate.stake {
         (&block.stransactions, tx_hashes.stake())
     } else {
@@ -274,15 +294,27 @@ fn check_candidate(
     };
     let tx_idx = candidate.tx_idx as usize;
     let (Some(tx), Some(tx_hash)) = (txs.get(tx_idx), hashes.get(tx_idx)) else {
-        return false;
+        return None;
     };
-    check_input(
+    check_input_guess(
         tx,
         candidate.tx_in_idx as usize,
         tx_hash,
         candidate.tag,
         sig_cache,
-    ) == Some(true)
+    )
+    .flatten()
+}
+
+/// Check a candidate of `block`, whose transaction hashes `tx_hashes`
+/// are.  Whether the run succeeded.
+fn check_candidate(
+    block: &MsgBlock,
+    tx_hashes: &BlockTxHashes,
+    candidate: &Candidate,
+    sig_cache: &SigCache,
+) -> bool {
+    check_candidate_guess(block, tx_hashes, candidate, sig_cache).is_some()
 }
 
 /// What pre-verifying some inputs on the calling thread came to.
@@ -345,14 +377,221 @@ pub struct PreverifyCounts {
     pub cut_short: u64,
 }
 
+/// Lock-free verified guess slot for one candidate input.
+///
+/// Each candidate index is claimed by at most one script-pool helper via
+/// `BlockJob::next`.  On a successful full `Engine::execute()` under
+/// [`FLAGS`] and script version 0, the helper stores the 20-byte pubkey
+/// hash and optional stake opcode tag into `w0`/`w1`/`w2` (relaxed) and
+/// then publishes `verified = 1` with `Release` ordering.  The connect
+/// thread reads `verified` with `Acquire` ordering before checking `w0`,
+/// `w1`, `w2` against the UTXO's actual `pk_script`.
+#[cfg(any(test, feature = "std"))]
+#[derive(Default)]
+struct VerifiedSlot {
+    w0: AtomicU64,
+    w1: AtomicU64,
+    w2: AtomicU64,
+    verified: AtomicU8,
+}
+
+#[cfg(any(test, feature = "std"))]
+impl VerifiedSlot {
+    fn store_guess(&self, guess: &Guess) {
+        let h = &guess.bytes[4..24];
+        let w0 = u64::from_le_bytes([h[0], h[1], h[2], h[3], h[4], h[5], h[6], h[7]]);
+        let w1 = u64::from_le_bytes([h[8], h[9], h[10], h[11], h[12], h[13], h[14], h[15]]);
+        let h2 = u64::from(u32::from_le_bytes([h[16], h[17], h[18], h[19]]));
+        let w2 = h2 | (u64::from(guess.bytes[0]) << 32) | (u64::from(u8::from(guess.tagged)) << 40);
+        self.w0.store(w0, Ordering::Relaxed);
+        self.w1.store(w1, Ordering::Relaxed);
+        self.w2.store(w2, Ordering::Relaxed);
+        self.verified.store(1, Ordering::Release);
+    }
+
+    /// Whether this candidate was verified in full against a guessed script
+    /// byte-for-byte identical to `pk_script`.
+    #[inline]
+    fn matches_script(&self, pk_script: &[u8]) -> bool {
+        if self.verified.load(Ordering::Acquire) == 0 {
+            return false;
+        }
+        let w2 = self.w2.load(Ordering::Relaxed);
+        let tagged = ((w2 >> 40) & 1) != 0;
+        let tag = ((w2 >> 32) & 0xff) as u8;
+        let body = if tagged {
+            if pk_script.len() != P2PKH_LEN + 1 || pk_script[0] != tag {
+                return false;
+            }
+            &pk_script[1..]
+        } else {
+            if pk_script.len() != P2PKH_LEN {
+                return false;
+            }
+            pk_script
+        };
+        if body[0] != OP_DUP
+            || body[1] != OP_HASH160
+            || body[2] != OP_DATA_20
+            || body[23] != OP_EQUALVERIFY
+            || body[24] != OP_CHECKSIG
+        {
+            return false;
+        }
+        let w0 = self.w0.load(Ordering::Relaxed);
+        let w1 = self.w1.load(Ordering::Relaxed);
+        let p0 = u64::from_le_bytes([
+            body[3], body[4], body[5], body[6], body[7], body[8], body[9], body[10],
+        ]);
+        let p1 = u64::from_le_bytes([
+            body[11], body[12], body[13], body[14], body[15], body[16], body[17], body[18],
+        ]);
+        let p2 = u32::from_le_bytes([body[19], body[20], body[21], body[22]]);
+        p0 == w0 && p1 == w1 && p2 == (w2 as u32)
+    }
+}
+
+/// Pre-verified script verdicts for one specific `(Arc<MsgBlock>,
+/// Arc<BlockTxHashes>)` allocation pair.
+///
+/// Follows the allocation-identity pairing rule of [`crate::blockhashes`]:
+/// holds `Weak` handles so attaching this table to `BlockTxHashes` creates
+/// no `Arc` reference cycle, while keeping both control blocks pinned so
+/// neither address can be reused while this table exists.  Connect-time
+/// script validation only consults this table when both allocation pointers
+/// match live handles, `script_flags == FLAGS`, `script_version == 0`,
+/// and the spent UTXO's `pk_script` matches the exact guessed script that
+/// passed `Engine::execute()`.
+#[cfg(any(test, feature = "std"))]
+pub(crate) struct PreverifiedBlock {
+    block: Weak<MsgBlock>,
+    tx_hashes: Weak<BlockTxHashes>,
+    /// Index in `candidates`/`slots` where regular-tree candidates begin
+    /// (`0..stake_split` are stake tree, `stake_split..` are regular tree).
+    stake_split: usize,
+    candidates: Vec<Candidate>,
+    slots: Vec<VerifiedSlot>,
+}
+
+#[cfg(any(test, feature = "std"))]
+impl core::fmt::Debug for PreverifiedBlock {
+    fn fmt(&self, f: &mut core::fmt::Formatter<'_>) -> core::fmt::Result {
+        f.debug_struct("PreverifiedBlock")
+            .field("candidates", &self.candidates.len())
+            .field("stake_split", &self.stake_split)
+            .finish()
+    }
+}
+
+#[cfg(any(test, feature = "std"))]
+impl PreverifiedBlock {
+    fn new(
+        block: &Arc<MsgBlock>,
+        tx_hashes: &Arc<BlockTxHashes>,
+        candidates: Vec<Candidate>,
+    ) -> Self {
+        let stake_split = candidates.partition_point(|c| c.stake);
+        let slots = (0..candidates.len())
+            .map(|_| VerifiedSlot::default())
+            .collect();
+        Self {
+            block: Arc::downgrade(block),
+            tx_hashes: Arc::downgrade(tx_hashes),
+            stake_split,
+            candidates,
+            slots,
+        }
+    }
+
+    /// Whether this verdict table belongs to the exact block and transaction
+    /// hash allocations being validated (pointer identity, never hash
+    /// equality).
+    #[inline]
+    pub(crate) fn matches_alloc(&self, block: &MsgBlock, tx_hashes: &BlockTxHashes) -> bool {
+        self.block.strong_count() > 0
+            && core::ptr::eq(self.block.as_ptr(), block)
+            && self.tx_hashes.strong_count() > 0
+            && core::ptr::eq(self.tx_hashes.as_ptr(), tx_hashes)
+    }
+
+    /// Linear cursor over the candidates of one transaction tree in strictly
+    /// ascending `(tx_idx, tx_in_idx)` order.
+    #[inline]
+    pub(crate) fn cursor(&self, tx_tree_regular: bool) -> PreverifiedCursor<'_> {
+        let (candidates, slots) = if tx_tree_regular {
+            (
+                &self.candidates[self.stake_split..],
+                &self.slots[self.stake_split..],
+            )
+        } else {
+            (
+                &self.candidates[..self.stake_split],
+                &self.slots[..self.stake_split],
+            )
+        };
+        PreverifiedCursor {
+            candidates,
+            slots,
+            pos: 0,
+        }
+    }
+}
+
+/// Monotonic O(1)-amortized lookup cursor over one tree's pre-verified
+/// candidates.
+#[cfg(any(test, feature = "std"))]
+pub(crate) struct PreverifiedCursor<'a> {
+    candidates: &'a [Candidate],
+    slots: &'a [VerifiedSlot],
+    pos: usize,
+}
+
+#[cfg(any(test, feature = "std"))]
+impl PreverifiedCursor<'_> {
+    /// Whether `(tx_idx, tx_in_idx)` was already verified in full under
+    /// [`FLAGS`] and script version `0` against `pk_script`.
+    ///
+    /// Calls must arrive in strictly ascending `(tx_idx, tx_in_idx)` order.
+    #[inline]
+    pub(crate) fn is_verified(
+        &mut self,
+        tx_idx: usize,
+        tx_in_idx: usize,
+        script_version: u16,
+        pk_script: &[u8],
+    ) -> bool {
+        if script_version != 0 || (pk_script.len() != P2PKH_LEN && pk_script.len() != P2PKH_LEN + 1)
+        {
+            return false;
+        }
+        let (Ok(tx_idx), Ok(tx_in_idx)) = (u32::try_from(tx_idx), u32::try_from(tx_in_idx)) else {
+            return false;
+        };
+        while let Some(cand) = self.candidates.get(self.pos) {
+            match (cand.tx_idx, cand.tx_in_idx).cmp(&(tx_idx, tx_in_idx)) {
+                core::cmp::Ordering::Less => {
+                    self.pos = self.pos.wrapping_add(1);
+                }
+                core::cmp::Ordering::Equal => {
+                    let matched = self.slots[self.pos].matches_script(pk_script);
+                    self.pos = self.pos.wrapping_add(1);
+                    return matched;
+                }
+                core::cmp::Ordering::Greater => return false,
+            }
+        }
+        false
+    }
+}
+
 /// The lane job of one block: its inputs that got a guess, claimed one
 /// at a time.
 #[cfg(any(test, feature = "std"))]
 struct BlockJob {
     block: Arc<MsgBlock>,
     tx_hashes: Arc<BlockTxHashes>,
+    results: Arc<PreverifiedBlock>,
     sig_cache: Arc<SigCache>,
-    candidates: Vec<Candidate>,
     /// The next candidate to claim.
     next: AtomicUsize,
     withdrawn: AtomicBool,
@@ -366,12 +605,14 @@ impl LaneJob for BlockJob {
             return false;
         }
         let index = self.next.fetch_add(1, Ordering::Relaxed);
-        let Some(candidate) = self.candidates.get(index) else {
+        let Some(candidate) = self.results.candidates.get(index) else {
             return false;
         };
-        let verified = check_candidate(&self.block, &self.tx_hashes, candidate, &self.sig_cache);
+        let verified =
+            check_candidate_guess(&self.block, &self.tx_hashes, candidate, &self.sig_cache);
         self.counters.checked.fetch_add(1, Ordering::Relaxed);
-        if verified {
+        if let Some(guess) = verified {
+            self.results.slots[index].store_guess(&guess);
             self.counters.verified.fetch_add(1, Ordering::Relaxed);
         }
         true
@@ -379,12 +620,12 @@ impl LaneJob for BlockJob {
 
     fn exhausted(&self) -> bool {
         self.withdrawn.load(Ordering::Relaxed)
-            || self.next.load(Ordering::Relaxed) >= self.candidates.len()
+            || self.next.load(Ordering::Relaxed) >= self.results.candidates.len()
     }
 
     fn withdraw(&self) {
         if !self.withdrawn.swap(true, Ordering::Relaxed)
-            && self.next.load(Ordering::Relaxed) < self.candidates.len()
+            && self.next.load(Ordering::Relaxed) < self.results.candidates.len()
         {
             self.counters.cut_short.fetch_add(1, Ordering::Relaxed);
         }
@@ -485,17 +726,19 @@ impl Preverifier {
             return None;
         }
         let inputs = candidates.len();
+        let results = Arc::new(PreverifiedBlock::new(block, tx_hashes, candidates));
         let job = Arc::new(BlockJob {
             block: Arc::clone(block),
             tx_hashes: Arc::clone(tx_hashes),
+            results: Arc::clone(&results),
             sig_cache: Arc::clone(&self.sig_cache),
-            candidates,
             next: AtomicUsize::new(0),
             withdrawn: AtomicBool::new(false),
             counters: Arc::clone(&self.counters),
         });
         match self.lane.submit(block.serialize_size(), inputs, job) {
             Ok(seq) => {
+                tx_hashes.set_preverified(results);
                 self.counters.blocks.fetch_add(1, Ordering::Relaxed);
                 self.counters
                     .inputs
@@ -1311,8 +1554,8 @@ mod tests {
         let job = |candidates: Vec<Candidate>| BlockJob {
             block: Arc::clone(&block),
             tx_hashes: Arc::clone(&tx_hashes),
+            results: Arc::new(PreverifiedBlock::new(&block, &tx_hashes, candidates)),
             sig_cache: Arc::new(SigCache::new(100)),
-            candidates,
             next: AtomicUsize::new(0),
             withdrawn: AtomicBool::new(false),
             counters: Arc::clone(&counters),
@@ -1550,5 +1793,217 @@ mod tests {
         }
         assert_eq!(blocks, 170);
         assert!(checked > 0, "the lane ran");
+    }
+
+    #[test]
+    fn verified_slot_matches_exact_guess_bytes_only() {
+        let (_, key) = secp_key(0x21);
+        for tag in [None, Some(OP_SSTX), Some(OP_SSRTX), Some(OP_SSGEN)] {
+            let guess = Guess::new(tag, &key);
+            let slot = VerifiedSlot::default();
+            assert!(!slot.matches_script(guess.script()));
+            slot.store_guess(&guess);
+            assert!(slot.matches_script(guess.script()));
+
+            // Flipping any single byte of the script must fail the match.
+            for idx in 0..guess.script().len() {
+                let mut mutated = guess.script().to_vec();
+                mutated[idx] ^= 0x01;
+                assert!(
+                    !slot.matches_script(&mutated),
+                    "tag={tag:?} idx={idx} should not match mutated script"
+                );
+            }
+            // Truncated or extended scripts must not match.
+            let mut shorter = guess.script().to_vec();
+            shorter.pop();
+            assert!(!slot.matches_script(&shorter));
+            let mut longer = guess.script().to_vec();
+            longer.push(0x00);
+            assert!(!slot.matches_script(&longer));
+        }
+    }
+
+    #[test]
+    fn preverified_verdict_handoff_skips_matching_inputs_and_preserves_rejections() {
+        use crate::validate::{
+            PREVERIFIED_SCRIPTS_SKIPPED, ScriptRunner, check_block_scripts_with_hashes,
+        };
+
+        let pool = Pool::for_tests(2);
+        let cache = Arc::new(SigCache::new(1_000));
+        let preverifier =
+            Preverifier::on_pool(&pool, Arc::clone(&cache), 2, usize::MAX).expect("lane");
+        preverifier.set_floor(-1);
+
+        let (block, view) = signed_block();
+        let hashed = HashedBlock::new(Arc::new(block.clone()));
+        let ticket = preverifier.submit(&hashed).expect("queued");
+        wait_until("all candidates preverified", || {
+            let c = preverifier.counts();
+            c.checked == c.inputs && c.inputs > 0
+        });
+        preverifier.withdraw_through(ticket);
+        preverifier.shutdown();
+
+        // 1. Valid block with matching FLAGS skips verified inputs.
+        let before = PREVERIFIED_SCRIPTS_SKIPPED.get();
+        for regular in [false, true] {
+            check_block_scripts_with_hashes(
+                hashed.block(),
+                hashed.tx_hashes(),
+                &view,
+                regular,
+                FLAGS,
+                ScriptRunner::Pooled {
+                    block: hashed.block(),
+                    tx_hashes: hashed.tx_hashes(),
+                    sig_cache: Some(&cache),
+                },
+                true,
+            )
+            .expect("valid block passes");
+        }
+        let skipped = PREVERIFIED_SCRIPTS_SKIPPED.get().wrapping_sub(before);
+        assert!(
+            skipped > 0,
+            "expected preverified inputs to be skipped, got {skipped}"
+        );
+
+        // 2. Different script_flags must NOT skip any input.
+        let before = PREVERIFIED_SCRIPTS_SKIPPED.get();
+        check_block_scripts_with_hashes(
+            hashed.block(),
+            hashed.tx_hashes(),
+            &view,
+            true,
+            ScriptFlags(0),
+            ScriptRunner::Pooled {
+                block: hashed.block(),
+                tx_hashes: hashed.tx_hashes(),
+                sig_cache: Some(&cache),
+            },
+            true,
+        )
+        .expect("passes under empty flags");
+        assert_eq!(
+            PREVERIFIED_SCRIPTS_SKIPPED.get().wrapping_sub(before),
+            0,
+            "mismatched script_flags must never reuse preverified verdicts"
+        );
+
+        // 3. Different Arc<MsgBlock> allocation sharing the same tx_hashes
+        // must NOT reuse verdicts (pointer identity on both block & hashes).
+        let cloned_block = Arc::new(block.clone());
+        let before = PREVERIFIED_SCRIPTS_SKIPPED.get();
+        check_block_scripts_with_hashes(
+            &cloned_block,
+            hashed.tx_hashes(),
+            &view,
+            true,
+            FLAGS,
+            ScriptRunner::Pooled {
+                block: &cloned_block,
+                tx_hashes: hashed.tx_hashes(),
+                sig_cache: Some(&cache),
+            },
+            true,
+        )
+        .expect("cloned block passes");
+        assert_eq!(
+            PREVERIFIED_SCRIPTS_SKIPPED.get().wrapping_sub(before),
+            0,
+            "different block allocation must never reuse preverified verdicts"
+        );
+
+        // 4. Mismatched pk_script in UTXO view must NOT skip and MUST reject.
+        let mut wrong_view = view.clone();
+        let first_reg_prev = block.transactions[1].tx_in[0].previous_out_point;
+        let (_, other_key) = secp_key(0xfe);
+        let mut wrong_entry = wrong_view
+            .lookup_entry(&first_reg_prev)
+            .expect("present")
+            .clone();
+        wrong_entry = UtxoEntry::new(
+            wrong_entry.amount(),
+            p2pkh(None, &other_key),
+            wrong_entry.block_height() as u32,
+            wrong_entry.block_index(),
+            0,
+            wrong_entry.is_coin_base(),
+            wrong_entry.has_expiry(),
+            TxType::Regular,
+            None,
+        );
+        wrong_view.insert_entry(&first_reg_prev, wrong_entry);
+        let err = check_block_scripts_with_hashes(
+            hashed.block(),
+            hashed.tx_hashes(),
+            &wrong_view,
+            true,
+            FLAGS,
+            ScriptRunner::Pooled {
+                block: hashed.block(),
+                tx_hashes: hashed.tx_hashes(),
+                sig_cache: Some(&cache),
+            },
+            true,
+        )
+        .expect_err("mismatched UTXO pk_script must fail");
+        let want = check_block_scripts_with_hashes(
+            hashed.block(),
+            hashed.tx_hashes(),
+            &wrong_view,
+            true,
+            FLAGS,
+            ScriptRunner::Scoped(None),
+            true,
+        )
+        .expect_err("mismatched UTXO pk_script fails without preverify");
+        assert_eq!(err, want);
+
+        // 5. Non-zero script_version must NOT skip.
+        let mut ver_view = view.clone();
+        let old = ver_view
+            .lookup_entry(&first_reg_prev)
+            .expect("present")
+            .clone();
+        ver_view.insert_entry(
+            &first_reg_prev,
+            UtxoEntry::new(
+                old.amount(),
+                old.pk_script().to_vec(),
+                old.block_height() as u32,
+                old.block_index(),
+                1,
+                old.is_coin_base(),
+                old.has_expiry(),
+                TxType::Regular,
+                None,
+            ),
+        );
+        let got_ver = check_block_scripts_with_hashes(
+            hashed.block(),
+            hashed.tx_hashes(),
+            &ver_view,
+            true,
+            FLAGS,
+            ScriptRunner::Pooled {
+                block: hashed.block(),
+                tx_hashes: hashed.tx_hashes(),
+                sig_cache: Some(&cache),
+            },
+            true,
+        );
+        let want_ver = check_block_scripts_with_hashes(
+            hashed.block(),
+            hashed.tx_hashes(),
+            &ver_view,
+            true,
+            FLAGS,
+            ScriptRunner::Scoped(None),
+            true,
+        );
+        assert_eq!(got_ver, want_ver);
     }
 }

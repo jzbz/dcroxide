@@ -1330,50 +1330,179 @@ impl DbCache {
         // entry already in `top` swaps only the value bytes, as dcrd's
         // `Put` onto an existing node does
         // (`database/internal/treap/immutable.go:164`).
-        for key in removes {
-            let key: LayerKey = key.into();
-            if key.as_bytes().starts_with(BUCKET_INDEX_PREFIX) {
-                Arc::make_mut(&mut self.buckets).remove_row(key.as_bytes());
+        if puts.len() >= 4096 && puts.len().saturating_mul(8) >= top.len() {
+            // Large batch (such as a UTXO cache flush) that is a meaningful
+            // fraction of `top`: 3-way sorted linear merge of `top`,
+            // `removes`, and `puts` followed by O(N) bottom-up
+            // `BTreeMap::from_iter`, avoiding hundreds of thousands of
+            // individual B-tree descents and splits without rebuilding a
+            // huge `top` layer for small per-block commits.
+            let mut rem_vec: Vec<LayerKey> = removes.map(Into::into).collect();
+            if !rem_vec.is_sorted_by(|a, b| a < b) {
+                rem_vec.sort_unstable();
+                rem_vec.dedup();
             }
-            let key_len = key.as_bytes().len();
-            match top.insert(key, None) {
-                // Replaced an entry in the mutable layer: the key stays,
-                // any value it held is freed.
-                Some(displaced) => {
-                    self.total_size = self
-                        .total_size
-                        .saturating_sub(displaced.map_or(0, |v| v.len() as u64));
+            let mut put_vec: Vec<(LayerKey, Vec<u8>)> =
+                puts.into_iter().map(|(k, v)| (k.into(), v)).collect();
+            if !put_vec.is_sorted_by(|a, b| a.0 < b.0) {
+                put_vec.sort_by(|a, b| a.0.cmp(&b.0));
+                // If two distinct K values ever mapped to the same LayerKey,
+                // keep the last one as sequential `insert` would.
+                let mut deduped: Vec<(LayerKey, Vec<u8>)> = Vec::with_capacity(put_vec.len());
+                for (k, v) in put_vec {
+                    if let Some(last) = deduped.last_mut()
+                        && last.0 == k
+                    {
+                        last.1 = v;
+                    } else {
+                        deduped.push((k, v));
+                    }
                 }
-                // A fresh tombstone, whether or not an older layer has
-                // this key: it occupies its own entry and key bytes.
-                None => {
-                    self.total_size = self.total_size.saturating_add(node_size(key_len, None));
+                put_vec = deduped;
+            }
+
+            let mut merged: Vec<(LayerKey, Option<Vec<u8>>)> = Vec::with_capacity(
+                top.len()
+                    .max(put_vec.len())
+                    .saturating_add(rem_vec.len() / 2),
+            );
+            let mut top_it = top.into_iter().peekable();
+            let mut rem_it = rem_vec.into_iter().peekable();
+            let mut put_it = put_vec.into_iter().peekable();
+
+            loop {
+                let min_source = {
+                    let mut best: Option<(u8, &LayerKey)> = None;
+                    if let Some((k, _)) = top_it.peek() {
+                        best = Some((0, k));
+                    }
+                    if let Some(k) = rem_it.peek()
+                        && best.is_none_or(|(_, bk)| k < bk)
+                    {
+                        best = Some((1, k));
+                    }
+                    if let Some((k, _)) = put_it.peek()
+                        && best.is_none_or(|(_, bk)| k < bk)
+                    {
+                        best = Some((2, k));
+                    }
+                    match best {
+                        Some((src, _)) => src,
+                        None => break,
+                    }
+                };
+                // Take the minimum key from whichever stream holds it, then
+                // pop matching keys from the other streams.
+                let (t_entry, r_key, p_entry) = match min_source {
+                    0 => {
+                        let (tk, tv) = top_it.next().expect("peeked");
+                        let r = rem_it.next_if(|rk| rk == &tk);
+                        let p = put_it.next_if(|(pk, _)| pk == &tk);
+                        (Some((tk, tv)), r, p)
+                    }
+                    1 => {
+                        let rk = rem_it.next().expect("peeked");
+                        let p = put_it.next_if(|(pk, _)| pk == &rk);
+                        (None, Some(rk), p)
+                    }
+                    _ => {
+                        let p = put_it.next().expect("peeked");
+                        (None, None, Some(p))
+                    }
+                };
+
+                if let Some(ref rk) = r_key
+                    && rk.as_bytes().starts_with(BUCKET_INDEX_PREFIX)
+                {
+                    Arc::make_mut(&mut self.buckets).remove_row(rk.as_bytes());
+                }
+                if let Some((ref pk, ref pv)) = p_entry
+                    && pk.as_bytes().starts_with(BUCKET_INDEX_PREFIX)
+                {
+                    Arc::make_mut(&mut self.buckets).put_row(pk.as_bytes(), pv);
+                }
+
+                match (t_entry, r_key, p_entry) {
+                    (Some((tk, tv)), None, None) => {
+                        merged.push((tk, tv));
+                    }
+                    (Some((_, old_v)), _, Some((pk, pv))) => {
+                        let added = pv.len() as u64;
+                        self.total_size = self
+                            .total_size
+                            .saturating_sub(old_v.map_or(0, |v| v.len() as u64))
+                            .saturating_add(added);
+                        merged.push((pk, Some(pv)));
+                    }
+                    (Some((_, old_v)), Some(rk), None) => {
+                        self.total_size = self
+                            .total_size
+                            .saturating_sub(old_v.map_or(0, |v| v.len() as u64));
+                        merged.push((rk, None));
+                    }
+                    (None, _, Some((pk, pv))) => {
+                        self.total_size = self
+                            .total_size
+                            .saturating_add(node_size(pk.as_bytes().len(), Some(pv.as_slice())));
+                        merged.push((pk, Some(pv)));
+                    }
+                    (None, Some(rk), None) => {
+                        self.total_size = self
+                            .total_size
+                            .saturating_add(node_size(rk.as_bytes().len(), None));
+                        merged.push((rk, None));
+                    }
+                    (None, None, None) => unreachable!(),
                 }
             }
-        }
-        for (key, value) in puts {
-            let key: LayerKey = key.into();
-            if key.as_bytes().starts_with(BUCKET_INDEX_PREFIX) {
-                Arc::make_mut(&mut self.buckets).put_row(key.as_bytes(), &value);
-            }
-            let key_len = key.as_bytes().len();
-            let added = value.len() as u64;
-            match top.insert(key, Some(value)) {
-                Some(displaced) => {
-                    self.total_size = self
-                        .total_size
-                        .saturating_sub(displaced.map_or(0, |v| v.len() as u64))
-                        .saturating_add(added);
+
+            top = merged.into_iter().collect();
+        } else {
+            for key in removes {
+                let key: LayerKey = key.into();
+                if key.as_bytes().starts_with(BUCKET_INDEX_PREFIX) {
+                    Arc::make_mut(&mut self.buckets).remove_row(key.as_bytes());
                 }
-                #[allow(
-                    clippy::arithmetic_side_effects,
-                    reason = "72 plus a key's length, at most isize::MAX"
-                )]
-                None => {
-                    self.total_size = self
-                        .total_size
-                        .saturating_add(NODE_FIELDS_SIZE + key_len as u64)
-                        .saturating_add(added);
+                let key_len = key.as_bytes().len();
+                match top.insert(key, None) {
+                    // Replaced an entry in the mutable layer: the key stays,
+                    // any value it held is freed.
+                    Some(displaced) => {
+                        self.total_size = self
+                            .total_size
+                            .saturating_sub(displaced.map_or(0, |v| v.len() as u64));
+                    }
+                    // A fresh tombstone, whether or not an older layer has
+                    // this key: it occupies its own entry and key bytes.
+                    None => {
+                        self.total_size = self.total_size.saturating_add(node_size(key_len, None));
+                    }
+                }
+            }
+            for (key, value) in puts {
+                let key: LayerKey = key.into();
+                if key.as_bytes().starts_with(BUCKET_INDEX_PREFIX) {
+                    Arc::make_mut(&mut self.buckets).put_row(key.as_bytes(), &value);
+                }
+                let key_len = key.as_bytes().len();
+                let added = value.len() as u64;
+                match top.insert(key, Some(value)) {
+                    Some(displaced) => {
+                        self.total_size = self
+                            .total_size
+                            .saturating_sub(displaced.map_or(0, |v| v.len() as u64))
+                            .saturating_add(added);
+                    }
+                    #[allow(
+                        clippy::arithmetic_side_effects,
+                        reason = "72 plus a key's length, at most isize::MAX"
+                    )]
+                    None => {
+                        self.total_size = self
+                            .total_size
+                            .saturating_add(NODE_FIELDS_SIZE + key_len as u64)
+                            .saturating_add(added);
+                    }
                 }
             }
         }
@@ -4475,5 +4604,75 @@ mod layer_key_tests {
         }
         let all: Vec<Vec<u8>> = snapshot.merged().map(|(k, _)| k.to_vec()).collect();
         assert_eq!(all, want.keys().cloned().collect::<Vec<_>>());
+    }
+
+    /// A large commit (`puts.len() >= 4096` and at least `top.len() / 8`)
+    /// takes the 3-way sorted merge fast path and must produce the exact
+    /// same layer entries and `total_size` accounting as applying the same
+    /// puts and removes via small sequential commits.
+    #[test]
+    fn large_sorted_merge_commit_matches_sequential_accounting() {
+        use super::DbCache;
+        let mut fast = DbCache::new();
+        let mut slow = DbCache::new();
+
+        // Seed both caches with an overlapping initial top layer (some live
+        // values and some tombstones).
+        let mut seed_puts = BTreeMap::new();
+        for i in 0u32..1500 {
+            let k = format!("k{i:05}").into_bytes();
+            seed_puts.insert(k, vec![0xaa; (i as usize % 37) + 1]);
+        }
+        let seed_removes: Vec<Vec<u8>> = (1500u32..2000)
+            .map(|i| format!("k{i:05}").into_bytes())
+            .collect();
+        fast.commit_pending(seed_puts.clone(), seed_removes.clone().into_iter());
+        slow.commit_pending(seed_puts, seed_removes.into_iter());
+        assert_eq!(fast.total_size, slow.total_size);
+
+        // Build a large batch (>= 4096 puts) that overlaps live entries,
+        // existing tombstones, fresh keys, and keys present in both
+        // `removes` and `puts`, with `removes` deliberately unsorted.
+        let mut big_puts = BTreeMap::new();
+        for i in (0u32..9000).step_by(2) {
+            let k = format!("k{i:05}").into_bytes();
+            big_puts.insert(k, vec![0xbb; (i as usize % 53) + 3]);
+        }
+        assert!(big_puts.len() >= 4096);
+        let mut big_removes: Vec<Vec<u8>> = Vec::new();
+        for i in (1u32..4000).rev() {
+            if i % 3 == 0 {
+                big_removes.push(format!("k{i:05}").into_bytes());
+            }
+        }
+
+        fast.commit_pending(big_puts.clone(), big_removes.clone().into_iter());
+
+        // Apply the exact same removes then puts to `slow` in chunks below
+        // the 4096-entry fast-path threshold.
+        slow.commit_pending(BTreeMap::new(), big_removes.into_iter());
+        let mut chunk = BTreeMap::new();
+        for (k, v) in big_puts {
+            chunk.insert(k, v);
+            if chunk.len() == 500 {
+                slow.commit_pending(std::mem::take(&mut chunk), std::iter::empty::<Vec<u8>>());
+            }
+        }
+        if !chunk.is_empty() {
+            slow.commit_pending(chunk, std::iter::empty::<Vec<u8>>());
+        }
+
+        assert_eq!(fast.total_size, slow.total_size, "total_size mismatch");
+        let fast_rows: Vec<_> = fast
+            .cached
+            .merged()
+            .map(|(k, v)| (k.to_vec(), v.clone()))
+            .collect();
+        let slow_rows: Vec<_> = slow
+            .cached
+            .merged()
+            .map(|(k, v)| (k.to_vec(), v.clone()))
+            .collect();
+        assert_eq!(fast_rows, slow_rows, "merged layer entries mismatch");
     }
 }

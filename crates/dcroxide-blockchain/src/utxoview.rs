@@ -10,9 +10,13 @@
 //! exist), and the disapproved-parent disconnect takes the parent's
 //! spend journal directly rather than fetching it.
 
-use alloc::collections::{BTreeMap, BTreeSet};
+#[cfg(any(test, not(feature = "std")))]
+use alloc::collections::BTreeMap;
+use alloc::collections::BTreeSet;
 use alloc::vec::Vec;
 use core::cmp::Ordering;
+use core::hash::{Hash as CoreHash, Hasher};
+use core::ops::{Deref, DerefMut};
 
 use dcroxide_chaincfg::Params;
 use dcroxide_chainhash::Hash;
@@ -67,6 +71,150 @@ impl PartialOrd for UtxoKey {
     #[inline]
     fn partial_cmp(&self, other: &Self) -> Option<Ordering> {
         Some(self.cmp(other))
+    }
+}
+
+impl CoreHash for UtxoKey {
+    #[inline]
+    fn hash<H: Hasher>(&self, state: &mut H) {
+        let (hash, index, tree) = &self.0;
+        let (words, _) = hash.as_chunks::<8>();
+        for word in words {
+            state.write_u64(u64::from_ne_bytes(*word));
+        }
+        state.write_u64((u64::from(*index) << 8) | u64::from(*tree as u8));
+    }
+}
+
+/// Fast per-instance keyed hasher for 32-byte BLAKE-256 hashes and
+/// [`UtxoKey`]s.  Seeded from `std`'s `RandomState` per map instance so
+/// attacker-chosen keys cannot trigger hash-flooding collisions while
+/// keeping each probe to a few cycles.
+#[cfg(feature = "std")]
+#[derive(Clone, Debug)]
+pub(crate) struct UtxoKeyBuildHasher {
+    seed: u64,
+}
+
+#[cfg(feature = "std")]
+impl UtxoKeyBuildHasher {
+    /// Construct a keyed hasher from a pre-generated random seed.
+    #[inline]
+    pub(crate) fn with_seed(seed: u64) -> Self {
+        Self { seed }
+    }
+}
+
+#[cfg(feature = "std")]
+impl Default for UtxoKeyBuildHasher {
+    fn default() -> Self {
+        use std::hash::BuildHasher;
+        let seed = std::collections::hash_map::RandomState::new().hash_one(0u64);
+        Self { seed }
+    }
+}
+
+/// Streaming mixer for [`UtxoKeyBuildHasher`].
+#[cfg(feature = "std")]
+pub(crate) struct UtxoKeyHasher(u64);
+
+#[cfg(feature = "std")]
+impl Hasher for UtxoKeyHasher {
+    #[inline]
+    fn write(&mut self, bytes: &[u8]) {
+        let (chunks, rem) = bytes.as_chunks::<8>();
+        for chunk in chunks {
+            self.write_u64(u64::from_ne_bytes(*chunk));
+        }
+        if !rem.is_empty() {
+            let mut tail = [0u8; 8];
+            tail[..rem.len()].copy_from_slice(rem);
+            self.write_u64(u64::from_ne_bytes(tail));
+        }
+    }
+
+    #[inline]
+    fn write_u64(&mut self, i: u64) {
+        self.0 = (self.0 ^ i).wrapping_mul(0x517cc1b727220a95);
+    }
+
+    #[inline]
+    fn finish(&self) -> u64 {
+        let x = self.0;
+        x ^ (x >> 32)
+    }
+}
+
+#[cfg(feature = "std")]
+impl core::hash::BuildHasher for UtxoKeyBuildHasher {
+    type Hasher = UtxoKeyHasher;
+
+    #[inline]
+    fn build_hasher(&self) -> Self::Hasher {
+        UtxoKeyHasher(self.seed)
+    }
+}
+
+/// Map keyed by [`UtxoKey`]: `O(1)` keyed `HashMap` under `std` and
+/// `BTreeMap` in `no_std` builds.
+#[cfg(feature = "std")]
+pub(crate) type UtxoKeyMap<V> = std::collections::HashMap<UtxoKey, V, UtxoKeyBuildHasher>;
+
+/// Entry type for [`UtxoKeyMap`].
+#[cfg(feature = "std")]
+pub(crate) type UtxoKeyMapEntry<'a, V> = std::collections::hash_map::Entry<'a, UtxoKey, V>;
+
+/// Map keyed by [`UtxoKey`]: `BTreeMap` in `no_std` builds.
+#[cfg(not(feature = "std"))]
+pub(crate) type UtxoKeyMap<V> = BTreeMap<UtxoKey, V>;
+
+/// Map keyed by 32-byte transaction hash.
+#[cfg(feature = "std")]
+type TxHashMap<V> = std::collections::HashMap<[u8; 32], V, UtxoKeyBuildHasher>;
+
+#[cfg(not(feature = "std"))]
+type TxHashMap<V> = BTreeMap<[u8; 32], V>;
+
+/// Set of 32-byte transaction hashes used by [`AssertScratch`] to detect
+/// same-block regular spends without sorting every input and output.
+#[cfg(feature = "std")]
+type TxHashSet = std::collections::HashSet<[u8; 32], UtxoKeyBuildHasher>;
+
+#[cfg(not(feature = "std"))]
+type TxHashSet = BTreeSet<[u8; 32]>;
+
+/// An entry stored inside [`UtxoView`], carrying a per-view bit that
+/// records whether block assertions verified this modified entry
+/// (eliminating the separate `expected_modified` set allocation).
+#[derive(Clone, Debug)]
+struct ViewEntry {
+    entry: UtxoEntry,
+    asserted: bool,
+}
+
+impl ViewEntry {
+    #[inline]
+    fn new(entry: UtxoEntry) -> Self {
+        Self {
+            entry,
+            asserted: false,
+        }
+    }
+}
+
+impl Deref for ViewEntry {
+    type Target = UtxoEntry;
+
+    #[inline]
+    fn deref(&self) -> &Self::Target {
+        &self.entry
+    }
+}
+
+impl DerefMut for ViewEntry {
+    #[inline]
+    fn deref_mut(&mut self) -> &mut Self::Target {
+        &mut self.entry
     }
 }
 
@@ -215,6 +363,9 @@ pub(crate) struct ViewScratch {
     resolved: Vec<Option<UtxoEntry>>,
     /// The modified entries a commit takes out of the view.
     updates: Vec<(OutPointKey, UtxoEntry)>,
+    /// The view's entry table allocation, emptied between blocks so
+    /// connecting a block allocates no hash table once settled.
+    entries: UtxoKeyMap<ViewEntry>,
 }
 
 #[cfg(test)]
@@ -263,6 +414,9 @@ pub(crate) struct AssertScratch {
     /// The minimal outputs of a ticket, serialized to compare with the
     /// ones the ticket's entry carries.
     want_data: Vec<u8>,
+    /// Regular transaction hashes of a large block, reused to check for
+    /// same-block regular spends before constructing [`OutpointIndex`].
+    regular_tx_hashes: TxHashSet,
 }
 
 #[cfg(test)]
@@ -308,9 +462,10 @@ pub(crate) struct UtxoSetDelta {
 /// `utxoviewpoint.go:31-43`, since `5d19ba36` and `6853ba82`).
 #[derive(Default)]
 struct UtxoViewCommitAssertions {
-    /// Outpoints expected to be marked modified when the view is
-    /// committed.
-    expected_modified: BTreeSet<UtxoKey>,
+    /// Number of distinct entries in `UtxoView::entries` marked as
+    /// verified by block assertions (the per-entry flag itself lives in
+    /// [`ViewEntry::asserted`]).
+    expected_modified_count: usize,
     /// Expected net change to the UTXO set based only on the block data.
     expected_delta: UtxoSetDelta,
 }
@@ -319,7 +474,7 @@ struct UtxoViewCommitAssertions {
 /// point of view in the chain (dcrd `UtxoViewpoint`).
 #[derive(Default)]
 pub struct UtxoView {
-    entries: BTreeMap<UtxoKey, UtxoEntry>,
+    entries: UtxoKeyMap<ViewEntry>,
     best_hash: Hash,
     /// The regular tree outputs that later transactions in the same
     /// block spend and that may bypass cache updates (dcrd
@@ -378,14 +533,21 @@ impl UtxoView {
     /// Hand the view the buffers an earlier view filled, in place of
     /// the ones it holds, so it allocates one only for a block that
     /// needs more room than they have; see [`ViewScratch`].
-    pub(crate) fn set_scratch(&mut self, scratch: ViewScratch) {
+    pub(crate) fn set_scratch(&mut self, mut scratch: ViewScratch) {
+        if self.entries.is_empty() {
+            scratch.entries.clear();
+            self.entries = core::mem::take(&mut scratch.entries);
+        }
         self.scratch = scratch;
     }
 
     /// Take the view's buffers, for the next view.  The view allocates
     /// its own if it is used again.
     pub(crate) fn take_scratch(&mut self) -> ViewScratch {
-        core::mem::take(&mut self.scratch)
+        let mut scratch = core::mem::take(&mut self.scratch);
+        self.entries.clear();
+        scratch.entries = core::mem::take(&mut self.entries);
+        scratch
     }
 
     /// The hash of the best block in the chain the view represents
@@ -402,14 +564,14 @@ impl UtxoView {
     /// The entry for the outpoint, if present in the view (dcrd
     /// `LookupEntry`).
     pub fn lookup_entry(&self, outpoint: &OutPoint) -> Option<&UtxoEntry> {
-        self.entries.get(&key(outpoint))
+        self.entries.get(&key(outpoint)).map(|ve| &ve.entry)
     }
 
     /// A mutable reference to the entry for the outpoint, if any
     /// (the mutable side of dcrd's `LookupEntry`, used by the mining
     /// code to mark template inputs spent).
     pub fn lookup_entry_mut(&mut self, outpoint: &OutPoint) -> Option<&mut UtxoEntry> {
-        self.entries.get_mut(&key(outpoint))
+        self.entries.get_mut(&key(outpoint)).map(|ve| &mut ve.entry)
     }
 
     /// Remove the entry for the outpoint (dcrd `RemoveEntry`).
@@ -432,7 +594,7 @@ impl UtxoView {
                 self.commit_assertions = Some(UtxoViewCommitAssertions::default());
             }
             Some(ca) => {
-                let num_entries = ca.expected_modified.len();
+                let num_entries = ca.expected_modified_count;
                 if num_entries != 0 {
                     panic!(
                         "attempt to enable commit assertions on view@{} that already has \
@@ -448,14 +610,6 @@ impl UtxoView {
                     );
                 }
             }
-        }
-    }
-
-    /// Record that `outpoint` is expected to be marked modified when
-    /// the view is committed (dcrd `expectModified`).
-    fn expect_modified(&mut self, outpoint: &UtxoKey) {
-        if let Some(ca) = &mut self.commit_assertions {
-            ca.expected_modified.insert(*outpoint);
         }
     }
 
@@ -485,7 +639,7 @@ impl UtxoView {
     /// `utxocache.go:766-767`).
     pub(crate) fn take_commit_expected_delta(&mut self) -> Option<UtxoSetDelta> {
         let ca = self.commit_assertions.as_mut()?;
-        ca.expected_modified.clear();
+        ca.expected_modified_count = 0;
         Some(core::mem::take(&mut ca.expected_delta))
     }
 
@@ -522,22 +676,53 @@ impl UtxoView {
         &mut self,
         cache_holds_unspent: impl Fn(&OutPointKey) -> bool,
     ) -> Vec<(OutPointKey, UtxoEntry)> {
-        // One pass over the map in key order, taking each entry out as
-        // it is reached, so no entry is searched for and the map is not
-        // rebalanced around each removal.  The view of a connected
-        // block holds little but modified entries; the unmodified ones
-        // go back in, in the order they came out.
+        self.commit_impl(cache_holds_unspent, true)
+    }
+
+    /// Same semantics as [`Self::commit`], without sorting the returned
+    /// updates by outpoint key (used on the hot block-connect path into
+    /// the hash-indexed UTXO cache).
+    pub(crate) fn commit_unordered(
+        &mut self,
+        cache_holds_unspent: impl Fn(&OutPointKey) -> bool,
+    ) -> Vec<(OutPointKey, UtxoEntry)> {
+        self.commit_impl(cache_holds_unspent, false)
+    }
+
+    fn commit_impl(
+        &mut self,
+        cache_holds_unspent: impl Fn(&OutPointKey) -> bool,
+        sorted: bool,
+    ) -> Vec<(OutPointKey, UtxoEntry)> {
         let mut updates = core::mem::take(&mut self.scratch.updates);
         updates.clear();
         updates.reserve(self.entries.len());
-        for (key, entry) in core::mem::take(&mut self.entries) {
-            if !entry.is_modified() {
-                self.entries.insert(key, entry);
-                continue;
+        let assertions_enabled = self.commit_assertions.is_some();
+        let best_hash = self.best_hash;
+
+        #[cfg(feature = "std")]
+        let mut drained_sorted: Vec<(UtxoKey, ViewEntry)> = Vec::new();
+        #[cfg(feature = "std")]
+        let mut unmodified: Vec<(UtxoKey, ViewEntry)> = Vec::new();
+
+        #[cfg(feature = "std")]
+        let items: Vec<(UtxoKey, ViewEntry)> = if sorted {
+            drained_sorted.extend(self.entries.drain());
+            drained_sorted.sort_unstable_by_key(|(a, _)| *a);
+            drained_sorted
+        } else {
+            Vec::new()
+        };
+
+        let mut process = |key: UtxoKey,
+                           mut ve: ViewEntry,
+                           unmod: &mut Vec<(UtxoKey, ViewEntry)>| {
+            if !ve.entry.is_modified() {
+                ve.asserted = false;
+                unmod.push((key, ve));
+                return;
             }
-            if let Some(ca) = &self.commit_assertions
-                && !ca.expected_modified.contains(&key)
-            {
+            if assertions_enabled && !ve.asserted {
                 let (hash, index, tree) = key.0;
                 let outpoint = OutPoint {
                     hash: Hash(hash),
@@ -545,12 +730,12 @@ impl UtxoView {
                     tree,
                 };
                 panic!(
-                    "output {outpoint} (tree {}) from view@{} is marked modified without being \
-                     verified by the block assertions",
-                    outpoint.tree, self.best_hash
+                    "output {outpoint} (tree {}) from view@{best_hash} is marked modified without \
+                     being verified by the block assertions",
+                    outpoint.tree
                 );
             }
-            if entry.is_spent_by_zero_conf() {
+            if ve.entry.is_spent_by_zero_conf() {
                 // Zero-confirmation spends must also be marked spent and
                 // must not have an unspent cache entry (dcrd
                 // `utxocache.go:594-606`).
@@ -562,25 +747,56 @@ impl UtxoView {
                         tree,
                     }
                 };
-                if !entry.is_spent() {
+                if !ve.entry.is_spent() {
                     let outpoint = outpoint();
                     panic!(
-                        "output {outpoint} (tree {}) from view@{} is simultaneously marked \
-                         spent by a transaction later in the same block and not spent",
-                        outpoint.tree, self.best_hash
+                        "output {outpoint} (tree {}) from view@{best_hash} is simultaneously \
+                         marked spent by a transaction later in the same block and not spent",
+                        outpoint.tree
                     );
                 }
                 if cache_holds_unspent(&key.0) {
                     let outpoint = outpoint();
                     panic!(
-                        "output {outpoint} (tree {}) from view@{} is marked as only having \
-                         ever existed in the view, but has an unspent cache entry",
-                        outpoint.tree, self.best_hash
+                        "output {outpoint} (tree {}) from view@{best_hash} is marked as only \
+                         having ever existed in the view, but has an unspent cache entry",
+                        outpoint.tree
                     );
                 }
-                continue;
+                return;
             }
-            updates.push((key.0, entry));
+            updates.push((key.0, ve.entry));
+        };
+
+        #[cfg(feature = "std")]
+        {
+            if sorted {
+                for (key, ve) in items {
+                    process(key, ve, &mut unmodified);
+                }
+            } else {
+                #[allow(
+                    clippy::iter_over_hash_type,
+                    reason = "commit_unordered processes distinct outpoint keys whose cache updates commute; deterministic ordering is preserved in pub fn commit and at UTXO cache flush"
+                )]
+                for (key, ve) in self.entries.drain() {
+                    process(key, ve, &mut unmodified);
+                }
+            }
+            for (key, ve) in unmodified {
+                self.entries.insert(key, ve);
+            }
+        }
+        #[cfg(not(feature = "std"))]
+        {
+            let _ = sorted;
+            let mut unmodified: Vec<(UtxoKey, ViewEntry)> = Vec::new();
+            for (key, ve) in core::mem::take(&mut self.entries) {
+                process(key, ve, &mut unmodified);
+            }
+            for (key, ve) in unmodified {
+                self.entries.insert(key, ve);
+            }
         }
         self.disconnected_outs = BTreeSet::new();
         updates
@@ -604,12 +820,22 @@ impl UtxoView {
     /// Insert an entry directly; the resolver-driven analogue of
     /// dcrd's cache fetch populating the view.
     pub fn insert_entry(&mut self, outpoint: &OutPoint, entry: UtxoEntry) {
-        self.entries.insert(key(outpoint), entry);
+        self.entries.insert(key(outpoint), ViewEntry::new(entry));
     }
 
     /// All entries in the view in key order, with their outpoints.
     pub fn entries(&self) -> impl Iterator<Item = (&OutPointKey, &UtxoEntry)> {
-        self.entries.iter().map(|(key, entry)| (&key.0, entry))
+        #[cfg(feature = "std")]
+        {
+            let mut items: Vec<(&UtxoKey, &UtxoEntry)> =
+                self.entries.iter().map(|(k, ve)| (k, &ve.entry)).collect();
+            items.sort_unstable_by_key(|(a, _)| *a);
+            items.into_iter().map(|(k, e)| (&k.0, e))
+        }
+        #[cfg(not(feature = "std"))]
+        {
+            self.entries.iter().map(|(key, ve)| (&key.0, &ve.entry))
+        }
     }
 
     /// Add the outputs `start..end` of the transaction that are not
@@ -665,7 +891,17 @@ impl UtxoView {
                 tree,
             };
             let entry = self.entries.entry(key(&outpoint)).or_insert_with(|| {
-                UtxoEntry::new(0, Vec::new(), 0, 0, 0, false, false, TxType::Regular, None)
+                ViewEntry::new(UtxoEntry::new(
+                    0,
+                    Vec::new(),
+                    0,
+                    0,
+                    0,
+                    false,
+                    false,
+                    TxType::Regular,
+                    None,
+                ))
             });
             entry.amount = tx_out.value;
             entry.block_height = block_height as u32;
@@ -1284,7 +1520,7 @@ impl UtxoView {
                         ticket_min_outs,
                     );
                     entry.state |= UTXO_STATE_MODIFIED;
-                    self.entries.insert(k, entry);
+                    self.entries.insert(k, ViewEntry::new(entry));
                 }
                 let entry = self.entries.get_mut(&k).expect("just inserted");
                 entry.spend();
@@ -1331,7 +1567,7 @@ impl UtxoView {
                         stxo.ticket_min_outs.as_deref().map(Into::into),
                     );
                     entry.packed_flags = stxo.packed_flags;
-                    self.entries.insert(k, entry);
+                    self.entries.insert(k, ViewEntry::new(entry));
                 }
                 let entry = self.entries.get_mut(&k).expect("just inserted");
                 entry.state &= !(UTXO_STATE_SPENT | UTXO_STATE_SPENT_BY_ZERO_CONF);
@@ -1386,7 +1622,7 @@ impl UtxoView {
             let k = key(outpoint);
             match entry {
                 Some(entry) => {
-                    self.entries.insert(k, entry);
+                    self.entries.insert(k, ViewEntry::new(entry));
                 }
                 None => {
                     self.entries.remove(&k);
@@ -1446,19 +1682,40 @@ impl UtxoView {
         regular_tx_hashes: &[Hash],
         needed: &mut Vec<OutPoint>,
     ) {
-        let mut tx_in_flight: BTreeMap<[u8; 32], usize> = BTreeMap::new();
-        for (i, tx_hash) in regular_tx_hashes.iter().enumerate() {
-            tx_in_flight.insert(tx_hash.0, i);
+        if block.transactions.len() <= 1 {
+            return;
         }
-        let mut zero_conf_eligible: BTreeMap<[u8; 32], bool> = BTreeMap::new();
+        let tx_in_flight: Option<TxHashMap<usize>> = if regular_tx_hashes.len() > 16 {
+            #[cfg(feature = "std")]
+            let mut map = TxHashMap::with_capacity_and_hasher(
+                regular_tx_hashes.len(),
+                UtxoKeyBuildHasher::default(),
+            );
+            #[cfg(not(feature = "std"))]
+            let mut map = TxHashMap::new();
+            for (i, tx_hash) in regular_tx_hashes.iter().enumerate() {
+                map.insert(tx_hash.0, i);
+            }
+            Some(map)
+        } else {
+            None
+        };
+        let mut zero_conf_eligible: TxHashMap<bool> = TxHashMap::default();
         let mut zero_conf_outs: BTreeSet<UtxoKey> = BTreeSet::new();
         for (i, tx) in block.transactions.iter().enumerate().skip(1) {
             for tx_in in &tx.tx_in {
                 let prev_out = &tx_in.previous_out_point;
-                if let Some(&in_flight_index) = tx_in_flight.get(&prev_out.hash.0)
-                    && prev_out.tree == dcroxide_wire::TX_TREE_REGULAR
-                    && i > in_flight_index
-                {
+                let in_flight_index = if prev_out.tree == dcroxide_wire::TX_TREE_REGULAR {
+                    match &tx_in_flight {
+                        Some(map) => map.get(&prev_out.hash.0).copied().filter(|&idx| i > idx),
+                        None => regular_tx_hashes[..i]
+                            .iter()
+                            .position(|h| *h == prev_out.hash),
+                    }
+                } else {
+                    None
+                };
+                if let Some(in_flight_index) = in_flight_index {
                     // A spend may bypass the cache only when the
                     // output exists in the view alone, which is
                     // guaranteed only for outputs the transaction
@@ -1707,20 +1964,40 @@ impl UtxoView {
         tx_hashes.assert_for(block);
         tx_types.assert_for(block);
 
-        let spent_buf = core::mem::take(&mut scratch.spent_regular_outs);
-        let created_buf = core::mem::take(&mut scratch.created_regular_outs);
-        let mut a_idx = OutpointIndex::new(
-            block,
-            tx_hashes.regular(),
-            is_treasury_enabled,
-            spent_buf,
-            created_buf,
-        );
-        if !crate::validate::header_approves_parent(&block.header) {
+        let approves_parent = crate::validate::header_approves_parent(&block.header);
+        let regular_hashes = tx_hashes.regular();
+        if let Some(first_tx) = block.transactions.first()
+            && !dcroxide_standalone::is_coin_base_tx(first_tx, is_treasury_enabled)
+        {
+            panic!(
+                "block {} first tx {} is not a coinbase",
+                block.header.block_hash(),
+                regular_hashes[0]
+            );
+        }
+
+        let needs_index = !approves_parent
+            || has_same_block_regular_spend(block, regular_hashes, &mut scratch.regular_tx_hashes);
+
+        let mut a_idx = if needs_index {
+            let spent_buf = core::mem::take(&mut scratch.spent_regular_outs);
+            let created_buf = core::mem::take(&mut scratch.created_regular_outs);
+            Some(OutpointIndex::new(
+                block,
+                regular_hashes,
+                is_treasury_enabled,
+                spent_buf,
+                created_buf,
+            ))
+        } else {
+            None
+        };
+        if !approves_parent {
+            let a_idx_ref = a_idx.as_mut().expect("index built on disapproval");
             // The final state of outpoints is decided by the child when
             // connecting a block that disapproves its parent, including
             // any outpoint spent by the child's stake tree.
-            a_idx.add_stake_spends(block);
+            a_idx_ref.add_stake_spends(block);
             let parent_regular_hashes = collect_tx_hashes(&parent.transactions);
             let p_idx = OutpointIndex::new(
                 parent,
@@ -1736,8 +2013,8 @@ impl UtxoView {
                 regular_hashes: &parent_regular_hashes,
                 stake_hashes: &[],
                 stake_types: &[],
-                outpoint_idx: &p_idx,
-                decided_by_idx: Some(&a_idx),
+                outpoint_idx: Some(&p_idx),
+                decided_by_idx: Some(&*a_idx_ref),
                 is_treasury_enabled: is_parent_treasury_enabled,
                 is_disconnect: true,
                 want_data: &mut scratch.want_data,
@@ -1751,10 +2028,10 @@ impl UtxoView {
                 view: self,
                 sbss_violation,
                 block,
-                regular_hashes: tx_hashes.regular(),
+                regular_hashes,
                 stake_hashes: tx_hashes.stake(),
                 stake_types: tx_types.stake(),
-                outpoint_idx: &a_idx,
+                outpoint_idx: a_idx.as_ref(),
                 decided_by_idx: None,
                 is_treasury_enabled,
                 is_disconnect: false,
@@ -1766,8 +2043,10 @@ impl UtxoView {
             a.assert_stake_outputs();
         }
 
-        scratch.spent_regular_outs = a_idx.spent_outs;
-        scratch.created_regular_outs = a_idx.created_outs;
+        if let Some(a_idx) = a_idx {
+            scratch.spent_regular_outs = a_idx.spent_outs;
+            scratch.created_regular_outs = a_idx.created_outs;
+        }
     }
 
     /// Panic unless the view is consistent with the completed
@@ -1850,7 +2129,7 @@ impl UtxoView {
                 regular_hashes: &parent_regular_hashes,
                 stake_hashes: &[],
                 stake_types: &[],
-                outpoint_idx: &p_idx,
+                outpoint_idx: Some(&p_idx),
                 decided_by_idx: None,
                 is_treasury_enabled: is_parent_treasury_enabled,
                 is_disconnect: false,
@@ -1871,7 +2150,7 @@ impl UtxoView {
                 regular_hashes: tx_hashes.regular(),
                 stake_hashes: tx_hashes.stake(),
                 stake_types: tx_types.stake(),
-                outpoint_idx: &a_idx,
+                outpoint_idx: Some(&a_idx),
                 decided_by_idx: parent_idx.as_ref(),
                 is_treasury_enabled,
                 is_disconnect: true,
@@ -2201,6 +2480,47 @@ fn sbss_violation_lookup(params: &Params) -> impl Fn(i64) -> Option<Hash> + '_ {
 /// tree, and optionally those spent by its stake tree when connecting
 /// a block that disapproves its parent (dcrd `outpointIndex`,
 /// `utxoviewpoint.go:239-346`, since `64ae2d17`).
+/// Return whether any non-coinbase regular transaction in `block`
+/// spends an output whose transaction hash belongs to `block`'s regular
+/// tree.  When `false` (the overwhelming majority of blocks), no
+/// same-block regular spend exists and [`OutpointIndex`] need not be
+/// built or sorted for [`UtxoView::assert_block_connected`].
+fn has_same_block_regular_spend(
+    block: &MsgBlock,
+    regular_tx_hashes: &[Hash],
+    hash_set: &mut TxHashSet,
+) -> bool {
+    if block.transactions.len() <= 1 {
+        return false;
+    }
+    if regular_tx_hashes.len() <= 16 {
+        for tx in &block.transactions[1..] {
+            for tx_in in &tx.tx_in {
+                if tx_in.previous_out_point.tree == dcroxide_wire::TX_TREE_REGULAR
+                    && regular_tx_hashes.contains(&tx_in.previous_out_point.hash)
+                {
+                    return true;
+                }
+            }
+        }
+        return false;
+    }
+    hash_set.clear();
+    for h in regular_tx_hashes {
+        hash_set.insert(h.0);
+    }
+    for tx in &block.transactions[1..] {
+        for tx_in in &tx.tx_in {
+            if tx_in.previous_out_point.tree == dcroxide_wire::TX_TREE_REGULAR
+                && hash_set.contains(&tx_in.previous_out_point.hash.0)
+            {
+                return true;
+            }
+        }
+    }
+    false
+}
+
 struct OutpointIndex {
     spent_outs: Vec<(UtxoKey, u32)>,
     stake_spent_outs: Vec<UtxoKey>,
@@ -2303,7 +2623,7 @@ struct BlockUtxoViewAsserter<'a, F: Fn(i64) -> Option<Hash>> {
     regular_hashes: &'a [Hash],
     stake_hashes: &'a [Hash],
     stake_types: &'a [TxType],
-    outpoint_idx: &'a OutpointIndex,
+    outpoint_idx: Option<&'a OutpointIndex>,
     decided_by_idx: Option<&'a OutpointIndex>,
     is_treasury_enabled: bool,
     is_disconnect: bool,
@@ -2386,7 +2706,8 @@ impl<F: Fn(i64) -> Option<Hash>> BlockUtxoViewAsserter<'_, F> {
 
                 if !stake_tree
                     && prev_out.tree == dcroxide_wire::TX_TREE_REGULAR
-                    && let Some(creator_idx) = self.outpoint_idx.creator(&prev_key)
+                    && let Some(creator_idx) =
+                        self.outpoint_idx.and_then(|idx| idx.creator(&prev_key))
                 {
                     if creator_idx >= tx_idx as u32 {
                         panic!(
@@ -2403,9 +2724,10 @@ impl<F: Fn(i64) -> Option<Hash>> BlockUtxoViewAsserter<'_, F> {
                     continue;
                 }
 
-                let Some(entry) = self.view.entries.get(&prev_key) else {
+                let Some(ve) = self.view.entries.get_mut(&prev_key) else {
                     panic!("{}: input is missing from utxo view", input());
                 };
+                let entry = &ve.entry;
                 let want_spent = !self.is_disconnect;
                 if entry.is_spent() != want_spent && !is_historical_sbss {
                     panic!(
@@ -2420,7 +2742,12 @@ impl<F: Fn(i64) -> Option<Hash>> BlockUtxoViewAsserter<'_, F> {
                 let entry_height = entry.block_height();
                 let entry_index = entry.block_index();
 
-                self.view.expect_modified(&prev_key);
+                if let Some(ca) = &mut self.view.commit_assertions
+                    && !ve.asserted
+                {
+                    ve.asserted = true;
+                    ca.expected_modified_count = ca.expected_modified_count.saturating_add(1);
+                }
                 if !is_modified {
                     panic!("{}: utxo is not marked modified", input());
                 }
@@ -2554,14 +2881,15 @@ impl<F: Fn(i64) -> Option<Hash>> BlockUtxoViewAsserter<'_, F> {
                     continue;
                 }
 
-                let Some(entry) = self.view.entries.get(&out_key) else {
+                let Some(ve) = self.view.entries.get_mut(&out_key) else {
                     panic!("{}: output is missing from utxo view", output());
                 };
+                let entry = &ve.entry;
 
                 let spent = !stake_tree
                     && self
                         .outpoint_idx
-                        .spender(&out_key)
+                        .and_then(|idx| idx.spender(&out_key))
                         .is_some_and(|spender| spender > tx_idx as u32);
                 let want_spent = self.is_disconnect || spent;
                 if entry.is_spent() != want_spent {
@@ -2659,7 +2987,12 @@ impl<F: Fn(i64) -> Option<Hash>> BlockUtxoViewAsserter<'_, F> {
                 // Mark expected modified after the entry checks pass
                 // (we already checked `is_modified` above so panics stay
                 // identical to dcrd).
-                self.view.expect_modified(&out_key);
+                if let Some(ca) = &mut self.view.commit_assertions
+                    && !ve.asserted
+                {
+                    ve.asserted = true;
+                    ca.expected_modified_count = ca.expected_modified_count.saturating_add(1);
+                }
             }
         }
     }
@@ -2927,7 +3260,8 @@ mod tests {
     /// the keys, then look each entry up again and remove it.
     fn commit_by_search(view: &mut UtxoView) -> Vec<(OutPointKey, UtxoEntry)> {
         let mut updates = Vec::new();
-        let keys: Vec<UtxoKey> = view.entries.keys().copied().collect();
+        let mut keys: Vec<UtxoKey> = view.entries.keys().copied().collect();
+        keys.sort_unstable();
         for key in keys {
             let entry = &view.entries[&key];
             if !entry.is_modified() {
@@ -2941,7 +3275,7 @@ mod tests {
                 view.entries.remove(&key);
                 continue;
             }
-            let entry = view.entries.remove(&key).expect("present");
+            let entry = view.entries.remove(&key).expect("present").entry;
             updates.push((key.0, entry));
         }
         updates
@@ -2983,7 +3317,7 @@ mod tests {
             // A few outputs of one transaction, so keys differ in the
             // index and the tree alone too.
             if n > 0 && below(rng, 4) == 0 {
-                hash = view.entries.keys().next_back().expect("an entry").0.0;
+                hash = view.entries.keys().max().expect("an entry").0.0;
             }
             let outpoint = OutPoint {
                 hash: Hash(hash),
@@ -3072,7 +3406,7 @@ mod tests {
     fn commit_refuses_a_zero_conf_spend_that_is_not_spent() {
         let mut rng = SplitMix64(3);
         let mut view = commit_test_view(20, &mut rng, |_| UTXO_STATE_MODIFIED);
-        let last = *view.entries.keys().next_back().expect("an entry");
+        let last = *view.entries.keys().max().expect("an entry");
         view.entries
             .get_mut(&last)
             .expect("the entry")
@@ -3106,7 +3440,8 @@ mod tests {
         let mut rng = SplitMix64(5);
         let zero_conf = UTXO_STATE_MODIFIED | UTXO_STATE_SPENT | UTXO_STATE_SPENT_BY_ZERO_CONF;
         let mut view = commit_test_view(20, &mut rng, |rng| COMMIT_STATES[below(rng, 7)]);
-        let keys: Vec<UtxoKey> = view.entries.keys().copied().collect();
+        let mut keys: Vec<UtxoKey> = view.entries.keys().copied().collect();
+        keys.sort_unstable();
         let (first, last) = (keys[0], keys[keys.len() - 1]);
         for key in [first, last] {
             view.entries
@@ -4459,6 +4794,7 @@ mod tests {
                 })
                 .collect(),
             want_data: alloc::vec![0xff; 4096],
+            regular_tx_hashes: TxHashSet::default(),
         };
         assert_eq!(
             text_with(&mut left_over),
@@ -5493,5 +5829,90 @@ mod tests {
                 tx_hashes.regular()[1]
             )
         );
+    }
+
+    #[test]
+    fn has_same_block_regular_spend_detects_intra_block_spends_only() {
+        let mut scratch = TxHashSet::default();
+        let coinbase = MsgTx {
+            tx_in: vec![TxIn {
+                previous_out_point: OutPoint {
+                    hash: Hash::ZERO,
+                    index: u32::MAX,
+                    tree: 0,
+                },
+                ..TxIn::default()
+            }],
+            ..MsgTx::default()
+        };
+        let tx1 = MsgTx {
+            tx_in: vec![TxIn {
+                previous_out_point: OutPoint {
+                    hash: Hash([0x11; 32]),
+                    index: 0,
+                    tree: 0,
+                },
+                ..TxIn::default()
+            }],
+            ..MsgTx::default()
+        };
+        let tx1_hash = tx1.tx_hash();
+        let tx2_external = MsgTx {
+            tx_in: vec![TxIn {
+                previous_out_point: OutPoint {
+                    hash: Hash([0x22; 32]),
+                    index: 0,
+                    tree: 0,
+                },
+                ..TxIn::default()
+            }],
+            ..MsgTx::default()
+        };
+        let tx2_same_block = MsgTx {
+            tx_in: vec![TxIn {
+                previous_out_point: OutPoint {
+                    hash: tx1_hash,
+                    index: 0,
+                    tree: 0,
+                },
+                ..TxIn::default()
+            }],
+            ..MsgTx::default()
+        };
+
+        let header = dcroxide_wire::BlockHeader::from_bytes(&[0u8; 180])
+            .expect("zero header")
+            .0;
+        let normal_block = MsgBlock {
+            header,
+            transactions: vec![coinbase.clone(), tx1.clone(), tx2_external],
+            stransactions: Vec::new(),
+        };
+        let normal_hashes: Vec<Hash> = normal_block
+            .transactions
+            .iter()
+            .map(MsgTx::tx_hash)
+            .collect();
+        assert!(!has_same_block_regular_spend(
+            &normal_block,
+            &normal_hashes,
+            &mut scratch
+        ));
+
+        let chained_block = MsgBlock {
+            header,
+            transactions: vec![coinbase, tx1, tx2_same_block],
+            stransactions: Vec::new(),
+        };
+        let chained_hashes: Vec<Hash> = chained_block
+            .transactions
+            .iter()
+            .map(MsgTx::tx_hash)
+            .collect();
+        assert!(has_same_block_regular_spend(
+            &chained_block,
+            &chained_hashes,
+            &mut scratch
+        ));
     }
 }
