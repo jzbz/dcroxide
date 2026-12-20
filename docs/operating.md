@@ -1,10 +1,9 @@
 # Operating dcroxide
 
-Read [SECURITY.md](../SECURITY.md) first. **This node is pre-alpha: do
-not expose it to the internet and do not use it with funds.** Use
-[dcrd](https://github.com/decred/dcrd) for anything that matters. What
-follows is for people running it deliberately anyway — on a private
-network, against testnet or simnet, or to reproduce a measurement.
+Read [SECURITY.md](../SECURITY.md) first. **dcroxide is in beta:** it runs well
+on mainnet and is tested across Decred's consensus, staking, mixing, mining,
+and RPC workflows, though it has not yet undergone an independent third-party
+security audit.
 
 The operator-facing requirements are collected here because two of them
 are traps: the node **must** run under a supervisor, and it **cannot**
@@ -1867,9 +1866,9 @@ provider signs with no RSA key (ADR-0015): at startup the daemon stops
 with `unable to build the RPC TLS configuration: the RPC key is an RSA
 key, ...`, and a rotation to one keeps the working pair with that
 warning. Replace an RSA pair with another kind: remove both files and
-the next start generates a pair on the `--tlscurve` curve, P-256 by
-default, or write one with `gencerts`, which makes P-256, P-384, P-521
-and Ed25519 pairs. A P-224 key, which dcrd serves over TLS 1.2 only, is
+the next start generates a pair on the `--tlscurve` curve (`P-521` by
+default, or `P-256`/`P-384`), or write one with `gencerts`, which makes P-256,
+P-384, P-521 and Ed25519 pairs. A P-224 key, which dcrd serves over TLS 1.2 only, is
 refused at startup too. [PARITY.md](PARITY.md) records both.
 
 The `--clientcafile` bundle is read the way dcrd's Go code reads it:

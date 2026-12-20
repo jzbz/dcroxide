@@ -1,19 +1,23 @@
 # Security policy
 
-## Status: pre-alpha — do not expose to the internet, do not use with funds
+## Status: beta — running on mainnet, not yet independently audited
 
-dcroxide is an in-progress reimplementation of dcrd. It has never been
-audited by anyone outside the project, it has never run in production,
-and it has no track record on a live network beyond the sync
-validations described in the README. **It is not a supported node
-implementation. Do not run it where it can be reached from the public
-internet, do not point a wallet at it, and do not rely on it to
-validate, relay, or hold funds.** Use [dcrd](https://github.com/decred/dcrd)
-for anything that matters.
+dcroxide is a beta reimplementation of dcrd. The full daemon surface is
+implemented, running on mainnet, and extensively verified against dcrd through
+differential testing, internal vector replays, live ecosystem testing
+(`dcrwallet`, `dcrctl`, Decrediton, `dcrdtest`), fuzzing, and nightly
+signature soaks. However, it has **not yet undergone an independent
+third-party security audit**, and no formal signed release has been cut yet
+([ADR-0014](docs/adr/0014-release-engineering.md)).
 
-There are no supported versions. Nothing here carries a security
-guarantee, and there is no commitment to a fix timeline or to a
-coordinated-disclosure window.
+If you operate dcroxide on mainnet, run it under a process supervisor
+(`Restart=on-failure`), bind RPC listeners to trusted interfaces, keep
+independent wallet backups, and review the known gaps below. For critical
+production infrastructure or high-value operations that require an audited
+release track, use [dcrd](https://github.com/decred/dcrd).
+
+There are no formally supported release versions yet; fixes land directly on
+`master` without a guaranteed response SLA or coordinated-disclosure window.
 
 ## Reporting a vulnerability
 

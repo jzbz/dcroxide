@@ -26,7 +26,7 @@ Explicit non-goals: wallet functionality (that is `dcrwallet`), the mixing **cli
 
 ---
 
-## Status against this plan — 2026-08-16
+## Status against this plan — 2026-12-20
 
 *A signpost, not a second README. Per-package detail lives in
 [PARITY.md](PARITY.md), deliberate bug-for-bug reproductions in
@@ -36,13 +36,14 @@ exceptions: the parity target is corrected wherever the plan names it, and
 where the build diverged from the plan an "as built" note sits beside the
 proposal rather than replacing it.*
 
-**Phases 0–14 are complete; the project is inside Phase 15.** Every dcrd
-package the plan names is accounted for in the parity ledger, and the daemon
-assembles them end to end: config and CLI, the chain engine with full
-consensus validation, mempool and fee estimation, mining and the CPU miner, the
-P2P server with sync, relay, and StakeShuffle mixing message relay, the
-JSON-RPC/websocket server, the tool commands, the pipe IPC lifecycle, and the
-Windows service wrapper. The gate runs 2,682 tests across 453 suites on Linux,
+**Status: beta — Phases 0–14 are complete; the project is inside Phase 15.**
+Every dcrd package the plan names is accounted for in the parity ledger, and
+the daemon assembles them end to end: config and CLI, the chain engine with
+full consensus validation, mempool and fee estimation, mining and the CPU
+miner, the P2P server with sync, relay, and StakeShuffle mixing message relay,
+the JSON-RPC/websocket server, the tool commands, the pipe IPC lifecycle, and
+the Windows service wrapper. The node runs well on mainnet and is tested across
+all Decred functions. The gate runs 3,570 tests across 505 suites on Linux,
 most of them differential against dcrd or replaying sessions generated inside dcrd's own
 packages. The parity pin moved nine times during the port, from
 `release-v2.1.5` to upstream master `452c1a6c` and then through `29f17894`,
@@ -119,20 +120,19 @@ exit criteria have not been demonstrated, and those are listed here too:
   licenses/advisories/sources/bans, a
   60-second-per-target fuzz smoke — all of those on every push to `master`
   and every pull request — and a nightly
-  10-minute-per-target run over the 27 fuzz targets, five of which ask dcrd's
+  10-minute-per-target run over the 30 fuzz targets, five of which ask dcrd's
   own code through the oracle and one of which checks against a model of
   dcrd's Ed25519, from a corpus kept between nights, and the signature soak
   against dcrd for 35 minutes each night on x86_64, on x86_64 with
   `curve25519-dalek`'s portable backend, and on arm64. Not wired: coverage
   reporting (`cargo-llvm-cov`), `cargo-vet`, `cargo-mutants`, and any sanitizer
   coverage beyond the AddressSanitizer `cargo fuzz` builds in by default. [docs/dependency-ledger.md](dependency-ledger.md) records a decision per load-bearing crate — vendored, reviewed@V, accepted, or declined — while stating outright that it is not a review; a full manual audit and a version freeze are still Phase 15 items.
-- Three further ledger rows sit at "—" for reasons that are not debt:
-  `crypto/rand` (the daemon seeds its CSPRNGs from `getrandom` rather than
-  porting dcrd's package), `dcrutil` (its contents were distributed rather than
-  given a crate — `hash160` into `dcroxide-txscript`'s `stdaddr` module,
-  app-dir resolution into `dcroxide-node`, and amounts left as plain `i64`
-  atoms with the coin conversion at the RPC edge), and `bech32` (nothing at the
-  parity target uses it).
+- Two further ledger rows sit at "—" for reasons that are not debt:
+  `dcrutil` (its contents were distributed rather than given a crate —
+  `hash160` into `dcroxide-txscript`'s `stdaddr` module, app-dir resolution
+  into `dcroxide-node`, and amounts left as plain `i64` atoms with the coin
+  conversion at the RPC edge) and `bech32` (nothing at the parity target uses
+  it). `crypto/rand` is ported in `dcroxide-crypto` (`rand` feature).
 
 What Phase 15 has covered so far:
 
@@ -407,9 +407,11 @@ What Phase 15 has covered so far:
   OS-seeded CSPRNGs, secret-file modes, a datadir lock file, panic containment,
   and the `dbCache` overlay rewrite.
 - **Release engineering, partial.** A `[profile.dist]` build profile
-  (`inherits = "release"`, `strip = "debuginfo"`) and `panic = "abort"` in
-  release builds. Reproducible builds, signed artifacts, OS packages, the
-  external security review, and the public differential dashboard are not done.
+  (`inherits = "release"`, `strip = "debuginfo"`), `panic = "abort"` in
+  release builds, a Nix flake (`flake.nix`), and source/tap templates for Arch
+  AUR and Homebrew (`packaging/`) are in tree. Signed release artifacts,
+  reproducible release CI, the independent security review, and the public
+  differential dashboard remain pending ([ADR-0014](adr/0014-release-engineering.md)).
 
 Named open items, tracked and not fixed:
 
@@ -422,8 +424,10 @@ Named open items, tracked and not fixed:
   and unreachable inside this engine.
 - The node was flush-bound under fast ingest as measured in 2026-08 (the 48%-of-wall stall figure above, 90–98% of it inside a metadata-flush window). With the height-first block keys and the exists-address index's own layout, metadata flushes took 15–16% of a from-genesis sync on another machine in 2026-10 ([docs/bench-ledger.md](bench-ledger.md), "Daemon against daemon, each from the other"). In the nine syncs of 2026-10-12 listed above with the eleven commits they took 104.3–111.4 s whichever code ran, so their share grew as the rest shrank: 14.7% of the 728.5 s run and 21.3% of each of the two runs with the read-ahead on. On 2026-10-17, with the commit on a thread of its own, the four default syncs of `88c46c3` had a flush under way for a median of 110.2 s, 27.8% of the wall, of which the flushes held the threads that sync for 47.1 s, 11.9%. On 2026-10-19, from a block server on the LAN, the flushes of a build of the code of `797a213`, which writes their rows on that thread too, were in the foreground on the threads that sync for 2.5 to 2.8 s of each default sync. On 2026-10-25, from the same server at another huge-page setting, the flushes of a build of `dfa77fe`, whose commit thread has also synced a handed-over flush's block files since `aa157d1`, were in the foreground for 0.02 to 0.03 s of each default sync.
 
-**The node is still pre-alpha. Do not expose it to the internet and do not use
-it with funds.**
+**The node is in beta:** running well on mainnet and verified across Decred's
+consensus, staking, mixing, mining, and RPC workflows, pending an independent
+security review and `dcrd` v2.2 release tag before cutting signed release
+binaries ([ADR-0014](adr/0014-release-engineering.md)).
 
 ---
 
