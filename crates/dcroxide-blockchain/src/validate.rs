@@ -452,7 +452,7 @@ fn check_proof_of_stake_tx(
 
 /// Ensure ticket purchases in the block commit at least the stake
 /// difficulty specified by the header and the network minimum (block-level
-/// wrapper over per-ticket [`check_proof_of_stake_tx`]).
+/// wrapper over per-ticket `check_proof_of_stake_tx`).
 pub fn check_proof_of_stake(block: &MsgBlock, min_stake_diff: i64) -> Result<(), RuleError> {
     let header = &block.header;
     for stx in &block.stransactions {

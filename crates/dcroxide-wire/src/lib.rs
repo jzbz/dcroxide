@@ -6,8 +6,7 @@
 //! [`Message::serialize_size`], the refusal of a negative outpoint
 //! tree (`3dde63a8`, `ErrNegativeTxTree`), ported as [`read_out_point`]
 //! and [`write_out_point`], and the refusal of an empty `mixdcnet`
-//! message at decode (`047522e2`, `ErrInvalidMsg`), ported in
-//! [`MsgMixDCNet::decode`].
+//! message at decode (`047522e2`, `ErrInvalidMsg`) on [`MsgMixDCNet`].
 //!
 //! Implemented: variable-length integers, transactions ([`MsgTx`])
 //! with all three serialization types, their BLAKE-256 hashes and the
