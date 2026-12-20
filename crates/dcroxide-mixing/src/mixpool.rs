@@ -2490,16 +2490,13 @@ impl<B: MixBlockChain> Pool<B> {
                     strikes: Vec::new(),
                 })),
             };
-            let merged_ops: Vec<OutPointKey> = {
-                let mut m = merged.lock().expect("strike set poisoned");
-                m.strikes.push(epoch);
-                for utxo in &pr.utxos {
-                    m.set.insert(op_key(&utxo.out_point));
-                }
-                m.set.iter().copied().collect()
-            };
-            for op in merged_ops {
-                self.strikes.insert(op, merged.clone());
+            merged
+                .lock()
+                .expect("strike set poisoned")
+                .strikes
+                .push(epoch);
+            for utxo in &pr.utxos {
+                self.strikes.insert(op_key(&utxo.out_point), merged.clone());
             }
         }
 
@@ -2531,36 +2528,15 @@ impl<B: MixBlockChain> Pool<B> {
     /// without adding any new strikes (dcrd
     /// `mergeAcceptedPRStrikes`).
     fn merge_accepted_pr_strikes(&mut self, pr: &MsgMixPairReq) {
-        let mut ss: Vec<StrikeSetRef> = Vec::new();
         for utxo in &pr.utxos {
-            if let Some(s) = self.strikes.get(&op_key(&utxo.out_point))
-                && !ss.iter().any(|other| Arc::ptr_eq(other, s))
-            {
-                ss.push(s.clone());
+            let Some(s) = self.strikes.get(&op_key(&utxo.out_point)) else {
+                continue;
+            };
+            let mut s = s.lock().expect("strike set poisoned");
+            for other in &pr.utxos {
+                s.set.insert(op_key(&other.out_point));
             }
-        }
-        let Some(first) = ss.first() else {
             return;
-        };
-        for other in &ss[1..] {
-            let other_set = other.lock().expect("strike set poisoned");
-            let mut first_mut = first.lock().expect("strike set poisoned");
-            for op in &other_set.set {
-                first_mut.set.insert(*op);
-            }
-            let mut strikes = first_mut.strikes.clone();
-            strikes.extend_from_slice(&other_set.strikes);
-            first_mut.strikes = sort_uniq(strikes);
-        }
-        let merged_ops: Vec<OutPointKey> = {
-            let mut first_mut = first.lock().expect("strike set poisoned");
-            for utxo in &pr.utxos {
-                first_mut.set.insert(op_key(&utxo.out_point));
-            }
-            first_mut.set.iter().copied().collect()
-        };
-        for op in merged_ops {
-            self.strikes.insert(op, first.clone());
         }
     }
 
@@ -3307,8 +3283,15 @@ mod tests {
         assert_eq!(active[&b.1].1.len(), 1);
     }
 
+    /// Regression test for dcrd `mixing/mixpool/observer.go:367-435`:
+    /// - `merge_accepted_pr_strikes` records co-owned outpoints only in
+    ///   the first matched `StrikeSet::set` without writing `self.strikes`
+    ///   or merging distinct strike sets before misbehavior occurs.
+    /// - `update_strikes` writes only `pr.utxos` into `self.strikes` so
+    ///   outpoints previously cleared by `remove_strikes_for_mix` or a
+    ///   completed mix are never resurrected from `StrikeSet::set`.
     #[test]
-    fn merge_accepted_pr_strikes_and_update_strikes_propagate_transitively() {
+    fn observer_strikes_match_dcrd_without_premature_merge_or_resurrection() {
         let mut pool = pool();
         let (k, id) = key(10);
         let op = |tag: u8| OutPoint {
@@ -3323,66 +3306,85 @@ mod tests {
             signature: vec![0x30; 64],
             opcode: 0,
         };
+        let spend = |o: OutPoint| MsgTx {
+            tx_in: vec![dcroxide_wire::TxIn {
+                previous_out_point: o,
+                ..dcroxide_wire::TxIn::default()
+            }],
+            ..MsgTx::default()
+        };
 
-        // Case 1: merge_accepted_pr_strikes must bind co-owned op_b to op_a's StrikeSet.
+        // Case 1: merge_accepted_pr_strikes must not insert co-owned
+        // clean outpoints into self.strikes or merge two 1-strike sets
+        // before misbehavior happens.
         let op_a = op(1);
         let op_b = op(2);
+        let op_x = op(3);
+        let op_y = op(4);
         let strike_a = Arc::new(Mutex::new(StrikeSet {
             set: HashSet::from([op_key(&op_a)]),
-            strikes: vec![NOW_SECS - 30, NOW_SECS - 20, NOW_SECS - 10],
+            strikes: vec![NOW_SECS - 30, NOW_SECS - 20],
         }));
-        pool.strikes.insert(op_key(&op_a), strike_a);
+        pool.strikes.insert(op_key(&op_a), Arc::clone(&strike_a));
 
-        let mut pr = pair_request(&k, id, 1);
-        pr.utxos = vec![utxo(op_a), utxo(op_b)];
-        pool.merge_accepted_pr_strikes(&pr);
+        let mut pr_ab = pair_request(&k, id, 1);
+        pr_ab.utxos = vec![utxo(op_a), utxo(op_b)];
+        pool.merge_accepted_pr_strikes(&pr_ab);
 
-        let spend_b = MsgTx {
-            tx_in: vec![dcroxide_wire::TxIn {
-                previous_out_point: op_b,
-                ..dcroxide_wire::TxIn::default()
-            }],
-            ..MsgTx::default()
-        };
+        assert!(pool.misbehaving_tx(&spend(op_a)));
         assert!(
-            pool.misbehaving_tx(&spend_b),
-            "op_b co-owned with struck op_a must be flagged as misbehaving"
+            !pool.misbehaving_tx(&spend(op_b)),
+            "accepting a PR must not insert clean co-owned op_b into self.strikes"
+        );
+        assert!(
+            strike_a.lock().expect("lock").set.contains(&op_key(&op_b)),
+            "dcrd mergeAcceptedPRStrikes still records op_b in s.set"
         );
 
-        // Case 2: update_strikes merging two StrikeSets must rebind non-PR members (op_c).
-        let op_c = op(3);
-        let op_d = op(4);
-        let op_e = op(5);
-        let set_cd = Arc::new(Mutex::new(StrikeSet {
-            set: HashSet::from([op_key(&op_c), op_key(&op_d)]),
+        let strike_x = Arc::new(Mutex::new(StrikeSet {
+            set: HashSet::new(),
             strikes: vec![NOW_SECS - 30],
         }));
-        pool.strikes.insert(op_key(&op_c), Arc::clone(&set_cd));
-        pool.strikes.insert(op_key(&op_d), set_cd);
-        let set_e = Arc::new(Mutex::new(StrikeSet {
-            set: HashSet::from([op_key(&op_e)]),
+        let strike_y = Arc::new(Mutex::new(StrikeSet {
+            set: HashSet::new(),
             strikes: vec![NOW_SECS - 20],
         }));
-        pool.strikes.insert(op_key(&op_e), set_e);
-
-        // PR lists op_e first so set_e becomes `first` and set_cd is `other`,
-        // leaving op_c outside pr.utxos.
-        let mut pr_de = pair_request(&k, id, 2);
-        pr_de.utxos = vec![utxo(op_e), utxo(op_d)];
-        let mut misbehaving = ActivePeers::new();
-        misbehaving.insert([9u8; 33], (pr_de, Vec::new()));
-        pool.update_strikes(NOW_SECS, &misbehaving, &HashMap::new(), &HashMap::new());
-
-        let spend_c = MsgTx {
-            tx_in: vec![dcroxide_wire::TxIn {
-                previous_out_point: op_c,
-                ..dcroxide_wire::TxIn::default()
-            }],
-            ..MsgTx::default()
-        };
+        pool.strikes.insert(op_key(&op_x), strike_x);
+        pool.strikes.insert(op_key(&op_y), strike_y);
+        let mut pr_xy = pair_request(&k, id, 2);
+        pr_xy.utxos = vec![utxo(op_x), utxo(op_y)];
+        pool.merge_accepted_pr_strikes(&pr_xy);
         assert!(
-            pool.misbehaving_tx(&spend_c),
-            "op_c must be rebound to the merged 3-strike set when op_d merges with op_e"
+            !pool.misbehaving_tx(&spend(op_x)) && !pool.misbehaving_tx(&spend(op_y)),
+            "accepting a PR must not merge two 1-strike sets into a 2-strike ban"
+        );
+
+        // Case 2: once op_a is cleared by a mined mix, subsequent PR
+        // acceptance or misbehavior involving a sibling from the same
+        // StrikeSet must not resurrect op_a.
+        let op_c = op(5);
+        pool.strikes.insert(op_key(&op_b), Arc::clone(&strike_a));
+        pool.remove_strikes_for_mix(&spend(op_a));
+        assert!(!pool.misbehaving_tx(&spend(op_a)));
+
+        let mut pr_bc = pair_request(&k, id, 3);
+        pr_bc.utxos = vec![utxo(op_b), utxo(op_c)];
+        pool.merge_accepted_pr_strikes(&pr_bc);
+        assert!(
+            !pool.misbehaving_tx(&spend(op_a)),
+            "merge_accepted_pr_strikes must not resurrect cleared op_a"
+        );
+
+        let mut misbehaving = ActivePeers::new();
+        misbehaving.insert([9u8; 33], (pr_bc, Vec::new()));
+        pool.update_strikes(NOW_SECS, &misbehaving, &HashMap::new(), &HashMap::new());
+        assert!(
+            !pool.misbehaving_tx(&spend(op_a)),
+            "update_strikes must not resurrect cleared op_a from s.set"
+        );
+        assert!(
+            pool.misbehaving_tx(&spend(op_b)) && pool.misbehaving_tx(&spend(op_c)),
+            "misbehaving PR UTXOs op_b and op_c both get the merged strike set"
         );
     }
 }
