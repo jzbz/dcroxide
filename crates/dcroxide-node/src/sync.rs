@@ -243,6 +243,36 @@ impl SyncChain for NodeSyncChain {
         })
     }
 
+    fn process_block_headers(
+        &mut self,
+        headers: &[BlockHeader],
+        header_hashes: &[Hash],
+    ) -> Result<(), (usize, ProcessBlockFailure)> {
+        let (idx, err, db) = {
+            let mut chain = self.locked();
+            match chain.process_block_headers_with_hashes(
+                headers,
+                header_hashes,
+                adjusted_time_unix(),
+                &self.params,
+            ) {
+                Ok(()) => return Ok(()),
+                Err((idx, err)) => (idx, err, chain.db.clone()),
+            }
+        };
+
+        let storage_failed = storage_failed(db);
+        Err((
+            idx,
+            ProcessBlockFailure {
+                is_duplicate_block: false,
+                is_rule_error: !storage_failed && err.kind.is_rule_violation(),
+                is_corruption: is_corruption(&err),
+                message: err.description,
+            },
+        ))
+    }
+
     fn process_block(&mut self, block: &ArrivedBlock) -> Result<i64, ProcessBlockFailure> {
         // The chain keeps this very allocation in its mirror of recent
         // blocks (dcrd's `ProcessBlock` caching the `*dcrutil.Block` it

@@ -541,6 +541,22 @@ pub(crate) fn decompress(x: &[u8; 32], odd: bool) -> Option<KeyPoint> {
     p
 }
 
+/// Whether a curve point exists with big-endian x-coordinate `x` (`x < P`),
+/// without computing `y`.  Builds with debug assertions cross-check against
+/// `k256_decompress`.
+pub(crate) fn has_valid_x(x: &[u8; 32]) -> bool {
+    if !forced_fallback() {
+        let ok = vartime::Affine::is_valid_x_var(x);
+        debug_assert_eq!(
+            ok,
+            k256_decompress(x, false).is_some(),
+            "the vartime crate and k256 disagree on whether x has a curve point"
+        );
+        return ok;
+    }
+    k256_decompress(x, false).is_some()
+}
+
 /// k256's decompression, the code before the vartime crate's.
 fn k256_decompress(x: &[u8; 32], odd: bool) -> Option<AffinePoint> {
     Option::<AffinePoint>::from(AffinePoint::decompress(

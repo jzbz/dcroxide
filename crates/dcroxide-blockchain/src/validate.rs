@@ -474,7 +474,7 @@ pub fn check_proof_of_work_sanity(
     pow_limit: &BigInt,
     skip_pow_check: bool,
 ) -> Result<(), RuleError> {
-    check_proof_of_work_sanity_hashed(header, None, pow_limit, skip_pow_check)
+    check_proof_of_work_sanity_hashed(header, None, None, pow_limit, skip_pow_check)
 }
 
 /// [`check_proof_of_work_sanity`], taking the header's block hash from
@@ -485,6 +485,7 @@ pub fn check_proof_of_work_sanity(
 fn check_proof_of_work_sanity_hashed(
     header: &dcroxide_wire::BlockHeader,
     block_hash: Option<&Hash>,
+    pow_hash_v2: Option<&Hash>,
     pow_limit: &BigInt,
     skip_pow_check: bool,
 ) -> Result<(), RuleError> {
@@ -499,8 +500,11 @@ fn check_proof_of_work_sanity_hashed(
     };
     let mut result = dcroxide_standalone::check_proof_of_work(&pow_hash_v1, header.bits, pow_limit);
     if result.is_err() {
-        let pow_hash_v2 = header.pow_hash_v2();
-        result = dcroxide_standalone::check_proof_of_work(&pow_hash_v2, header.bits, pow_limit);
+        let v2 = match pow_hash_v2 {
+            Some(hash) => *hash,
+            None => header.pow_hash_v2(),
+        };
+        result = dcroxide_standalone::check_proof_of_work(&v2, header.bits, pow_limit);
     }
     result.map_err(standalone_to_chain_rule_error)
 }
@@ -527,7 +531,19 @@ pub fn check_block_header_sanity(
     skip_pow_check: bool,
     params: &Params,
 ) -> Result<(), RuleError> {
-    check_block_header_sanity_hashed(header, None, adjusted_time_unix, skip_pow_check, params)
+    let pow_limit = BigInt::from_bytes_be(
+        dcroxide_standalone::Sign::Plus,
+        &params.pow_limit.to_be_bytes(),
+    );
+    check_block_header_sanity_hashed(
+        header,
+        None,
+        None,
+        &pow_limit,
+        adjusted_time_unix,
+        skip_pow_check,
+        params,
+    )
 }
 
 /// [`check_block_header_sanity`] for a header whose block hash the
@@ -539,9 +555,34 @@ pub fn check_block_header_sanity(
 /// hashes the serialized header directly and not through
 /// `BlockHeader::block_hash`, so that it is not among the hashes the
 /// tests count: it is not one a caller asked for.
+#[cfg(any(test, doc))]
 pub(crate) fn check_block_header_sanity_with_hash(
     header: &dcroxide_wire::BlockHeader,
     block_hash: &Hash,
+    adjusted_time_unix: i64,
+    skip_pow_check: bool,
+    params: &Params,
+) -> Result<(), RuleError> {
+    let pow_limit = BigInt::from_bytes_be(
+        dcroxide_standalone::Sign::Plus,
+        &params.pow_limit.to_be_bytes(),
+    );
+    check_block_header_sanity_with_hashes(
+        header,
+        block_hash,
+        None,
+        &pow_limit,
+        adjusted_time_unix,
+        skip_pow_check,
+        params,
+    )
+}
+
+pub(crate) fn check_block_header_sanity_with_hashes(
+    header: &dcroxide_wire::BlockHeader,
+    block_hash: &Hash,
+    pow_hash_v2: Option<&Hash>,
+    pow_limit: &BigInt,
     adjusted_time_unix: i64,
     skip_pow_check: bool,
     params: &Params,
@@ -551,9 +592,18 @@ pub(crate) fn check_block_header_sanity_with_hash(
         dcroxide_chainhash::hash_h(&header.serialize()),
         "the hash handed to the header sanity checks is not the header's"
     );
+    if let Some(v2) = pow_hash_v2 {
+        debug_assert_eq!(
+            *v2,
+            header.pow_hash_v2(),
+            "the v2 pow hash handed to the header sanity checks is not the header's"
+        );
+    }
     check_block_header_sanity_hashed(
         header,
         Some(block_hash),
+        pow_hash_v2,
+        pow_limit,
         adjusted_time_unix,
         skip_pow_check,
         params,
@@ -562,9 +612,12 @@ pub(crate) fn check_block_header_sanity_with_hash(
 
 /// The body of [`check_block_header_sanity`] and
 /// [`check_block_header_sanity_with_hash`].
+#[allow(clippy::too_many_arguments)]
 fn check_block_header_sanity_hashed(
     header: &dcroxide_wire::BlockHeader,
     block_hash: Option<&Hash>,
+    pow_hash_v2: Option<&Hash>,
+    pow_limit: &BigInt,
     adjusted_time_unix: i64,
     skip_pow_check: bool,
     params: &Params,
@@ -580,11 +633,7 @@ fn check_block_header_sanity_hashed(
     // Ensure the proof of work bits in the block header is in min/max
     // range and the block hash is less than the target value described
     // by the bits.
-    let pow_limit = BigInt::from_bytes_be(
-        dcroxide_standalone::Sign::Plus,
-        &params.pow_limit.to_be_bytes(),
-    );
-    check_proof_of_work_sanity_hashed(header, block_hash, &pow_limit, skip_pow_check)?;
+    check_proof_of_work_sanity_hashed(header, block_hash, pow_hash_v2, pow_limit, skip_pow_check)?;
 
     // Ensure the block time is not too far in the future.
     #[allow(

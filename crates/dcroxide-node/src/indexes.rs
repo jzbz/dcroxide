@@ -429,13 +429,15 @@ impl IndexThread {
         // somewhere to wait while the thread is busy.  A rendezvous queue
         // would refuse it, and the thread would then park in `recv` with
         // nothing to wake it.
-        let (queue, entries) = mpsc::sync_channel(capacity.max(1));
+        let cap = capacity.max(1);
+        let (queue, entries) = mpsc::sync_channel(cap);
         let interrupt = subscriber
             .lock()
             .expect("index subscriber mutex poisoned")
             .interrupt();
         let stop = Arc::new(AtomicBool::new(false));
         let (overlay, stopped) = (unconfirmed.clone(), Arc::clone(&stop));
+        let max_batch = (cap / 2).clamp(1, 16);
         // The name the database totals this thread's waits for its
         // writer under.
         let thread = std::thread::Builder::new()
@@ -447,6 +449,7 @@ impl IndexThread {
                     overlay.as_ref(),
                     &interrupt,
                     &stopped,
+                    max_batch,
                 );
             })?;
         Ok(IndexThread {
@@ -501,14 +504,59 @@ fn run_index_thread(
     unconfirmed: Option<&ExistsAddrUnconfirmed>,
     interrupt: &Interrupt,
     stop: &AtomicBool,
+    max_batch: usize,
 ) {
-    while let Ok(entry) = entries.recv() {
+    let mut pending: Option<IndexMsg> = None;
+    let mut batch_ntfns: Vec<IndexNtfn> = Vec::with_capacity(max_batch);
+    let mut batch_copies: Vec<Option<ExistsAddrOverlayCopy>> = Vec::with_capacity(max_batch);
+    loop {
+        let entry = match pending.take() {
+            Some(msg) => msg,
+            None => match entries.recv() {
+                Ok(msg) => msg,
+                Err(_) => break,
+            },
+        };
         // dcrd's `case <-ctx.Done(): return`: nothing more is processed
         // once shutdown is requested, and what is queued is dropped.
         if stop.load(Ordering::SeqCst) || interrupt.load(Ordering::SeqCst) {
             break;
         }
         match entry {
+            IndexMsg::Ntfn(ntfn, copy) if ntfn.ntfn_type == CONNECT_NTFN && max_batch > 1 => {
+                batch_ntfns.clear();
+                batch_copies.clear();
+                batch_ntfns.push(ntfn);
+                batch_copies.push(copy);
+                while batch_ntfns.len() < max_batch {
+                    match entries.try_recv() {
+                        Ok(IndexMsg::Ntfn(next_ntfn, next_copy))
+                            if next_ntfn.ntfn_type == CONNECT_NTFN =>
+                        {
+                            batch_ntfns.push(next_ntfn);
+                            batch_copies.push(next_copy);
+                        }
+                        Ok(other) => {
+                            pending = Some(other);
+                            break;
+                        }
+                        Err(_) => break,
+                    }
+                }
+                if stop.load(Ordering::SeqCst) || interrupt.load(Ordering::SeqCst) {
+                    break;
+                }
+                if batch_ntfns.len() == 1 {
+                    let ntfn = &batch_ntfns[0];
+                    let copy = batch_copies[0].take();
+                    deliver_index_ntfn(subscriber, ntfn, unconfirmed.zip(copy));
+                } else {
+                    let mut sub = subscriber.lock().expect("index subscriber mutex poisoned");
+                    sub.notify_connect_batch(&batch_ntfns, &mut batch_copies, unconfirmed, |e| {
+                        crate::logging::error("INDX", &e.to_string());
+                    });
+                }
+            }
             IndexMsg::Ntfn(ntfn, copy) => {
                 deliver_index_ntfn(subscriber, &ntfn, unconfirmed.zip(copy));
             }

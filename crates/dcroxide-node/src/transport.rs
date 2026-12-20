@@ -356,6 +356,56 @@ pub(crate) struct BlockFrame {
     pub(crate) net: CurrencyNet,
 }
 
+/// An undecoded `block` frame whose 24-byte header has passed
+/// [`wire_read_message_header`] and whose payload bytes have been read off the
+/// stream, ready for BLAKE-256 payload checksum verification and [`MsgBlock`]
+/// decoding on a worker thread.
+pub(crate) struct RawBlockFrame {
+    pub(crate) buf: Vec<u8>,
+    pub(crate) pver: u32,
+    pub(crate) net: CurrencyNet,
+}
+
+impl RawBlockFrame {
+    /// Verify the BLAKE-256 payload checksum and decode the [`MsgBlock`],
+    /// returning `(MsgBlock, BlockFrame, decode_nanos)` or the exact
+    /// [`dcroxide_peer::ReadError`] [`WireTransport`] produces.
+    pub(crate) fn decode(
+        self,
+    ) -> Result<(dcroxide_wire::MsgBlock, BlockFrame, u64), dcroxide_peer::ReadError> {
+        let began = Instant::now();
+        let decoded = wire_read_message(&self.buf, self.pver, self.net);
+        let decode_nanos = u64::try_from(began.elapsed().as_nanos()).unwrap_or(u64::MAX);
+        let (msg, _) = decoded.map_err(|e| {
+            if e.kind_name().is_empty() {
+                dcroxide_peer::ReadError::io(e.to_string())
+            } else {
+                dcroxide_peer::ReadError::wire(e.to_string())
+            }
+        })?;
+        let Message::Block(block) = msg else {
+            return Err(dcroxide_peer::ReadError::wire("expected block message"));
+        };
+        let frame = BlockFrame {
+            buf: self.buf,
+            payload_at: MESSAGE_HEADER_SIZE,
+            net: self.net,
+        };
+        Ok((block, frame, decode_nanos))
+    }
+}
+
+/// Either a decoded wire message or a raw `"block"` frame deferred for
+/// worker-thread checksum and decode.
+#[allow(
+    clippy::large_enum_variant,
+    reason = "ephemeral stack return value from read_frame_paced; boxing would allocate per message"
+)]
+pub(crate) enum ReadFrame {
+    Decoded(Message),
+    RawBlock(RawBlockFrame),
+}
+
 // A block-file record is laid out around the payload in the frame's own
 // buffer, with its leading fields over the end of the message header.
 const _: () = assert!(MESSAGE_HEADER_SIZE >= BlockRecord::PREFIX_LEN);
@@ -726,7 +776,8 @@ impl<S: Read + Write + SocketTimeout> WireTransport<S> {
         &mut self,
         got: &mut usize,
         start: BudgetStart<'_>,
-    ) -> Result<Message, dcroxide_peer::ReadError> {
+        defer_block: bool,
+    ) -> Result<ReadFrame, dcroxide_peer::ReadError> {
         // One absolute deadline covers the whole message — header and
         // payload (dcrd's single `SetReadDeadline` before
         // `ReadMessageN`).  It is fixed here for a read whose budget
@@ -786,6 +837,14 @@ impl<S: Read + Write + SocketTimeout> WireTransport<S> {
             .map_err(|e| dcroxide_peer::ReadError::io(e.to_string()))?;
         }
 
+        if defer_block && for_waiter && header.command == "block" {
+            return Ok(ReadFrame::RawBlock(RawBlockFrame {
+                buf,
+                pver: self.pver,
+                net: self.net,
+            }));
+        }
+
         // A codec failure is a wire-protocol violation the daemon bans
         // on -- but only when it carries a dcrd `wire.ErrorCode`.
         // dcrd's `wire/message.go` returns `BtcDecode`'s error raw, so a
@@ -828,7 +887,7 @@ impl<S: Read + Write + SocketTimeout> WireTransport<S> {
                 net: self.net,
             });
         }
-        Ok(msg)
+        Ok(ReadFrame::Decoded(msg))
     }
 
     /// Read the next message as [`MsgTransport::read_message`] does,
@@ -838,6 +897,26 @@ impl<S: Read + Write + SocketTimeout> WireTransport<S> {
         &mut self,
         start: BudgetStart<'_>,
     ) -> Result<Message, dcroxide_peer::ReadError> {
+        match self.read_frame_paced(start, false)? {
+            ReadFrame::Decoded(msg) => Ok(msg),
+            ReadFrame::RawBlock(raw) => {
+                let (block, frame, decode_nanos) = raw.decode()?;
+                self.decode_nanos = self.decode_nanos.saturating_add(decode_nanos);
+                self.block_frame = Some(frame);
+                Ok(Message::Block(block))
+            }
+        }
+    }
+
+    /// Read the next frame with the idle budget started as `start` says,
+    /// returning [`ReadFrame::RawBlock`] without running payload checksum or
+    /// [`MsgBlock`] decoding when `defer_block` is set and the frame is a
+    /// `"block"` read for a waiter.
+    pub(crate) fn read_frame_paced(
+        &mut self,
+        start: BudgetStart<'_>,
+        defer_block: bool,
+    ) -> Result<ReadFrame, dcroxide_peer::ReadError> {
         // Every byte taken off the wire counts, including those of a
         // read that fails: a bad checksum, an unknown command, a payload
         // cut short.  dcrd's `readMessage` adds `ReadMessageN`'s `n` to
@@ -848,7 +927,7 @@ impl<S: Read + Write + SocketTimeout> WireTransport<S> {
         // A frame the read before this one kept and nobody took belongs
         // to that read's block, not to whatever this one gives.
         self.block_frame = None;
-        let result = self.read_framed(&mut got, start);
+        let result = self.read_framed(&mut got, start, defer_block);
         self.bytes_read = self.bytes_read.saturating_add(got as u64);
         if let Some(totals) = &self.net_totals {
             totals

@@ -69,14 +69,56 @@ const NODE_SIZE: u64 = NODE_FIELDS_SIZE + 32 + NODE_VALUE_SIZE;
 
 /// A node; cloned only by `Arc::make_mut`, when an operation in place
 /// has to change a node another version holds too.
+///
+/// Field layout (`#[repr(C)]`) places `left`, `right`, `key_head` (the
+/// first eight bytes of `key` as a big-endian `u64`), `priority`, `size`,
+/// `left_size` (the cached subtree size of `left`), and `value` inside the
+/// first 64-byte cache line of `Arc<TreapNode>` alongside `Arc`'s two
+/// reference counts.  `get_by_index` therefore reads `left_size` without
+/// dereferencing `left` and touches a single cache line per descent step,
+/// and key-guided descents touch `key[8..]` only on the rare node whose
+/// top 64 key bits match.
+#[repr(C)]
 #[derive(Clone)]
 struct TreapNode {
-    key: Key,
-    value: Value,
-    priority: u32,
-    size: u32,
     left: Option<Arc<TreapNode>>,
     right: Option<Arc<TreapNode>>,
+    key_head: u64,
+    priority: u32,
+    size: u32,
+    left_size: u32,
+    value: Value,
+    key: Key,
+}
+
+#[inline]
+fn key_head(key: &Key) -> u64 {
+    let first: &[u8; 8] = key.first_chunk::<8>().expect("32-byte key");
+    u64::from_be_bytes(*first)
+}
+
+impl TreapNode {
+    #[inline]
+    fn new(
+        key: Key,
+        value: Value,
+        priority: u32,
+        size: u32,
+        left: Option<Arc<TreapNode>>,
+        right: Option<Arc<TreapNode>>,
+    ) -> TreapNode {
+        let left_size = subtree_size(&left);
+        TreapNode {
+            left,
+            right,
+            key_head: key_head(&key),
+            priority,
+            size,
+            left_size,
+            value,
+            key,
+        }
+    }
 }
 
 impl Drop for TreapNode {
@@ -115,13 +157,17 @@ fn subtree_size(node: &Option<Arc<TreapNode>>) -> u32 {
 /// node a descent visits.  This one reads the key as four big-endian
 /// words, which compare as the bytes they are made of do, and is
 /// inlined into the descent.
+/// Compare a target `(key_head, key)` against a node whose top 64 bits
+/// are cached in `node.key_head`, touching `node.key` only when the top
+/// 64 bits match.
 #[inline]
-fn compare_keys(a: &Key, b: &Key) -> Ordering {
-    let (a_words, _) = a.as_chunks::<8>();
-    let (b_words, _) = b.as_chunks::<8>();
+fn compare_key_with_node(target_head: u64, target_key: &Key, node: &TreapNode) -> Ordering {
+    if target_head != node.key_head {
+        return target_head.cmp(&node.key_head);
+    }
+    let (a_words, _) = target_key[8..].as_chunks::<8>();
+    let (b_words, _) = node.key[8..].as_chunks::<8>();
     for (a_word, b_word) in a_words.iter().zip(b_words) {
-        // Big-endian, so the first byte that differs decides, as it
-        // does between the byte strings.
         let a_word = u64::from_be_bytes(*a_word);
         let b_word = u64::from_be_bytes(*b_word);
         if a_word != b_word {
@@ -129,6 +175,12 @@ fn compare_keys(a: &Key, b: &Key) -> Ordering {
         }
     }
     Ordering::Equal
+}
+
+#[cfg(test)]
+fn compare_keys(a: &Key, b: &Key) -> Ordering {
+    let dummy = TreapNode::new(*b, Value::new(0), 0, 1, None, None);
+    compare_key_with_node(key_head(a), a, &dummy)
 }
 
 /// The number of nodes a [`NodeStack`] holds in place (dcrd
@@ -297,9 +349,10 @@ impl Immutable {
     }
 
     fn get(&self, key: &Key) -> Option<&TreapNode> {
+        let head = key_head(key);
         let mut node = self.root.as_deref();
         while let Some(n) = node {
-            node = match compare_keys(key, &n.key) {
+            node = match compare_key_with_node(head, key, n) {
                 Ordering::Less => n.left.as_deref(),
                 Ordering::Greater => n.right.as_deref(),
                 Ordering::Equal => return Some(n),
@@ -312,9 +365,10 @@ impl Immutable {
     /// with whether the descent went to its left, and return the node
     /// holding the key, if there is one; that node is not pushed.
     fn descend<'a>(&'a self, key: &Key, path: &mut NodeStack<'a>) -> Option<&'a TreapNode> {
+        let head = key_head(key);
         let mut node = self.root.as_deref();
         while let Some(n) = node {
-            node = match compare_keys(key, &n.key) {
+            node = match compare_key_with_node(head, key, n) {
                 Ordering::Less => {
                     path.push(n, true);
                     n.left.as_deref()
@@ -357,29 +411,17 @@ impl Immutable {
         let mut idx = idx;
         #[allow(
             clippy::arithmetic_side_effects,
-            reason = "idx != 0 before idx -= 1, and idx > left_size before idx -= left_size + \
-                      1, where left_size < root.size <= u32::MAX"
+            reason = "idx > left_size before idx -= left_size + 1, where left_size < root.size <= u32::MAX"
         )]
         loop {
-            match node.left.as_deref() {
-                None => {
-                    if idx == 0 {
-                        return (node.key, node.value);
-                    }
-                    node = node.right.as_deref().expect("index within subtree");
-                    idx -= 1;
-                }
-                Some(left) => {
-                    let left_size = left.size as usize;
-                    if idx < left_size {
-                        node = left;
-                    } else if idx == left_size {
-                        return (node.key, node.value);
-                    } else {
-                        node = node.right.as_deref().expect("index within subtree");
-                        idx -= left_size + 1;
-                    }
-                }
+            let left_size = node.left_size as usize;
+            if idx < left_size {
+                node = node.left.as_deref().expect("left_size > 0 implies left");
+            } else if idx == left_size {
+                return (node.key, node.value);
+            } else {
+                node = node.right.as_deref().expect("index within subtree");
+                idx -= left_size + 1;
             }
         }
     }
@@ -418,28 +460,28 @@ impl Immutable {
     /// value: the located node and its ancestors are rebuilt with their
     /// sizes unchanged, and the node keeps its priority.
     fn replace(&self, target: &TreapNode, value: Value, path: &mut NodeStack<'_>) -> Immutable {
-        let mut acc = Arc::new(TreapNode {
-            key: target.key,
+        let mut acc = Arc::new(TreapNode::new(
+            target.key,
             value,
-            priority: target.priority,
-            size: target.size,
-            left: target.left.clone(),
-            right: target.right.clone(),
-        });
+            target.priority,
+            target.size,
+            target.left.clone(),
+            target.right.clone(),
+        ));
         while let Some((parent, went_left)) = path.pop() {
             let (left, right) = if went_left {
                 (Some(acc), parent.right.clone())
             } else {
                 (parent.left.clone(), Some(acc))
             };
-            acc = Arc::new(TreapNode {
-                key: parent.key,
-                value: parent.value,
-                priority: parent.priority,
-                size: parent.size,
+            acc = Arc::new(TreapNode::new(
+                parent.key,
+                parent.value,
+                parent.priority,
+                parent.size,
                 left,
                 right,
-            });
+            ));
         }
         Immutable {
             root: Some(acc),
@@ -454,14 +496,7 @@ impl Immutable {
         // Attach the new node and bubble it up while it has a strictly
         // smaller priority than its parent, exactly like dcrd; the
         // first non-rotation ends the cascade.
-        let mut acc = Arc::new(TreapNode {
-            key,
-            value,
-            priority: value.height,
-            size: 1,
-            left: None,
-            right: None,
-        });
+        let mut acc = Arc::new(TreapNode::new(key, value, value.height, 1, None, None));
         let mut bubbling = true;
         while let Some((parent, went_left)) = path.pop() {
             #[allow(
@@ -474,40 +509,40 @@ impl Immutable {
                 if went_left {
                     // Rotate right: the parent adopts acc's right
                     // subtree as its new left child.
-                    let new_parent = Arc::new(TreapNode {
-                        key: parent.key,
-                        value: parent.value,
-                        priority: parent.priority,
-                        size: 1 + subtree_size(&acc.right) + subtree_size(&parent.right),
-                        left: acc.right.clone(),
-                        right: parent.right.clone(),
-                    });
-                    acc = Arc::new(TreapNode {
-                        key: acc.key,
-                        value: acc.value,
-                        priority: acc.priority,
-                        size: 1 + subtree_size(&acc.left) + new_parent.size,
-                        left: acc.left.clone(),
-                        right: Some(new_parent),
-                    });
+                    let new_parent = Arc::new(TreapNode::new(
+                        parent.key,
+                        parent.value,
+                        parent.priority,
+                        1 + subtree_size(&acc.right) + subtree_size(&parent.right),
+                        acc.right.clone(),
+                        parent.right.clone(),
+                    ));
+                    acc = Arc::new(TreapNode::new(
+                        acc.key,
+                        acc.value,
+                        acc.priority,
+                        1 + acc.left_size + new_parent.size,
+                        acc.left.clone(),
+                        Some(new_parent),
+                    ));
                 } else {
                     // Rotate left.
-                    let new_parent = Arc::new(TreapNode {
-                        key: parent.key,
-                        value: parent.value,
-                        priority: parent.priority,
-                        size: 1 + subtree_size(&parent.left) + subtree_size(&acc.left),
-                        left: parent.left.clone(),
-                        right: acc.left.clone(),
-                    });
-                    acc = Arc::new(TreapNode {
-                        key: acc.key,
-                        value: acc.value,
-                        priority: acc.priority,
-                        size: 1 + new_parent.size + subtree_size(&acc.right),
-                        left: Some(new_parent),
-                        right: acc.right.clone(),
-                    });
+                    let new_parent = Arc::new(TreapNode::new(
+                        parent.key,
+                        parent.value,
+                        parent.priority,
+                        1 + parent.left_size + acc.left_size,
+                        parent.left.clone(),
+                        acc.left.clone(),
+                    ));
+                    acc = Arc::new(TreapNode::new(
+                        acc.key,
+                        acc.value,
+                        acc.priority,
+                        1 + new_parent.size + subtree_size(&acc.right),
+                        Some(new_parent),
+                        acc.right.clone(),
+                    ));
                 }
             } else {
                 bubbling = false;
@@ -516,14 +551,14 @@ impl Immutable {
                 } else {
                     (parent.left.clone(), Some(acc))
                 };
-                acc = Arc::new(TreapNode {
-                    key: parent.key,
-                    value: parent.value,
-                    priority: parent.priority,
-                    size: parent.size + 1,
+                acc = Arc::new(TreapNode::new(
+                    parent.key,
+                    parent.value,
+                    parent.priority,
+                    parent.size + 1,
                     left,
                     right,
-                });
+                ));
             }
         }
         #[allow(
@@ -600,23 +635,23 @@ impl Immutable {
         while let Some((w, took_left)) = winners.pop() {
             let acc_size = acc.as_ref().map_or(0, |n| n.size);
             acc = Some(if took_left {
-                Arc::new(TreapNode {
-                    key: w.key,
-                    value: w.value,
-                    priority: w.priority,
-                    size: 1 + subtree_size(&w.left) + acc_size,
-                    left: w.left.clone(),
-                    right: acc,
-                })
+                Arc::new(TreapNode::new(
+                    w.key,
+                    w.value,
+                    w.priority,
+                    1 + w.left_size + acc_size,
+                    w.left.clone(),
+                    acc,
+                ))
             } else {
-                Arc::new(TreapNode {
-                    key: w.key,
-                    value: w.value,
-                    priority: w.priority,
-                    size: 1 + acc_size + subtree_size(&w.right),
-                    left: acc,
-                    right: w.right.clone(),
-                })
+                Arc::new(TreapNode::new(
+                    w.key,
+                    w.value,
+                    w.priority,
+                    1 + acc_size + subtree_size(&w.right),
+                    acc,
+                    w.right.clone(),
+                ))
             });
         }
 
@@ -632,14 +667,14 @@ impl Immutable {
             } else {
                 (parent.left.clone(), acc)
             };
-            acc = Some(Arc::new(TreapNode {
-                key: parent.key,
-                value: parent.value,
-                priority: parent.priority,
-                size: parent.size - 1,
+            acc = Some(Arc::new(TreapNode::new(
+                parent.key,
+                parent.value,
+                parent.priority,
+                parent.size - 1,
                 left,
                 right,
-            }));
+            )));
         }
         #[allow(
             clippy::arithmetic_side_effects,
@@ -672,6 +707,7 @@ impl Immutable {
     /// the right part, the other way about.
     pub(crate) fn put_new_in_place(&mut self, key: Key, value: Value) -> bool {
         let priority = value.height;
+        let head = key_head(&key);
         // Whether the key is there, the side taken at each level, and
         // what the split puts in the left part: each node it sends there
         // with the left subtree that node keeps.
@@ -680,7 +716,7 @@ impl Immutable {
         let mut left_part: u32 = 0;
         let mut node = self.root.as_deref();
         while let Some(n) = node {
-            let went_left = match compare_keys(&key, &n.key) {
+            let went_left = match compare_key_with_node(head, &key, n) {
                 Ordering::Less => true,
                 Ordering::Greater => false,
                 Ordering::Equal => return false,
@@ -694,7 +730,7 @@ impl Immutable {
                           count of tickets far below u32::MAX (see `insert`)"
             )]
             if splitting && !went_left {
-                left_part += 1 + subtree_size(&n.left);
+                left_part += 1 + n.left_size;
             }
             sides.push(went_left);
             node = if went_left {
@@ -716,6 +752,7 @@ impl Immutable {
             let n = Arc::make_mut(slot.as_mut().expect("checked by the loop"));
             n.size += 1;
             slot = if sides.went_left(level) {
+                n.left_size += 1;
                 &mut n.left
             } else {
                 &mut n.right
@@ -749,12 +786,13 @@ impl Immutable {
                 let n = Arc::make_mut(right_end.insert(n));
                 n.size = right_part;
                 right_part -= 1 + subtree_size(&n.right);
+                n.left_size = right_part;
                 rest = n.left.take();
                 right_end = &mut n.left;
             } else {
                 let n = Arc::make_mut(left_end.insert(n));
                 n.size = left_part;
-                left_part -= 1 + subtree_size(&n.left);
+                left_part -= 1 + n.left_size;
                 rest = n.right.take();
                 left_end = &mut n.right;
             }
@@ -771,14 +809,14 @@ impl Immutable {
                       bounded as in `insert`"
         )]
         {
-            *slot = Some(Arc::new(TreapNode {
+            *slot = Some(Arc::new(TreapNode::new(
                 key,
                 value,
                 priority,
-                size: below + 1,
+                below + 1,
                 left,
                 right,
-            }));
+            )));
             self.count += 1;
             self.total_size += NODE_SIZE;
         }
@@ -799,11 +837,12 @@ impl Immutable {
     /// [`Immutable::take`], walk on down its spine and make each node
     /// again with the children and the size it had.
     pub(crate) fn take_in_place(&mut self, key: &Key) -> Option<Value> {
+        let head = key_head(key);
         let mut sides = Directions::new();
         let mut node = self.root.as_deref();
         loop {
             let n = node?;
-            let went_left = match compare_keys(key, &n.key) {
+            let went_left = match compare_key_with_node(head, key, n) {
                 Ordering::Less => true,
                 Ordering::Greater => false,
                 Ordering::Equal => break,
@@ -827,6 +866,7 @@ impl Immutable {
             let n = Arc::make_mut(slot.as_mut().expect("a node of the path the descent took"));
             n.size -= 1;
             slot = if sides.went_left(level) {
+                n.left_size -= 1;
                 &mut n.left
             } else {
                 &mut n.right
@@ -856,8 +896,10 @@ impl Immutable {
                         right = Some(r);
                         slot = &mut n.right;
                     } else {
+                        let l_size = l.size;
                         let n = Arc::make_mut(slot.insert(r));
-                        n.size += l.size;
+                        n.size += l_size;
+                        n.left_size += l_size;
                         right = n.left.take();
                         left = Some(l);
                         slot = &mut n.left;
@@ -884,6 +926,8 @@ impl Immutable {
         let mut shape = Vec::new();
         let mut pending: Vec<&Arc<TreapNode>> = self.root.iter().collect();
         while let Some(node) = pending.pop() {
+            assert_eq!(node.left_size, subtree_size(&node.left));
+            assert_eq!(node.key_head, key_head(&node.key));
             shape.push(NodeShape {
                 address: Arc::as_ptr(node).cast(),
                 key: node.key,

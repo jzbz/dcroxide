@@ -5,7 +5,7 @@
 use alloc::vec::Vec;
 use core::fmt;
 
-use dcroxide_chainhash::{Hash, hash_h};
+use dcroxide_chainhash::{HASH_SIZE, Hash, hash_array_x8, hash_h, hash_slices_x8};
 
 use crate::MAX_MESSAGE_PAYLOAD;
 use crate::cursor::Cursor;
@@ -658,6 +658,95 @@ impl MsgTx {
         buf[..32].copy_from_slice(self.tx_hash().as_bytes());
         buf[32..].copy_from_slice(self.tx_hash_witness().as_bytes());
         hash_h(&buf)
+    }
+
+    /// Compute [`Self::tx_hash`] for a slice of transactions in order,
+    /// reusing a single serialization scratch buffer and 8-way multi-buffer
+    /// BLAKE-256 across batches of eight transactions.
+    #[allow(clippy::arithmetic_side_effects, reason = "lane < 8, so lane + 1 <= 8")]
+    pub fn tx_hashes_batch(txs: &[MsgTx]) -> Vec<Hash> {
+        let mut out = Vec::with_capacity(txs.len());
+        if txs.is_empty() {
+            return out;
+        }
+        let mut scratch = Vec::with_capacity(4096);
+        let (chunks, rem) = txs.as_chunks::<8>();
+        for chunk in chunks {
+            scratch.clear();
+            let mut offs = [0usize; 9];
+            for (lane, tx) in chunk.iter().enumerate() {
+                tx.encode_unchecked(TxSerializeType::NoWitness, &mut scratch);
+                offs[lane + 1] = scratch.len();
+            }
+            let slices: [&[u8]; 8] =
+                core::array::from_fn(|lane| &scratch[offs[lane]..offs[lane + 1]]);
+            out.extend_from_slice(&hash_slices_x8(slices));
+        }
+        for tx in rem {
+            scratch.clear();
+            tx.encode_unchecked(TxSerializeType::NoWitness, &mut scratch);
+            out.push(hash_h(&scratch));
+        }
+        out
+    }
+
+    /// Compute both [`Self::tx_hash`] and [`Self::tx_hash_full`] for a slice
+    /// of transactions in order, reusing a single serialization scratch buffer
+    /// and 8-way multi-buffer BLAKE-256 for prefixes, witnesses, and 64-byte
+    /// merkle leaves.
+    #[allow(clippy::arithmetic_side_effects, reason = "lane < 8, so lane + 1 <= 8")]
+    pub fn tx_hashes_and_full_batch(txs: &[MsgTx]) -> (Vec<Hash>, Vec<Hash>) {
+        let mut prefix = Vec::with_capacity(txs.len());
+        let mut full = Vec::with_capacity(txs.len());
+        if txs.is_empty() {
+            return (prefix, full);
+        }
+        let mut scratch = Vec::with_capacity(4096);
+        let (chunks, rem) = txs.as_chunks::<8>();
+        for chunk in chunks {
+            scratch.clear();
+            let mut offs = [0usize; 9];
+            for (lane, tx) in chunk.iter().enumerate() {
+                tx.encode_unchecked(TxSerializeType::NoWitness, &mut scratch);
+                offs[lane + 1] = scratch.len();
+            }
+            let p_slices: [&[u8]; 8] =
+                core::array::from_fn(|lane| &scratch[offs[lane]..offs[lane + 1]]);
+            let p_hashes = hash_slices_x8(p_slices);
+
+            scratch.clear();
+            let mut w_offs = [0usize; 9];
+            for (lane, tx) in chunk.iter().enumerate() {
+                tx.encode_unchecked(TxSerializeType::OnlyWitness, &mut scratch);
+                w_offs[lane + 1] = scratch.len();
+            }
+            let w_slices: [&[u8]; 8] =
+                core::array::from_fn(|lane| &scratch[w_offs[lane]..w_offs[lane + 1]]);
+            let w_hashes = hash_slices_x8(w_slices);
+
+            let mut pairs = [[0u8; 2 * HASH_SIZE]; 8];
+            for lane in 0..8 {
+                pairs[lane][..HASH_SIZE].copy_from_slice(p_hashes[lane].as_bytes());
+                pairs[lane][HASH_SIZE..].copy_from_slice(w_hashes[lane].as_bytes());
+            }
+            let f_hashes = hash_array_x8(&pairs);
+            prefix.extend_from_slice(&p_hashes);
+            full.extend_from_slice(&f_hashes);
+        }
+        let mut pair = [0u8; 2 * HASH_SIZE];
+        for tx in rem {
+            scratch.clear();
+            tx.encode_unchecked(TxSerializeType::NoWitness, &mut scratch);
+            let p_hash = hash_h(&scratch);
+            scratch.clear();
+            tx.encode_unchecked(TxSerializeType::OnlyWitness, &mut scratch);
+            let w_hash = hash_h(&scratch);
+            pair[..HASH_SIZE].copy_from_slice(p_hash.as_bytes());
+            pair[HASH_SIZE..].copy_from_slice(w_hash.as_bytes());
+            prefix.push(p_hash);
+            full.push(hash_h(&pair));
+        }
+        (prefix, full)
     }
 
     /// The byte offset of each output's public key script within the

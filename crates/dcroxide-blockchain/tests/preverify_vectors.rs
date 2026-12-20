@@ -177,11 +177,10 @@ fn script_vectors_give_their_results_after_preverification() {
 
 /// The corpus's vectors whose spend gets a guess, those of them whose
 /// guess verifies, and those whose own script runs to success under
-/// pre-verification's flags.  Few vectors spend pay-to-pubkey-hash, so
-/// the third is what puts entries the vectors' own checks then find in
-/// most caches.
-const GUESSED: usize = 4;
-const GUESSED_VERIFIED: usize = 3;
+/// pre-verification's flags (four pay-to-pubkey-hash vectors and one
+/// bounded `SigHashAll` pay-to-script-hash multisig vector).
+const GUESSED: usize = 5;
+const GUESSED_VERIFIED: usize = 4;
 const OWN_VERIFIED: usize = 1176;
 
 /// A spent output as a `cbsu` row of the connect battery gives it.
@@ -376,11 +375,10 @@ fn the_full_block_battery_gives_the_same_outcomes_after_preverification() {
 const BATTERY_CHECKED: u64 = 0;
 const BATTERY_VERIFIED: u64 = 0;
 
-/// Block 432,100's pay-to-pubkey-hash inputs, two in its regular tree
-/// (one spending a vote's payout) and one in its stake tree (a ticket
-/// purchase's), get their scripts guessed right: each verifies, and then
-/// verifies against the script rebuilt for it as without a cache.  Its
-/// four votes spend tickets paying to a script hash and get no guess.
+/// Block 432,100's three pay-to-pubkey-hash inputs (two in its regular
+/// tree, one spending a vote's payout, and one in its stake tree, a
+/// ticket purchase's) and four bounded `SigHashAll` pay-to-script-hash
+/// multisig vote inputs all get their scripts guessed right (`7/7`).
 #[test]
 fn mainnet_block_432100_is_preverified_where_the_guess_reaches() {
     let path = concat!(
@@ -393,7 +391,7 @@ fn mainnet_block_432100_is_preverified_where_the_guess_reaches() {
     let cache = SigCache::new(100);
     let tx_hashes = BlockTxHashes::compute(&block);
     let done = preverify_block(&block, &tx_hashes, &cache);
-    assert_eq!((done.checked, done.verified), (3, 3));
+    assert_eq!((done.checked, done.verified), (7, 7));
 
     // Input by input, for each tree.
     let mut verified = 0;
@@ -410,7 +408,7 @@ fn mainnet_block_432100_is_preverified_where_the_guess_reaches() {
             }
         }
     }
-    assert_eq!(verified, 3);
+    assert_eq!(verified, 7);
 }
 
 /// Along the best header's branch, at every step of the headers-first

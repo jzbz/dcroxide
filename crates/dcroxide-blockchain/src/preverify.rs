@@ -31,11 +31,22 @@
 //!
 //! # The guess
 //!
-//! Only a signature script of exactly two canonical pushes, a signature
-//! of 1 to 75 bytes whose last byte, its hash type, is `SigHashAll`, and
-//! a public key of 33 or 65 bytes, gets a guess: pay to the hash of that
-//! key, behind the stake opcode the spent output most likely carries.
-//! The outpoint's tree and index and the spender decide it:
+//! Two bounded `SigHashAll` templates get a guess:
+//!
+//! 1. **Pay-to-pubkey-hash:** a signature script of two canonical pushes, a
+//!    signature of 1 to 75 bytes whose last byte is `SigHashAll`, and a
+//!    public key of 33 or 65 bytes -> pay to `Hash160(pubkey)` behind the
+//!    stake opcode the spent output most likely carries.
+//! 2. **Bounded pay-to-script-hash multisig (including VSPD 1-of-2 stake
+//!    scripts):** a signature script of at most 384 bytes consisting of
+//!    `m` canonical signature pushes (`1 <= m <= 3`, each 1 to 75 bytes
+//!    ending in `SigHashAll`) followed by one canonical push of a standard
+//!    `m`-of-`n` multisig redeem script (`1 <= m <= n <= 3`, 33- or
+//!    65-byte public keys, ending in `OP_CHECKMULTISIG`) -> pay to
+//!    `Hash160(redeem_script)` (`OP_HASH160 <20> OP_EQUAL`) behind the
+//!    same guessed stake opcode.
+//!
+//! The outpoint's tree and index and the spender decide the stake opcode:
 //!
 //! - an output of the regular tree: no stake opcode;
 //! - output 0 of a stake transaction, spent from the stake tree by a
@@ -45,19 +56,17 @@
 //! - outputs 2 and up: `OP_SSGEN`, a vote's payouts.
 //!
 //! The last two are guesses; a ticket's change and a treasury spend's
-//! payouts are missed.  Each input gets one guess, and so costs the lane
-//! one signature hash and at most one signature verification, whatever
-//! the block holds.  Under `SigHashAll` the signature hash takes the
-//! transaction's prefix from its hash, which the reader computed, and
-//! hashes afresh only the transaction's witness serialization, a byte
-//! for each input but the one signed; any other hash type serializes
-//! and hashes the whole prefix again for each input, which a block the
-//! chain would refuse for its size before running any script could make
-//! cost the square of its inputs.  Spends of a script hash are not
-//! guessed for the same reason: a redeem script the signature script
-//! reveals could make the lane verify many signatures for one input,
-//! where the connect checks refuse a block over the sig-op limit before
-//! they run any script.
+//! payouts are missed.  Each candidate input gets one guess and costs the
+//! lane one `SigHashAll` witness hash and at most three signature
+//! verifications (`n <= 3`), whatever the block holds.  Under `SigHashAll`
+//! the signature hash takes the transaction's prefix from its hash, which
+//! the reader computed, and hashes afresh only the transaction's witness
+//! serialization; any other hash type serializes and hashes the whole
+//! prefix again for each input, which a block the chain would refuse for
+//! its size before running any script could make cost the square of its
+//! inputs.  Arbitrary P2SH scripts and multisig thresholds above `n = 3`
+//! remain excluded so one input cannot make the lane verify up to twenty
+//! signatures ahead of connect-time sig-op checks.
 //!
 //! # Where it runs
 //!
@@ -83,8 +92,9 @@ use core::sync::atomic::{AtomicBool, AtomicI64, AtomicU8, AtomicU64, AtomicUsize
 
 use dcroxide_chainhash::Hash;
 use dcroxide_txscript::{
-    Engine, OP_CHECKSIG, OP_DATA_1, OP_DATA_20, OP_DATA_33, OP_DATA_65, OP_DATA_75, OP_DUP,
-    OP_EQUALVERIFY, OP_HASH160, OP_SSGEN, OP_SSRTX, OP_SSTX, SIG_HASH_ALL, ScriptFlags, SigCache,
+    Engine, OP_1, OP_3, OP_CHECKMULTISIG, OP_CHECKSIG, OP_DATA_1, OP_DATA_20, OP_DATA_33,
+    OP_DATA_65, OP_DATA_75, OP_DUP, OP_EQUAL, OP_EQUALVERIFY, OP_HASH160, OP_PUSHDATA1, OP_SSGEN,
+    OP_SSRTX, OP_SSTX, SIG_HASH_ALL, ScriptFlags, SigCache,
 };
 use dcroxide_wire::{MsgBlock, MsgTx, OutPoint, TX_TREE_REGULAR, TX_TREE_STAKE};
 
@@ -110,11 +120,27 @@ pub(crate) const FLAGS: ScriptFlags = ScriptFlags(
 /// The length of a pay-to-pubkey-hash script.
 const P2PKH_LEN: usize = 25;
 
-/// A script guessed for an input: pay-to-pubkey-hash, behind a stake
-/// opcode or not.
+/// The length of a pay-to-script-hash script.
+const P2SH_LEN: usize = 23;
+
+/// Hard upper bound on a `signature_script` considered for bounded P2SH
+/// multisig pre-verification (3 DER `SigHashAll` signatures + 3-key redeem
+/// script fit comfortably under 384 bytes).
+const MAX_P2SH_SIG_SCRIPT_LEN: usize = 384;
+
+/// Which standard template a [`Guess`] encodes.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum GuessKind {
+    P2pkh,
+    P2sh,
+}
+
+/// A script guessed for an input: pay-to-pubkey-hash or pay-to-script-hash,
+/// behind a stake opcode or not.
 struct Guess {
     bytes: [u8; P2PKH_LEN + 1],
     tagged: bool,
+    kind: GuessKind,
 }
 
 impl Guess {
@@ -133,14 +159,45 @@ impl Guess {
         Guess {
             bytes,
             tagged: tag.is_some(),
+            kind: GuessKind::P2pkh,
+        }
+    }
+
+    /// Pay to the script hash of `redeem_script`, behind `tag` when there is
+    /// one.
+    fn new_p2sh(tag: Option<u8>, redeem_script: &[u8]) -> Guess {
+        let hash = dcroxide_txscript::stdaddr::hash160(redeem_script);
+        let mut bytes = [0u8; P2PKH_LEN + 1];
+        let (head, body) = bytes.split_at_mut(1);
+        head[0] = tag.unwrap_or(0);
+        body[0] = OP_HASH160;
+        body[1] = OP_DATA_20;
+        body[2..22].copy_from_slice(&hash);
+        body[22] = OP_EQUAL;
+        Guess {
+            bytes,
+            tagged: tag.is_some(),
+            kind: GuessKind::P2sh,
         }
     }
 
     fn script(&self) -> &[u8] {
+        let end = match self.kind {
+            GuessKind::P2pkh => P2PKH_LEN + 1,
+            GuessKind::P2sh => P2SH_LEN + 1,
+        };
         if self.tagged {
-            &self.bytes
+            &self.bytes[..end]
         } else {
-            &self.bytes[1..]
+            &self.bytes[1..end]
+        }
+    }
+
+    #[cfg(any(test, feature = "std"))]
+    fn hash_bytes(&self) -> &[u8] {
+        match self.kind {
+            GuessKind::P2pkh => &self.bytes[4..24],
+            GuessKind::P2sh => &self.bytes[3..23],
         }
     }
 }
@@ -165,6 +222,131 @@ fn sig_and_key(sig_script: &[u8]) -> Option<(&[u8], &[u8])> {
         return None;
     }
     Some((sig, key))
+}
+
+/// Extract the redeem script from a bounded `SigHashAll` P2SH multisig
+/// signature script: `m` canonical signature pushes (`1 <= m <= 3`, each
+/// `1..=75` bytes ending in `SIG_HASH_ALL`) followed by one canonical push of
+/// a `m`-of-`n` `OP_CHECKMULTISIG` redeem script (`m <= n <= 3`, 33- or
+/// 65-byte public keys).
+fn p2sh_multisig_redeem(sig_script: &[u8]) -> Option<&[u8]> {
+    if sig_script.len() < 40
+        || sig_script.len() > MAX_P2SH_SIG_SCRIPT_LEN
+        || sig_script.last() != Some(&OP_CHECKMULTISIG)
+    {
+        return None;
+    }
+
+    let mut rest = sig_script;
+    let mut sig_count = 0usize;
+    while let Some((&op, after_op)) = rest.split_first() {
+        // A push that does not consume the remainder of `sig_script` must be
+        // one of the `m` leading `SigHashAll` signatures.
+        if (OP_DATA_1..=OP_DATA_75).contains(&op) && after_op.len() > usize::from(op) {
+            if sig_count >= 3 {
+                return None;
+            }
+            let (sig, rem) = after_op.split_at_checked(usize::from(op))?;
+            if sig.last() != Some(&SIG_HASH_ALL.0) {
+                return None;
+            }
+            #[allow(
+                clippy::arithmetic_side_effects,
+                reason = "sig_count < 3 is checked immediately above"
+            )]
+            {
+                sig_count += 1;
+            }
+            rest = rem;
+        } else {
+            break;
+        }
+    }
+    if sig_count == 0 {
+        return None;
+    }
+
+    // The final push must be canonical and consume `rest` to the end.
+    let (&push_op, after_push) = rest.split_first()?;
+    let redeem = if (OP_DATA_1..=OP_DATA_75).contains(&push_op) {
+        if after_push.len() != usize::from(push_op) {
+            return None;
+        }
+        after_push
+    } else if push_op == OP_PUSHDATA1 {
+        let (&len_byte, data) = after_push.split_first()?;
+        let len = usize::from(len_byte);
+        if len < usize::from(OP_PUSHDATA1) || data.len() != len {
+            return None;
+        }
+        data
+    } else {
+        return None;
+    };
+
+    // Validate `redeem` is `OP_m <pk_1> .. <pk_n> OP_n OP_CHECKMULTISIG` with
+    // `m == sig_count` and `1 <= m <= n <= 3`.
+    let (&m_op, mut r) = redeem.split_first()?;
+    if !(OP_1..=OP_3).contains(&m_op) {
+        return None;
+    }
+    #[allow(
+        clippy::arithmetic_side_effects,
+        reason = "m_op is in OP_1..=OP_3, so m_op - OP_1 + 1 is in 1..=3"
+    )]
+    let m = usize::from(m_op - OP_1 + 1);
+    if m != sig_count {
+        return None;
+    }
+
+    let mut n = 0usize;
+    while let Some((&pk_op, after_pk)) = r.split_first() {
+        if pk_op == OP_DATA_33 || pk_op == OP_DATA_65 {
+            if n >= 3 {
+                return None;
+            }
+            let (_, rem) = after_pk.split_at_checked(usize::from(pk_op))?;
+            #[allow(
+                clippy::arithmetic_side_effects,
+                reason = "n < 3 is checked immediately above"
+            )]
+            {
+                n += 1;
+            }
+            r = rem;
+        } else {
+            break;
+        }
+    }
+    if n < m || r.len() != 2 {
+        return None;
+    }
+    #[allow(
+        clippy::arithmetic_side_effects,
+        reason = "n is in 1..=3, so OP_1 + (n as u8 - 1) is in OP_1..=OP_3"
+    )]
+    let expected_n_op = OP_1 + (n as u8 - 1);
+    if r[0] != expected_n_op || r[1] != OP_CHECKMULTISIG {
+        return None;
+    }
+    Some(redeem)
+}
+
+/// Whether `sig_script` matches either the P2PKH or bounded P2SH multisig
+/// pre-verification template.
+#[inline]
+fn has_guessable_template(sig_script: &[u8]) -> bool {
+    sig_and_key(sig_script).is_some() || p2sh_multisig_redeem(sig_script).is_some()
+}
+
+/// Build the [`Guess`] for `sig_script` under `tag`, if it matches either
+/// template.
+#[inline]
+fn guess_for_sig_script(tag: Option<u8>, sig_script: &[u8]) -> Option<Guess> {
+    if let Some((_, key)) = sig_and_key(sig_script) {
+        return Some(Guess::new(tag, key));
+    }
+    p2sh_multisig_redeem(sig_script).map(|redeem| Guess::new_p2sh(tag, redeem))
 }
 
 /// The stake opcode the script guessed for an input of `spender`
@@ -198,8 +380,7 @@ fn check_input_guess(
     sig_cache: &SigCache,
 ) -> Option<Option<Guess>> {
     let tx_in = tx.tx_in.get(tx_in_idx)?;
-    let (_, key) = sig_and_key(&tx_in.signature_script)?;
-    let guess = Guess::new(tag, key);
+    let guess = guess_for_sig_script(tag, &tx_in.signature_script)?;
     let Ok(mut engine) = Engine::new(guess.script(), tx, tx_in_idx, FLAGS, 0) else {
         return Some(None);
     };
@@ -264,7 +445,7 @@ fn candidates(block: &MsgBlock) -> Vec<Candidate> {
         for (tx_idx, tx) in txs.iter().enumerate() {
             for (tx_in_idx, tx_in) in tx.tx_in.iter().enumerate() {
                 let prev = &tx_in.previous_out_point;
-                if prev.index == u32::MAX || sig_and_key(&tx_in.signature_script).is_none() {
+                if prev.index == u32::MAX || !has_guessable_template(&tx_in.signature_script) {
                     continue;
                 }
                 let Some(tag) = guessed_tag(tx, prev, stake) else {
@@ -405,11 +586,15 @@ struct VerifiedSlot {
 #[cfg(any(test, feature = "std"))]
 impl VerifiedSlot {
     fn store_guess(&self, guess: &Guess) {
-        let h = &guess.bytes[4..24];
+        let h = guess.hash_bytes();
         let w0 = u64::from_le_bytes([h[0], h[1], h[2], h[3], h[4], h[5], h[6], h[7]]);
         let w1 = u64::from_le_bytes([h[8], h[9], h[10], h[11], h[12], h[13], h[14], h[15]]);
         let h2 = u64::from(u32::from_le_bytes([h[16], h[17], h[18], h[19]]));
-        let w2 = h2 | (u64::from(guess.bytes[0]) << 32) | (u64::from(u8::from(guess.tagged)) << 40);
+        let is_p2sh = matches!(guess.kind, GuessKind::P2sh);
+        let w2 = h2
+            | (u64::from(guess.bytes[0]) << 32)
+            | (u64::from(u8::from(guess.tagged)) << 40)
+            | (u64::from(u8::from(is_p2sh)) << 41);
         self.w0.store(w0, Ordering::Relaxed);
         self.w1.store(w1, Ordering::Relaxed);
         self.w2.store(w2, Ordering::Relaxed);
@@ -425,35 +610,64 @@ impl VerifiedSlot {
         }
         let w2 = self.w2.load(Ordering::Relaxed);
         let tagged = ((w2 >> 40) & 1) != 0;
+        let is_p2sh = ((w2 >> 41) & 1) != 0;
         let tag = ((w2 >> 32) & 0xff) as u8;
+        let expected_body_len = if is_p2sh { P2SH_LEN } else { P2PKH_LEN };
         let body = if tagged {
-            if pk_script.len() != P2PKH_LEN + 1 || pk_script[0] != tag {
+            if pk_script.len() != expected_body_len.wrapping_add(1) || pk_script[0] != tag {
                 return false;
             }
             &pk_script[1..]
         } else {
-            if pk_script.len() != P2PKH_LEN {
+            if pk_script.len() != expected_body_len {
                 return false;
             }
             pk_script
         };
-        if body[0] != OP_DUP
-            || body[1] != OP_HASH160
-            || body[2] != OP_DATA_20
-            || body[23] != OP_EQUALVERIFY
-            || body[24] != OP_CHECKSIG
-        {
-            return false;
-        }
+        let hash_slice = if is_p2sh {
+            if body[0] != OP_HASH160 || body[1] != OP_DATA_20 || body[22] != OP_EQUAL {
+                return false;
+            }
+            &body[2..22]
+        } else {
+            if body[0] != OP_DUP
+                || body[1] != OP_HASH160
+                || body[2] != OP_DATA_20
+                || body[23] != OP_EQUALVERIFY
+                || body[24] != OP_CHECKSIG
+            {
+                return false;
+            }
+            &body[3..23]
+        };
         let w0 = self.w0.load(Ordering::Relaxed);
         let w1 = self.w1.load(Ordering::Relaxed);
         let p0 = u64::from_le_bytes([
-            body[3], body[4], body[5], body[6], body[7], body[8], body[9], body[10],
+            hash_slice[0],
+            hash_slice[1],
+            hash_slice[2],
+            hash_slice[3],
+            hash_slice[4],
+            hash_slice[5],
+            hash_slice[6],
+            hash_slice[7],
         ]);
         let p1 = u64::from_le_bytes([
-            body[11], body[12], body[13], body[14], body[15], body[16], body[17], body[18],
+            hash_slice[8],
+            hash_slice[9],
+            hash_slice[10],
+            hash_slice[11],
+            hash_slice[12],
+            hash_slice[13],
+            hash_slice[14],
+            hash_slice[15],
         ]);
-        let p2 = u32::from_le_bytes([body[19], body[20], body[21], body[22]]);
+        let p2 = u32::from_le_bytes([
+            hash_slice[16],
+            hash_slice[17],
+            hash_slice[18],
+            hash_slice[19],
+        ]);
         p0 == w0 && p1 == w1 && p2 == (w2 as u32)
     }
 }
@@ -567,8 +781,7 @@ impl PreverifiedCursor<'_> {
         script_version: u16,
         pk_script: &[u8],
     ) -> bool {
-        if script_version != 0 || (pk_script.len() != P2PKH_LEN && pk_script.len() != P2PKH_LEN + 1)
-        {
+        if script_version != 0 || !(P2SH_LEN..=P2PKH_LEN + 1).contains(&pk_script.len()) {
             return false;
         }
         let (Ok(tx_idx), Ok(tx_in_idx)) = (u32::try_from(tx_idx), u32::try_from(tx_in_idx)) else {
@@ -1829,6 +2042,274 @@ mod tests {
             longer.push(0x00);
             assert!(!slot.matches_script(&longer));
         }
+
+        let redeem = ScriptBuilder::new()
+            .add_op(OP_1)
+            .add_data(&key)
+            .add_data(&secp_key(0x22).1)
+            .add_op(OP_2)
+            .add_op(OP_CHECKMULTISIG)
+            .script()
+            .expect("builds");
+        for tag in [None, Some(OP_SSTX), Some(OP_SSRTX), Some(OP_SSGEN)] {
+            let guess = Guess::new_p2sh(tag, &redeem);
+            let slot = VerifiedSlot::default();
+            assert!(!slot.matches_script(guess.script()));
+            slot.store_guess(&guess);
+            assert!(slot.matches_script(guess.script()));
+            // Must never match a P2PKH script with the same tag.
+            assert!(!slot.matches_script(Guess::new(tag, &key).script()));
+            for idx in 0..guess.script().len() {
+                let mut mutated = guess.script().to_vec();
+                mutated[idx] ^= 0x01;
+                assert!(
+                    !slot.matches_script(&mutated),
+                    "p2sh tag={tag:?} idx={idx} should not match mutated script"
+                );
+            }
+        }
+    }
+
+    #[test]
+    fn bounded_p2sh_multisig_is_preverified_and_unbounded_or_non_sighashall_is_skipped() {
+        use crate::validate::{
+            PREVERIFIED_SCRIPTS_SKIPPED, ScriptRunner, check_block_scripts_with_hashes,
+        };
+        use dcroxide_txscript::OP_4;
+
+        let (_, pk1) = secp_key(0x31);
+        let (sk2, pk2) = secp_key(0x32);
+        let (sk3, pk3) = secp_key(0x33);
+        let (_, pk4) = secp_key(0x34);
+
+        // VSPD-style 1-of-2 P2SH `OP_SSTX` ticket spent by a vote, plus a
+        // 2-of-3 regular P2SH multisig output, plus a 1-of-4 P2SH multisig
+        // output (which exceeds n <= 3 and must NOT be guessed by the lane).
+        let vspd_redeem = ScriptBuilder::new()
+            .add_op(OP_1)
+            .add_data(&pk1)
+            .add_data(&pk2)
+            .add_op(OP_2)
+            .add_op(OP_CHECKMULTISIG)
+            .script()
+            .expect("vspd redeem");
+        let vspd_pk_script = Guess::new_p2sh(Some(OP_SSTX), &vspd_redeem)
+            .script()
+            .to_vec();
+
+        let ms23_redeem = ScriptBuilder::new()
+            .add_op(OP_2)
+            .add_data(&pk1)
+            .add_data(&pk2)
+            .add_data(&pk3)
+            .add_op(OP_3)
+            .add_op(OP_CHECKMULTISIG)
+            .script()
+            .expect("2-of-3 redeem");
+        let ms23_pk_script = Guess::new_p2sh(None, &ms23_redeem).script().to_vec();
+
+        let ms14_redeem = ScriptBuilder::new()
+            .add_op(OP_1)
+            .add_data(&pk1)
+            .add_data(&pk2)
+            .add_data(&pk3)
+            .add_data(&pk4)
+            .add_op(OP_4)
+            .add_op(OP_CHECKMULTISIG)
+            .script()
+            .expect("1-of-4 redeem");
+        let ms14_pk_script = Guess::new_p2sh(None, &ms14_redeem).script().to_vec();
+
+        let mut view = UtxoView::new();
+        let vote_outpoint = OutPoint {
+            hash: Hash([0xa1; 32]),
+            index: 0,
+            tree: TX_TREE_STAKE,
+        };
+        let reg_outpoint_23 = OutPoint {
+            hash: Hash([0xa2; 32]),
+            index: 0,
+            tree: TX_TREE_REGULAR,
+        };
+        let reg_outpoint_14 = OutPoint {
+            hash: Hash([0xa3; 32]),
+            index: 0,
+            tree: TX_TREE_REGULAR,
+        };
+        for (op, script) in [
+            (&vote_outpoint, vspd_pk_script),
+            (&reg_outpoint_23, ms23_pk_script),
+            (&reg_outpoint_14, ms14_pk_script),
+        ] {
+            view.insert_entry(
+                op,
+                UtxoEntry::new(
+                    100_000_000,
+                    script,
+                    100,
+                    0,
+                    0,
+                    false,
+                    false,
+                    TxType::Regular,
+                    None,
+                ),
+            );
+        }
+
+        let mut vote = MsgTx {
+            tx_in: vec![
+                TxIn {
+                    previous_out_point: OutPoint {
+                        hash: Hash::ZERO,
+                        index: u32::MAX,
+                        tree: TX_TREE_REGULAR,
+                    },
+                    sequence: u32::MAX,
+                    ..TxIn::default()
+                },
+                TxIn {
+                    previous_out_point: vote_outpoint,
+                    sequence: u32::MAX,
+                    ..TxIn::default()
+                },
+            ],
+            tx_out: vec![TxOut {
+                value: 1,
+                version: 0,
+                pk_script: null_data(),
+            }],
+            ..MsgTx::default()
+        };
+        let vote_sig = raw_tx_in_signature(
+            &vote,
+            1,
+            &vspd_redeem,
+            SIG_HASH_ALL,
+            &sk2,
+            SignatureType::EcdsaSecp256k1,
+        )
+        .expect("sign vote");
+        vote.tx_in[1].signature_script = ScriptBuilder::new()
+            .add_data(&vote_sig)
+            .add_data(&vspd_redeem)
+            .script()
+            .expect("vote sig_script");
+
+        // Non-SigHashAll on a 1-of-2 P2SH script must be rejected by template.
+        let mut non_all = vote_sig.clone();
+        *non_all.last_mut().expect("non-empty") = SIG_HASH_NONE.0;
+        let non_all_script = ScriptBuilder::new()
+            .add_data(&non_all)
+            .add_data(&vspd_redeem)
+            .script()
+            .expect("non-all script");
+        assert!(p2sh_multisig_redeem(&non_all_script).is_none());
+
+        let mut reg_tx = MsgTx {
+            tx_in: vec![
+                TxIn {
+                    previous_out_point: reg_outpoint_23,
+                    sequence: u32::MAX,
+                    ..TxIn::default()
+                },
+                TxIn {
+                    previous_out_point: reg_outpoint_14,
+                    sequence: u32::MAX,
+                    ..TxIn::default()
+                },
+            ],
+            tx_out: vec![TxOut {
+                value: 1,
+                version: 0,
+                pk_script: null_data(),
+            }],
+            ..MsgTx::default()
+        };
+        let sig23_a = raw_tx_in_signature(
+            &reg_tx,
+            0,
+            &ms23_redeem,
+            SIG_HASH_ALL,
+            &sk2,
+            SignatureType::EcdsaSecp256k1,
+        )
+        .expect("sign 23a");
+        let sig23_b = raw_tx_in_signature(
+            &reg_tx,
+            0,
+            &ms23_redeem,
+            SIG_HASH_ALL,
+            &sk3,
+            SignatureType::EcdsaSecp256k1,
+        )
+        .expect("sign 23b");
+        reg_tx.tx_in[0].signature_script = ScriptBuilder::new()
+            .add_data(&sig23_a)
+            .add_data(&sig23_b)
+            .add_data(&ms23_redeem)
+            .script()
+            .expect("2-of-3 sig_script");
+
+        let sig14 = raw_tx_in_signature(
+            &reg_tx,
+            1,
+            &ms14_redeem,
+            SIG_HASH_ALL,
+            &sk2,
+            SignatureType::EcdsaSecp256k1,
+        )
+        .expect("sign 14");
+        reg_tx.tx_in[1].signature_script = ScriptBuilder::new()
+            .add_data(&sig14)
+            .add_data(&ms14_redeem)
+            .script()
+            .expect("1-of-4 sig_script");
+        assert!(p2sh_multisig_redeem(&reg_tx.tx_in[1].signature_script).is_none());
+
+        let block = MsgBlock {
+            header: BlockHeader::from_bytes(&[0u8; 180]).expect("zero header").0,
+            transactions: vec![reg_tx],
+            stransactions: vec![vote],
+        };
+        assert_eq!(candidates(&block).len(), 2);
+
+        let pool = Pool::for_tests(2);
+        let cache = Arc::new(SigCache::new(1_000));
+        let preverifier =
+            Preverifier::on_pool(&pool, Arc::clone(&cache), 2, usize::MAX).expect("lane");
+        preverifier.set_floor(-1);
+        let hashed = HashedBlock::new(Arc::new(block));
+        let ticket = preverifier.submit(&hashed).expect("queued");
+        wait_until("p2sh candidates preverified", || {
+            let c = preverifier.counts();
+            c.checked == 2 && c.verified == 2
+        });
+        preverifier.withdraw_through(ticket);
+        preverifier.shutdown();
+
+        let before = PREVERIFIED_SCRIPTS_SKIPPED.get();
+        for regular in [false, true] {
+            check_block_scripts_with_hashes(
+                hashed.block(),
+                hashed.tx_hashes(),
+                &view,
+                regular,
+                FLAGS,
+                ScriptRunner::Pooled {
+                    block: hashed.block(),
+                    tx_hashes: hashed.tx_hashes(),
+                    sig_cache: Some(&cache),
+                },
+                true,
+            )
+            .expect("p2sh block passes");
+        }
+        assert_eq!(
+            PREVERIFIED_SCRIPTS_SKIPPED.get().wrapping_sub(before),
+            2,
+            "both bounded P2SH multisig inputs must be skipped at connect"
+        );
     }
 
     #[test]

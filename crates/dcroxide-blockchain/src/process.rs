@@ -47,7 +47,7 @@ use crate::utxoview::{OutPointKey, UtxoKey, UtxoView, count_spent_outputs};
 #[cfg(feature = "std")]
 use crate::utxoview::{UtxoKeyBuildHasher, UtxoKeyMap, UtxoKeyMapEntry};
 use crate::validate::{
-    ForkRejection, check_block_header_positional_with_hash, check_block_header_sanity_with_hash,
+    ForkRejection, check_block_header_positional_with_hash, check_block_header_sanity_with_hashes,
 };
 
 /// Statistics on the current UTXO set (dcrd `UtxoStats`).
@@ -4199,9 +4199,32 @@ impl Chain {
         adjusted_time_unix: i64,
         params: &Params,
     ) -> Result<NodeId, RuleError> {
+        let hash = header.block_hash();
+        let pow_limit = dcroxide_standalone::BigInt::from_bytes_be(
+            dcroxide_standalone::Sign::Plus,
+            &params.pow_limit.to_be_bytes(),
+        );
+        self.maybe_accept_block_header_with_hashes(
+            header,
+            hash,
+            None,
+            &pow_limit,
+            adjusted_time_unix,
+            params,
+        )
+    }
+
+    fn maybe_accept_block_header_with_hashes(
+        &mut self,
+        header: &BlockHeader,
+        hash: Hash,
+        pow_hash_v2: Option<&Hash>,
+        pow_limit: &dcroxide_standalone::BigInt,
+        adjusted_time_unix: i64,
+        params: &Params,
+    ) -> Result<NodeId, RuleError> {
         // Avoid validating the header again if its validation status
         // is already known.
-        let hash = header.block_hash();
         if let Some(node) = self.index.lookup_node(&hash) {
             self.check_known_invalid_block(node)?;
             return Ok(node);
@@ -4216,7 +4239,15 @@ impl Chain {
         // under debug assertions, so in a release build all three rely
         // on `hash` being the hash of `header` here, and the node is
         // indexed under it.
-        check_block_header_sanity_with_hash(header, &hash, adjusted_time_unix, false, params)?;
+        check_block_header_sanity_with_hashes(
+            header,
+            &hash,
+            pow_hash_v2,
+            pow_limit,
+            adjusted_time_unix,
+            false,
+            params,
+        )?;
 
         // Orphan headers are not allowed and this function should
         // never be called with the genesis block.
@@ -4302,6 +4333,98 @@ impl Chain {
     ) -> Result<(), RuleError> {
         self.maybe_accept_block_header(header, adjusted_time_unix, params)?;
         self.flush_block_index(params).map_err(persist_rule_error)?;
+        Ok(())
+    }
+
+    /// Insert a connected batch of headers (such as a `headers` wire message)
+    /// whose block hashes the caller has already computed, reusing `pow_limit`,
+    /// precomputing BLAKE3 v2 PoW hashes in parallel across worker threads when
+    /// needed, and flushing modified block index entries once per batch (or
+    /// flushing any accepted prefix if an entry fails).
+    pub fn process_block_headers_with_hashes(
+        &mut self,
+        headers: &[BlockHeader],
+        header_hashes: &[Hash],
+        adjusted_time_unix: i64,
+        params: &Params,
+    ) -> Result<(), (usize, RuleError)> {
+        assert_eq!(
+            headers.len(),
+            header_hashes.len(),
+            "header_hashes must match headers length"
+        );
+        if headers.is_empty() {
+            return Ok(());
+        }
+        let pow_limit = dcroxide_standalone::BigInt::from_bytes_be(
+            dcroxide_standalone::Sign::Plus,
+            &params.pow_limit.to_be_bytes(),
+        );
+
+        #[cfg(feature = "std")]
+        let pow_v2: Vec<Option<Hash>> = if headers.len() >= 128 {
+            let mut out = vec![None; headers.len()];
+            let need_v2 = headers
+                .iter()
+                .zip(header_hashes)
+                .filter(|(h, hash)| {
+                    dcroxide_standalone::check_proof_of_work(hash, h.bits, &pow_limit).is_err()
+                })
+                .take(32)
+                .count();
+            if need_v2 >= 32 {
+                let workers = 4usize;
+                let chunk_len = headers.len().div_ceil(workers);
+                std::thread::scope(|s| {
+                    for ((h_chunk, b_chunk), out_chunk) in headers
+                        .chunks(chunk_len)
+                        .zip(header_hashes.chunks(chunk_len))
+                        .zip(out.chunks_mut(chunk_len))
+                    {
+                        let limit_ref = &pow_limit;
+                        s.spawn(move || {
+                            for ((hdr, bhash), slot) in
+                                h_chunk.iter().zip(b_chunk).zip(out_chunk.iter_mut())
+                            {
+                                if dcroxide_standalone::check_proof_of_work(
+                                    bhash, hdr.bits, limit_ref,
+                                )
+                                .is_err()
+                                {
+                                    *slot = Some(hdr.pow_hash_v2());
+                                }
+                            }
+                        });
+                    }
+                });
+            }
+            out
+        } else {
+            Vec::new()
+        };
+
+        for (idx, (header, &hash)) in headers.iter().zip(header_hashes).enumerate() {
+            #[cfg(feature = "std")]
+            let v2 = pow_v2.get(idx).and_then(Option::as_ref);
+            #[cfg(not(feature = "std"))]
+            let v2: Option<&Hash> = None;
+
+            if let Err(err) = self.maybe_accept_block_header_with_hashes(
+                header,
+                hash,
+                v2,
+                &pow_limit,
+                adjusted_time_unix,
+                params,
+            ) {
+                if idx > 0 {
+                    let _ = self.flush_block_index(params);
+                }
+                return Err((idx, err));
+            }
+        }
+        self.flush_block_index(params)
+            .map_err(|e| (headers.len().saturating_sub(1), persist_rule_error(e)))?;
         Ok(())
     }
 
@@ -4561,7 +4684,12 @@ impl Chain {
             .then(|| self.treasury_records_for_block(node, block, params));
 
         if self.db.is_some() {
-            self.flush_block_index(params).map_err(persist_rule_error)?;
+            let index_rows = if self.index.modified_len() > 0 {
+                self.take_block_index_rows(params)
+                    .map_err(persist_rule_error)?
+            } else {
+                Vec::new()
+            };
             let work_sum = self.store.node(node).work_sum;
             let (total_txns, total_subsidy) = (state.total_txns, state.total_subsidy);
             let db = self.db.as_ref().expect("checked above");
@@ -4572,6 +4700,10 @@ impl Chain {
             let filter = &self.filters[&node_hash.0];
             let hdr_commitment_leaves = &self.header_commitments[&node_hash.0];
             db.update(|tx| {
+                for (hash, height, entry) in &index_rows {
+                    crate::chaindb::db_put_block_index_entry(tx, hash, *height, entry)
+                        .map_err(chain_db_to_db_error)?;
+                }
                 crate::chaindb::db_put_best_state(
                     tx,
                     node_hash,

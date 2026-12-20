@@ -236,6 +236,16 @@ pub fn hash_h(b: &[u8]) -> Hash {
     Hash(dcroxide_crypto::blake256::sum256(b))
 }
 
+/// BLAKE-256 of eight fixed-size byte arrays simultaneously, returning eight [`struct@Hash`]es.
+pub fn hash_array_x8<const N: usize>(inputs: &[[u8; N]; 8]) -> [Hash; 8] {
+    dcroxide_crypto::blake256::sum256_array_x8(inputs).map(Hash)
+}
+
+/// BLAKE-256 of eight arbitrary-length byte slices simultaneously, returning eight [`struct@Hash`]es.
+pub fn hash_slices_x8(inputs: [&[u8]; 8]) -> [Hash; 8] {
+    dcroxide_crypto::blake256::sum256_slices_x8(inputs).map(Hash)
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;

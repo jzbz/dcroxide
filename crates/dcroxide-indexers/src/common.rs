@@ -156,6 +156,39 @@ pub trait Indexer: Send {
         self.process_notification(db_tx, ntfn)
     }
 
+    /// Whether consecutive `CONNECT_NTFN` notifications may be prepared and
+    /// committed together in a single write transaction.
+    fn can_batch_connects(&self) -> bool {
+        false
+    }
+
+    /// Prepare a consecutive slice of `CONNECT_NTFN` notifications outside
+    /// the write transaction, taking each entry's queued overlay copy when
+    /// provided.
+    fn prepare_connect_batch(
+        &self,
+        _ntfns: &[IndexNtfn],
+        _copies: &mut [Option<crate::ExistsAddrOverlayCopy>],
+    ) -> Option<PreparedNtfn> {
+        None
+    }
+
+    /// Apply a consecutive slice of `CONNECT_NTFN` notifications inside one
+    /// write transaction, using `prepared` when it came from
+    /// [`prepare_connect_batch`](Self::prepare_connect_batch) on this index.
+    fn process_prepared_connect_batch(
+        &mut self,
+        db_tx: &Transaction,
+        ntfns: &[IndexNtfn],
+        prepared: Option<PreparedNtfn>,
+    ) -> Result<(), IdxError> {
+        drop(prepared);
+        for ntfn in ntfns {
+            self.process_notification(db_tx, ntfn)?;
+        }
+        Ok(())
+    }
+
     /// Subscribe for the next index sync update.
     fn wait_for_sync(&mut self) -> SyncWaiter;
 

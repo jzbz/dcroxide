@@ -35,7 +35,7 @@ use crate::chainio::{
 };
 use crate::utxoentry::UtxoEntry;
 use crate::utxoio::{
-    UtxoSetState, deserialize_utxo_entry, deserialize_utxo_set_state, serialize_utxo_entry,
+    UtxoSetState, deserialize_utxo_entry, deserialize_utxo_set_state, serialize_utxo_entry_into,
     serialize_utxo_set_state,
 };
 
@@ -552,6 +552,7 @@ pub fn db_put_utxos<'a>(
         .bucket(UTXO_SET_BUCKET_NAME)
         .ok_or_else(|| ChainDbError::Corrupt("missing utxo set bucket".into()))?;
     let mut key_buf = [0u8; crate::utxoio::MAX_OUTPOINT_KEY_LEN];
+    let mut val_buf = Vec::with_capacity(64);
     for (outpoint, entry) in rows {
         let key = crate::utxoio::outpoint_key_into(&outpoint, &mut key_buf);
         match entry {
@@ -559,10 +560,12 @@ pub fn db_put_utxos<'a>(
                 bucket.delete(key)?;
             }
             Some(entry) => {
-                let serialized = serialize_utxo_entry(entry).ok_or_else(|| {
-                    ChainDbError::Corrupt("serializing a spent utxo entry".into())
-                })?;
-                bucket.put_owned(key, serialized)?;
+                if !serialize_utxo_entry_into(entry, &mut val_buf) {
+                    return Err(ChainDbError::Corrupt(
+                        "serializing a spent utxo entry".into(),
+                    ));
+                }
+                bucket.put(key, &val_buf)?;
             }
         }
     }

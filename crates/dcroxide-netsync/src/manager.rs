@@ -592,6 +592,18 @@ pub trait SyncChain {
     /// Process the header (dcrd `ProcessBlockHeader`; the failure
     /// only feeds logs, so it is classified like a block's).
     fn process_block_header(&mut self, header: &BlockHeader) -> Result<(), ProcessBlockFailure>;
+    /// Process a connected slice of headers whose block hashes have already
+    /// been computed, returning `(failing_index, failure)` on the first error.
+    fn process_block_headers(
+        &mut self,
+        headers: &[BlockHeader],
+        _header_hashes: &[Hash],
+    ) -> Result<(), (usize, ProcessBlockFailure)> {
+        for (idx, header) in headers.iter().enumerate() {
+            self.process_block_header(header).map_err(|e| (idx, e))?;
+        }
+        Ok(())
+    }
     /// Process the block, returning the fork length on success (dcrd
     /// `ProcessBlock`).  The block is shared by reference count, as
     /// dcrd's is a `*dcrutil.Block`, so a chain that keeps it keeps the
@@ -2630,7 +2642,36 @@ impl<C: SyncChain, T: SyncTxPool, M: SyncMixPool> SyncManager<C, T, M> {
         // of them.
         let mut header_hashes = Vec::with_capacity(headers.len());
         header_hashes.push(first_header_hash);
-        for (prev_idx, header) in headers[1..].iter().enumerate() {
+        let tail = &headers[1..];
+        let (chunks, rem) = tail.as_chunks::<8>();
+        let mut base = 0usize;
+        for chunk in chunks {
+            for (lane, header) in chunk.iter().enumerate() {
+                let prev_height = headers[base.saturating_add(lane)].height;
+                if header.height != prev_height.wrapping_add(1) {
+                    if let Some(peer) = self.peers.get_mut(&peer_id) {
+                        peer.connected = false;
+                    }
+                    actions.push(Action::Disconnect { peer: peer_id });
+                    return actions;
+                }
+            }
+            let chunk_hashes = BlockHeader::block_hashes_x8(chunk);
+            for (lane, header) in chunk.iter().enumerate() {
+                let prev_hash = &header_hashes[base.saturating_add(lane)];
+                if header.prev_block != *prev_hash {
+                    if let Some(peer) = self.peers.get_mut(&peer_id) {
+                        peer.connected = false;
+                    }
+                    actions.push(Action::Disconnect { peer: peer_id });
+                    return actions;
+                }
+                header_hashes.push(chunk_hashes[lane]);
+            }
+            base = base.saturating_add(8);
+        }
+        for (off, header) in rem.iter().enumerate() {
+            let prev_idx = base.saturating_add(off);
             let prev_hash = &header_hashes[prev_idx];
             let prev_height = headers[prev_idx].height;
             // The height is the peer's and unvalidated here: Go's
@@ -2654,80 +2695,84 @@ impl<C: SyncChain, T: SyncTxPool, M: SyncMixPool> SyncManager<C, T, M> {
         let (_, prev_best_header_height) = self.cfg.chain.best_header();
 
         // Process all of the received headers.
-        let mut processed_invs: Vec<InvVect> = Vec::with_capacity(headers.len());
-        for (idx, header) in headers.iter().enumerate() {
-            if let Err(failure) = self.cfg.chain.process_block_header(header) {
-                // Update the sync height when the sync peer fails to
-                // process any headers since that chain is invalid from
-                // the local point of view and thus whatever the best
-                // known good header is becomes the new sync height
-                // unless a better one is discovered from the new sync
-                // peer.
-                if !headers_synced && is_sync_peer {
-                    let (_, new_best_header_height) = self.cfg.chain.best_header();
-                    self.sync_height
-                        .store(new_best_header_height, Ordering::SeqCst);
-                }
-
-                // The successfully processed prefix was already added
-                // to the peer's known inventory before the failure.
-                if !processed_invs.is_empty() {
-                    actions.push(Action::MarkKnownInventory {
-                        peer: peer_id,
-                        invs: processed_invs,
-                    });
-                }
-
-                // A rule error means the header was simply rejected
-                // (dcrd logs that at the debug level, which is not
-                // ported); anything else really went wrong, so it is
-                // logged as an actual error.  There is no need to check
-                // for an orphan header here because they were already
-                // verified to connect above.
-                if !failure.is_rule_error {
-                    let peer_display = self
-                        .peers
-                        .get(&peer_id)
-                        .map_or_else(|| peer_id.to_string(), Peer::display);
-                    actions.push(Action::Log {
-                        level: LogLevel::Error,
-                        message: format!(
-                            "Failed to process block header {} from peer {peer_display}: {} \
-                             -- disconnecting",
-                            header_hashes[idx], failure.message
-                        ),
-                    });
-                }
-                // dcrd's header path spells this line `Criticial`
-                // (`manager.go:1648`), unlike the block path's.  It
-                // tests only `database.ErrCorruption`; header
-                // processing never reaches the UTXO backend, so the
-                // combined flag is the same test here.
-                if failure.is_corruption {
-                    actions.push(Action::Log {
-                        level: LogLevel::Error,
-                        message: format!("Criticial failure: {}", failure.message),
-                    });
-                }
-
-                if let Some(peer) = self.peers.get_mut(&peer_id) {
-                    peer.connected = false;
-                }
-                actions.push(Action::Disconnect { peer: peer_id });
-                return actions;
-            }
-
-            // Add the block to the cache of known inventory for the
-            // peer.  This helps avoid sending blocks to the peer that
-            // it is already known to have.
+        let batch_res = self
+            .cfg
+            .chain
+            .process_block_headers(headers, &header_hashes);
+        let accepted_len = match &batch_res {
+            Ok(()) => headers.len(),
+            Err((idx, _)) => *idx,
+        };
+        let mut processed_invs: Vec<InvVect> = Vec::with_capacity(accepted_len);
+        for &hash in &header_hashes[..accepted_len] {
             let inv_vect = InvVect {
                 inv_type: InvType::BLOCK,
-                hash: header_hashes[idx],
+                hash,
             };
             if let Some(peer) = self.peers.get_mut(&peer_id) {
                 peer.add_known_inventory(inv_vect);
             }
             processed_invs.push(inv_vect);
+        }
+        if let Err((idx, failure)) = batch_res {
+            // Update the sync height when the sync peer fails to
+            // process any headers since that chain is invalid from
+            // the local point of view and thus whatever the best
+            // known good header is becomes the new sync height
+            // unless a better one is discovered from the new sync
+            // peer.
+            if !headers_synced && is_sync_peer {
+                let (_, new_best_header_height) = self.cfg.chain.best_header();
+                self.sync_height
+                    .store(new_best_header_height, Ordering::SeqCst);
+            }
+
+            // The successfully processed prefix was already added
+            // to the peer's known inventory before the failure.
+            if !processed_invs.is_empty() {
+                actions.push(Action::MarkKnownInventory {
+                    peer: peer_id,
+                    invs: processed_invs,
+                });
+            }
+
+            // A rule error means the header was simply rejected
+            // (dcrd logs that at the debug level, which is not
+            // ported); anything else really went wrong, so it is
+            // logged as an actual error.  There is no need to check
+            // for an orphan header here because they were already
+            // verified to connect above.
+            if !failure.is_rule_error {
+                let peer_display = self
+                    .peers
+                    .get(&peer_id)
+                    .map_or_else(|| peer_id.to_string(), Peer::display);
+                actions.push(Action::Log {
+                    level: LogLevel::Error,
+                    message: format!(
+                        "Failed to process block header {} from peer {peer_display}: {} \
+                         -- disconnecting",
+                        header_hashes[idx], failure.message
+                    ),
+                });
+            }
+            // dcrd's header path spells this line `Criticial`
+            // (`manager.go:1648`), unlike the block path's.  It
+            // tests only `database.ErrCorruption`; header
+            // processing never reaches the UTXO backend, so the
+            // combined flag is the same test here.
+            if failure.is_corruption {
+                actions.push(Action::Log {
+                    level: LogLevel::Error,
+                    message: format!("Criticial failure: {}", failure.message),
+                });
+            }
+
+            if let Some(peer) = self.peers.get_mut(&peer_id) {
+                peer.connected = false;
+            }
+            actions.push(Action::Disconnect { peer: peer_id });
+            return actions;
         }
         actions.push(Action::MarkKnownInventory {
             peer: peer_id,

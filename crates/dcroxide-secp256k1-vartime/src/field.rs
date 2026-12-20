@@ -659,6 +659,94 @@ impl FeRaw {
             ],
         }
     }
+
+    /// Whether `self` is a quadratic residue mod `p` (including `0`), via the
+    /// binary Jacobi symbol over 4x64 limbs.  Input magnitude <= 32.
+    #[inline]
+    #[must_use]
+    #[allow(
+        clippy::arithmetic_side_effects,
+        reason = "shifts are by 1..=63 (tz is trailing_zeros of a nonzero u64) and \
+                  subtractions run only after comparing u >= v"
+    )]
+    pub fn is_square_var(&self) -> bool {
+        let mut tmp = *self;
+        tmp.normalize_var();
+        let a = &tmp.n;
+        let mut u = [
+            a[0] | (a[1] << 52),
+            (a[1] >> 12) | (a[2] << 40),
+            (a[2] >> 24) | (a[3] << 28),
+            (a[3] >> 36) | (a[4] << 16),
+        ];
+        if (u[0] | u[1] | u[2] | u[3]) == 0 {
+            return true;
+        }
+        let mut v = [P0 | (M52 << 52), u64::MAX, u64::MAX, u64::MAX];
+        let mut neg: u64 = 0;
+
+        // 512 bits total across u and v; each iteration strips at least one
+        // factor of 2 after subtracting two odd integers.
+        for _ in 0..520 {
+            while u[0] == 0 {
+                u = [u[1], u[2], u[3], 0];
+            }
+            let tz = u[0].trailing_zeros();
+            if tz > 0 {
+                let hi = 64 - tz;
+                u[0] = (u[0] >> tz) | (u[1] << hi);
+                u[1] = (u[1] >> tz) | (u[2] << hi);
+                u[2] = (u[2] >> tz) | (u[3] << hi);
+                u[3] >>= tz;
+                neg ^= u64::from(tz) & ((v[0] ^ (v[0] >> 1)) >> 1);
+            }
+
+            if (u[1] | u[2] | u[3] | v[1] | v[2] | v[3]) == 0 {
+                let mut u0 = u[0];
+                let mut v0 = v[0];
+                while u0 != v0 {
+                    if u0 < v0 {
+                        core::mem::swap(&mut u0, &mut v0);
+                        neg ^= (u0 & v0) >> 1;
+                    }
+                    u0 -= v0;
+                    let tz0 = u0.trailing_zeros();
+                    u0 >>= tz0;
+                    neg ^= u64::from(tz0) & ((v0 ^ (v0 >> 1)) >> 1);
+                }
+                return v0 == 1 && (neg & 1) == 0;
+            }
+
+            let cmp = if u[3] != v[3] {
+                u[3].cmp(&v[3])
+            } else if u[2] != v[2] {
+                u[2].cmp(&v[2])
+            } else if u[1] != v[1] {
+                u[1].cmp(&v[1])
+            } else {
+                u[0].cmp(&v[0])
+            };
+            match cmp {
+                core::cmp::Ordering::Equal => return false,
+                core::cmp::Ordering::Less => {
+                    core::mem::swap(&mut u, &mut v);
+                    neg ^= (u[0] & v[0]) >> 1;
+                }
+                core::cmp::Ordering::Greater => {}
+            }
+
+            let (d0, b0) = u[0].overflowing_sub(v[0]);
+            let (t1, b1a) = u[1].overflowing_sub(v[1]);
+            let (d1, b1b) = t1.overflowing_sub(u64::from(b0));
+            let b1 = b1a | b1b;
+            let (t2, b2a) = u[2].overflowing_sub(v[2]);
+            let (d2, b2b) = t2.overflowing_sub(u64::from(b1));
+            let b2 = b2a | b2b;
+            let d3 = u[3].wrapping_sub(v[3]).wrapping_sub(u64::from(b2));
+            u = [d0, d1, d2, d3];
+        }
+        false
+    }
 }
 
 /// The field's modinv64 parameters (field_5x52_impl.h:448-451): p in

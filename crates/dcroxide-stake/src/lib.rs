@@ -438,6 +438,20 @@ pub fn addr_from_sstx_pk_scr_commitment(
     addr.map_err(|e| stake_rule_error(ErrorKind::SStxBadCommitAmount, format!("{e}")))
 }
 
+/// Extract `(is_p2sh, hash160)` from a ticket commitment `pk_script` without
+/// constructing an [`stdaddr::Address`], returning `None` when `pk_script` is
+/// shorter than [`SSTX_PKH_MIN_OUT_SIZE`].
+#[inline]
+#[must_use]
+pub fn sstx_pk_scr_commitment_hash(pk_script: &[u8]) -> Option<(bool, [u8; 20])> {
+    if pk_script.len() < SSTX_PKH_MIN_OUT_SIZE {
+        return None;
+    }
+    let is_p2sh = pk_script[29] & 0x80 != 0;
+    let hash: [u8; 20] = pk_script[2..22].try_into().expect("20-byte slice");
+    Some((is_p2sh, hash))
+}
+
 /// Extract the commitment amount from a ticket commitment pkScript (dcrd
 /// `AmountFromSStxPkScrCommitment`).
 pub fn amount_from_sstx_pk_scr_commitment(pk_script: &[u8]) -> Result<i64, RuleError> {

@@ -512,4 +512,14 @@ impl Fe {
         }
         (r, ret)
     }
+
+    /// Whether `self` has a square root mod `p` (`0` included), without
+    /// computing the root.  Input magnitude <= 8.
+    #[inline]
+    #[must_use]
+    pub fn is_square_var(&self) -> bool {
+        self.verify();
+        self.verify_magnitude(8);
+        self.raw.is_square_var()
+    }
 }

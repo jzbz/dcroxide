@@ -77,6 +77,17 @@ impl Affine {
         Some(Self::from_ge_unchecked(g))
     }
 
+    /// Whether a curve point exists with big-endian x-coordinate `x` (`x < p`
+    /// and `x^3 + 7` is a quadratic residue mod `p`), without computing `y`.
+    #[inline]
+    #[must_use]
+    pub fn is_valid_x_var(x: &[u8; 32]) -> bool {
+        let Some(x) = Fe::set_b32_limit(x) else {
+            return false;
+        };
+        Ge::has_valid_x_var(&x)
+    }
+
     /// (x, y), each big-endian.
     #[must_use]
     pub fn to_be_bytes(&self) -> ([u8; 32], [u8; 32]) {

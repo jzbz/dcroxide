@@ -383,6 +383,116 @@ impl IndexSubscriber {
         Ok(())
     }
 
+    /// Process a consecutive slice of queued `CONNECT_NTFN` notifications as a
+    /// single database write transaction when the subscriber has a single
+    /// prerequisite-free subscription that supports connect batching
+    /// ([`Indexer::can_batch_connects`]), falling back to per-notification
+    /// delivery whenever heights, interrupts, or subscriptions require it.
+    pub fn notify_connect_batch(
+        &mut self,
+        ntfns: &[IndexNtfn],
+        copies: &mut [Option<crate::ExistsAddrOverlayCopy>],
+        unconfirmed: Option<&crate::ExistsAddrUnconfirmed>,
+        mut on_err: impl FnMut(IdxError),
+    ) {
+        debug_assert_eq!(ntfns.len(), copies.len());
+        let mut fallback = false;
+        if ntfns.len() <= 1
+            || self.subscribers == 0
+            || self.subscriptions.len() != 1
+            || interrupt_requested(&self.interrupt)
+        {
+            fallback = true;
+        }
+
+        let single_idx = if !fallback {
+            self.subscriptions.values().next().and_then(|entry| {
+                (entry.chain.len() == 1)
+                    .then(|| (entry.chain[0].0.clone(), Arc::clone(&entry.chain[0].1)))
+            })
+        } else {
+            None
+        };
+
+        if let Some((name, idx)) = single_idx {
+            let tip_and_can_batch = {
+                let guard = idx.lock().expect("indexer lock poisoned");
+                guard.can_batch_connects().then(|| guard.tip())
+            };
+            if let Some(Ok((tip, _))) = tip_and_can_batch {
+                let consecutive = ntfns.iter().enumerate().all(|(i, ntfn)| {
+                    ntfn.ntfn_type == CONNECT_NTFN
+                        && block_height(&ntfn.block)
+                            == tip.saturating_add(1i64.saturating_add(i as i64))
+                }) && copies.iter().all(Option::is_some);
+
+                if consecutive {
+                    let mut guard = idx.lock().expect("indexer lock poisoned");
+                    let db = guard.db();
+                    let prepared = guard.prepare_connect_batch(ntfns, copies);
+                    match db.begin(true).map_err(IdxError::from) {
+                        Ok(db_tx) => {
+                            match guard.process_prepared_connect_batch(&db_tx, ntfns, prepared) {
+                                Ok(()) => {
+                                    drop(guard);
+                                    if let Err(err) = db_tx.commit().map_err(IdxError::from) {
+                                        self.cancelled = true;
+                                        on_err(err);
+                                        return;
+                                    }
+                                }
+                                Err(err) => {
+                                    drop(guard);
+                                    let _ = db_tx.rollback();
+                                    self.cancelled = true;
+                                    on_err(err);
+                                    return;
+                                }
+                            }
+                        }
+                        Err(err) => {
+                            drop(guard);
+                            self.cancelled = true;
+                            on_err(err);
+                            return;
+                        }
+                    }
+
+                    let queryer = {
+                        let guard = idx.lock().expect("indexer lock poisoned");
+                        guard.has_sync_subscribers().then(|| guard.queryer())
+                    };
+                    if let Some(queryer) = queryer {
+                        let best = queryer.best();
+                        if let Err(err) = maybe_notify_subscribers(
+                            &self.interrupt,
+                            &mut *idx.lock().expect("indexer lock poisoned"),
+                            best,
+                        ) {
+                            self.cancelled = true;
+                            on_err(err);
+                        }
+                    } else if interrupt_requested(&self.interrupt) {
+                        self.cancelled = true;
+                        on_err(indexer_error(ErrorKind::InterruptRequested, INTERRUPT_MSG));
+                    }
+                    let _ = name;
+                    return;
+                }
+            }
+        }
+
+        for (ntfn, copy_slot) in ntfns.iter().zip(copies.iter_mut()) {
+            let updated = match (unconfirmed, copy_slot.take()) {
+                (Some(u), Some(copy)) => u.with_copy(copy, || self.notify(ntfn)),
+                _ => self.notify(ntfn),
+            };
+            if let Err(err) = updated {
+                on_err(err);
+            }
+        }
+    }
+
     /// Determine the lowest index tip height among the subscribed
     /// indexes and their dependents (dcrd
     /// `findLowestIndexTipHeight`).  dcrd's dependent walk re-reads

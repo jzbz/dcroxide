@@ -297,6 +297,29 @@ impl PublicKey {
         }
     }
 
+    /// Whether `serialized` is a valid 33-byte compressed secp256k1 public
+    /// key (`0x02`/`0x03` prefix, `x < P`, and `x^3 + 7` is a square mod `P`),
+    /// without computing the decompressed `y` coordinate.
+    ///
+    /// Returns `true` for the exact inputs where [`PublicKey::parse`] succeeds
+    /// on a 33-byte slice.
+    #[inline]
+    #[must_use]
+    pub fn is_valid_compressed(serialized: &[u8]) -> bool {
+        if serialized.len() != PUB_KEY_BYTES_LEN_COMPRESSED {
+            return false;
+        }
+        let format = serialized[0];
+        if format != PUB_KEY_FORMAT_COMPRESSED_EVEN && format != PUB_KEY_FORMAT_COMPRESSED_ODD {
+            return false;
+        }
+        let x: &[u8; 32] = serialized[1..33].try_into().expect("32 bytes");
+        if *x >= FIELD_PRIME_BYTES {
+            return false;
+        }
+        backend::has_valid_x(x)
+    }
+
     /// The 33-byte compressed serialization (dcrd `SerializeCompressed`).
     pub fn serialize_compressed(&self) -> [u8; PUB_KEY_BYTES_LEN_COMPRESSED] {
         let (x, _) = self.point.to_be_bytes();

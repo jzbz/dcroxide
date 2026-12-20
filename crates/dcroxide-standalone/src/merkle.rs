@@ -3,7 +3,7 @@
 
 use alloc::vec::Vec;
 
-use dcroxide_chainhash::{HASH_SIZE, Hash, hash_h};
+use dcroxide_chainhash::{HASH_SIZE, Hash, hash_array_x8, hash_h};
 use dcroxide_wire::MsgTx;
 
 /// In-place version of [`calc_merkle_root`] that mutates the provided
@@ -42,12 +42,28 @@ pub fn calc_merkle_root_in_place(leaves: &mut Vec<Hash>) -> Hash {
         // left and right children.
         #[allow(
             clippy::arithmetic_side_effects,
-            reason = "i < len / 2, so i * 2 + 1 < len <= leaves.len()"
+            reason = "pairs = len / 2, chunk indices * 16 + 15 < len <= leaves.len()"
         )]
-        for i in 0..len / 2 {
-            buf[..HASH_SIZE].copy_from_slice(&leaves[i * 2].0);
-            buf[HASH_SIZE..].copy_from_slice(&leaves[i * 2 + 1].0);
-            leaves[i] = hash_h(&buf);
+        {
+            let pairs = len / 2;
+            let mut i = 0;
+            let mut bufs = [[0u8; 2 * HASH_SIZE]; 8];
+            while i + 8 <= pairs {
+                for (lane, slot) in bufs.iter_mut().enumerate() {
+                    let src = (i + lane) * 2;
+                    slot[..HASH_SIZE].copy_from_slice(&leaves[src].0);
+                    slot[HASH_SIZE..].copy_from_slice(&leaves[src + 1].0);
+                }
+                let digests = hash_array_x8(&bufs);
+                leaves[i..i + 8].copy_from_slice(&digests);
+                i += 8;
+            }
+            while i < pairs {
+                buf[..HASH_SIZE].copy_from_slice(&leaves[i * 2].0);
+                buf[HASH_SIZE..].copy_from_slice(&leaves[i * 2 + 1].0);
+                leaves[i] = hash_h(&buf);
+                i += 1;
+            }
         }
         len /= 2;
     }

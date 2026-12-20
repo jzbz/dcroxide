@@ -178,7 +178,9 @@ use alloc::sync::Arc;
 use alloc::vec::Vec;
 
 use dcroxide_chaincfg::Params;
-use dcroxide_chainhash::{HASH_SIZE, Hash, hash_h};
+use dcroxide_chainhash::Hash;
+#[cfg(test)]
+use dcroxide_chainhash::{HASH_SIZE, hash_h};
 use dcroxide_database::BlockRecord;
 use dcroxide_stake::TxType;
 use dcroxide_standalone::calc_merkle_root;
@@ -696,7 +698,7 @@ pub(crate) fn classify_tx(tx: &MsgTx) -> TxType {
 
 /// The hash of each transaction, in order.
 fn prefix_hashes(txs: &[MsgTx]) -> Vec<Hash> {
-    txs.iter().map(MsgTx::tx_hash).collect()
+    MsgTx::tx_hashes_batch(txs)
 }
 
 /// The hash and the full hash of each transaction, in order.  The full
@@ -704,17 +706,7 @@ fn prefix_hashes(txs: &[MsgTx]) -> Vec<Hash> {
 /// followed by the witness hash -- built from the transaction hash in
 /// hand, so that the prefix is serialized and hashed once.
 fn prefix_and_full_hashes(txs: &[MsgTx]) -> (Vec<Hash>, Vec<Hash>) {
-    let mut prefix = Vec::with_capacity(txs.len());
-    let mut full = Vec::with_capacity(txs.len());
-    let mut buf = [0u8; 2 * HASH_SIZE];
-    for tx in txs {
-        let tx_hash = tx.tx_hash();
-        buf[..HASH_SIZE].copy_from_slice(tx_hash.as_bytes());
-        buf[HASH_SIZE..].copy_from_slice(tx.tx_hash_witness().as_bytes());
-        prefix.push(tx_hash);
-        full.push(hash_h(&buf));
-    }
-    (prefix, full)
+    MsgTx::tx_hashes_and_full_batch(txs)
 }
 
 impl BlockTxHashes {

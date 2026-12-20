@@ -32,7 +32,7 @@ use redb::ReadableTable as _;
 
 use crate::blockfile::{BLOCK_LOC_SIZE, BlockLocation, BlockRecord, serialize_write_row};
 use crate::bucketindex::BucketIndex;
-use crate::dbcache::LayerKey;
+use crate::dbcache::{INLINE_VAL_MAX, LayerKey, LiveVal};
 use crate::error::{Error, ErrorKind, db_error};
 use crate::{DbInner, METADATA_TABLE};
 
@@ -227,6 +227,76 @@ impl PendingBlock {
     }
 }
 
+/// A value staged in [`TxState::pending_keys`]: held inline up to
+/// [`INLINE_VAL_MAX`] bytes, or packed contiguously inside
+/// [`TxState::pending_arena`] so a transaction (including a 700k-row UTXO
+/// flush) allocates one shared slab instead of a `Vec<u8>` per row.
+#[derive(Clone, Debug)]
+pub(crate) enum PendingVal {
+    Inline {
+        len: u8,
+        bytes: [u8; INLINE_VAL_MAX],
+    },
+    Arena {
+        offset: u32,
+        len: u32,
+    },
+    Owned(Vec<u8>),
+}
+
+impl PendingVal {
+    #[cfg(test)]
+    #[inline]
+    pub(crate) fn len(&self) -> usize {
+        match self {
+            PendingVal::Inline { len, .. } => usize::from(*len),
+            PendingVal::Arena { len, .. } => *len as usize,
+            PendingVal::Owned(v) => v.len(),
+        }
+    }
+
+    #[cfg(test)]
+    #[inline]
+    pub(crate) fn capacity(&self) -> usize {
+        match self {
+            PendingVal::Inline { len, .. } => usize::from(*len),
+            PendingVal::Arena { len, .. } => *len as usize,
+            PendingVal::Owned(v) => v.capacity(),
+        }
+    }
+
+    #[inline]
+    pub(crate) fn as_slice<'a>(&'a self, arena: &'a [u8]) -> &'a [u8] {
+        match self {
+            PendingVal::Inline { len, bytes } => &bytes[..usize::from(*len)],
+            PendingVal::Arena { offset, len } => {
+                let start = *offset as usize;
+                let end = start.saturating_add(*len as usize);
+                &arena[start..end]
+            }
+            PendingVal::Owned(v) => v.as_slice(),
+        }
+    }
+
+    #[inline]
+    pub(crate) fn to_vec(&self, arena: &[u8]) -> Vec<u8> {
+        self.as_slice(arena).to_vec()
+    }
+
+    #[inline]
+    pub(crate) fn into_live(self, shared: &Arc<Vec<u8>>) -> LiveVal {
+        match self {
+            PendingVal::Inline { len, bytes } => LiveVal::Inline { len, bytes },
+            PendingVal::Arena { offset, len } => LiveVal::Slab {
+                buf: Arc::clone(shared),
+                offset,
+                len,
+            },
+            PendingVal::Owned(v) => LiveVal::from_vec(v),
+        }
+    }
+}
+
 /// The mutable state of a transaction, kept behind a `RefCell` so
 /// bucket and cursor handles can share the transaction immutably (like
 /// dcrd's interface, a transaction and its derived handles are intended
@@ -265,8 +335,11 @@ struct TxState {
     /// held as its bytes or as the record it arrived laid out as.
     pending_blocks: Vec<(Hash, u32, PendingBlock)>,
     pending_index: HashMap<[u8; 32], usize>,
-    /// Metadata puts buffered until commit (dcrd `pendingKeys`).
-    pending_keys: std::collections::BTreeMap<LayerKey, Vec<u8>>,
+    /// Metadata puts buffered until commit (dcrd `pendingKeys`), with
+    /// values above [`INLINE_VAL_MAX`] packed into `pending_arena`.
+    pending_keys: std::collections::BTreeMap<LayerKey, PendingVal>,
+    pending_arena: Vec<u8>,
+    pending_arena_dead: usize,
     /// Metadata deletions buffered until commit (dcrd
     /// `pendingRemove`).
     pending_removes: std::collections::BTreeSet<LayerKey>,
@@ -366,6 +439,8 @@ impl Transaction {
                 pending_blocks: Vec::new(),
                 pending_index: HashMap::new(),
                 pending_keys: std::collections::BTreeMap::new(),
+                pending_arena: Vec::new(),
+                pending_arena_dead: 0,
                 pending_removes: std::collections::BTreeSet::new(),
                 cache_snap: Some(cache_snap),
                 buckets: Some(buckets),
@@ -435,7 +510,7 @@ impl Transaction {
         if let Some(v) = state.pending_keys.get(key) {
             #[cfg(test)]
             state.count_value_copy();
-            return Ok(Some(v.clone()));
+            return Ok(Some(v.to_vec(&state.pending_arena)));
         }
         Self::fetch_committed(&state, key)
     }
@@ -453,7 +528,7 @@ impl Transaction {
                     state.count_value_copy();
                 }
             }
-            return Ok(entry.clone());
+            return Ok(entry.as_ref().map(LiveVal::to_vec));
         }
         // `kv` is still consulted so a closed transaction reads as
         // empty, exactly as before; the table itself is the one opened
@@ -497,11 +572,10 @@ impl Transaction {
         matches!(table.get(key), Ok(Some(_)))
     }
 
-    /// Stage a put.  The key is taken owned, as every caller has just
-    /// built it, and so is the value: both reach the pending set -- and
-    /// from there the cache overlay -- without another copy.  A caller
-    /// that holds a borrowed value copies it once, on the way in.
-    pub(crate) fn put_raw(&self, key: LayerKey, value: Vec<u8>) -> Result<(), Error> {
+    /// Stage a put from a borrowed value slice, storing small values
+    /// inline and appending larger ones into this transaction's contiguous
+    /// slab without a per-row heap allocation.
+    pub(crate) fn put_raw_slice(&self, key: LayerKey, value: &[u8]) -> Result<(), Error> {
         let mut state = self.state.borrow_mut();
         if state.kv.is_none() || !self.writable {
             return Err(db_error(ErrorKind::TxNotWritable, "tx not writable"));
@@ -516,8 +590,56 @@ impl Transaction {
             }
             state.pending_removes.remove(&key);
         }
-        state.pending_keys.insert(key, value);
+        let val = if value.len() <= INLINE_VAL_MAX {
+            let mut bytes = [0u8; INLINE_VAL_MAX];
+            bytes[..value.len()].copy_from_slice(value);
+            PendingVal::Inline {
+                len: value.len() as u8,
+                bytes,
+            }
+        } else if let (Ok(offset), Ok(len)) = (
+            u32::try_from(state.pending_arena.len()),
+            u32::try_from(value.len()),
+        ) && offset.checked_add(len).is_some()
+        {
+            state.pending_arena.extend_from_slice(value);
+            PendingVal::Arena { offset, len }
+        } else {
+            PendingVal::Owned(value.to_vec())
+        };
+        if let Some(PendingVal::Arena { len, .. }) = state.pending_keys.insert(key, val) {
+            state.pending_arena_dead = state.pending_arena_dead.saturating_add(len as usize);
+            Self::maybe_compact_pending_arena(&mut state);
+        }
         Ok(())
+    }
+
+    pub(crate) fn put_raw(&self, key: LayerKey, value: Vec<u8>) -> Result<(), Error> {
+        self.put_raw_slice(key, &value)
+    }
+
+    fn maybe_compact_pending_arena(state: &mut TxState) {
+        if state.pending_arena_dead <= 64 * 1024
+            || state.pending_arena_dead <= state.pending_arena.len() / 2
+        {
+            return;
+        }
+        let live_cap = state
+            .pending_arena
+            .len()
+            .saturating_sub(state.pending_arena_dead);
+        let mut fresh = Vec::with_capacity(live_cap);
+        for val in state.pending_keys.values_mut() {
+            if let PendingVal::Arena { offset, len } = val {
+                let start = *offset as usize;
+                let end = start.saturating_add(*len as usize);
+                let new_off = u32::try_from(fresh.len()).expect("fresh <= old arena");
+                fresh.extend_from_slice(&state.pending_arena[start..end]);
+                *offset = new_off;
+            }
+        }
+        state.pending_arena = fresh;
+        state.pending_arena_dead = 0;
     }
 
     /// Stage a delete, taking the key owned as [`Self::put_raw`] does.
@@ -537,7 +659,10 @@ impl Transaction {
             {
                 state.cross_searches = state.cross_searches.saturating_add(1);
             }
-            state.pending_keys.remove(&key);
+            if let Some(PendingVal::Arena { len, .. }) = state.pending_keys.remove(&key) {
+                state.pending_arena_dead = state.pending_arena_dead.saturating_add(len as usize);
+                Self::maybe_compact_pending_arena(&mut state);
+            }
         }
         state.pending_removes.insert(key);
         Ok(())
@@ -559,8 +684,17 @@ impl Transaction {
             state.staged_bucket_index = true;
         }
         // `put_raw` and `delete_raw` keep the two pending sets disjoint.
-        let prior = match state.pending_keys.remove(key) {
-            Some(value) => Some(Some(value)),
+        let removed = state.pending_keys.remove(key);
+        let prior = match removed {
+            Some(value) => {
+                let bytes = value.to_vec(&state.pending_arena);
+                if let PendingVal::Arena { len, .. } = value {
+                    state.pending_arena_dead =
+                        state.pending_arena_dead.saturating_add(len as usize);
+                    Self::maybe_compact_pending_arena(&mut state);
+                }
+                Some(Some(bytes))
+            }
             None if state.pending_removes.contains(key) => Some(None),
             None => None,
         };
@@ -750,7 +884,7 @@ impl Transaction {
             // then the overlay (a cached deletion included), then the
             // store.
             let value = if let Some(v) = from_pending {
-                Some(keep(v))
+                Some(keep(v.as_slice(&state.pending_arena)))
             } else if masked {
                 None
             } else if let Some(entry) = from_overlay {
@@ -826,7 +960,7 @@ impl Transaction {
                 return None;
             }
             if let Some(value) = state.pending_keys.get(&key) {
-                return value.as_slice().try_into().ok();
+                return value.as_slice(&state.pending_arena).try_into().ok();
             }
         }
         state.buckets.as_ref()?.get(parent, name)
@@ -867,7 +1001,7 @@ impl Transaction {
             .checked_add(1)
             .ok_or_else(|| db_error(ErrorKind::DriverSpecific, "bucket IDs exhausted"))?;
         let next_bytes = next.to_be_bytes();
-        self.put_raw(LayerKey::concat(&[CUR_BUCKET_ID_KEY]), next_bytes.to_vec())?;
+        self.put_raw_slice(LayerKey::concat(&[CUR_BUCKET_ID_KEY]), &next_bytes)?;
         Ok(next_bytes)
     }
 
@@ -1271,6 +1405,8 @@ impl Transaction {
         state.pending_blocks.clear();
         state.pending_index.clear();
         state.pending_keys.clear();
+        state.pending_arena = Vec::new();
+        state.pending_arena_dead = 0;
         state.pending_removes.clear();
         state.cache_snap = None;
         state.buckets = None;
@@ -1438,19 +1574,16 @@ impl Transaction {
 
                 // Stage the block index rows: location || header, keyed
                 // by height || hash.
+                let mut row = [0u8; BLOCK_LOC_SIZE + BLOCK_HDR_SIZE];
                 for (hash, height, loc, bytes) in &locations {
-                    let mut row = Vec::with_capacity(BLOCK_LOC_SIZE + BLOCK_HDR_SIZE);
-                    row.extend_from_slice(&loc.serialize());
-                    row.extend_from_slice(&bytes[..BLOCK_HDR_SIZE]);
-                    self.put_raw(block_idx_key(hash, *height), row)?;
+                    row[..BLOCK_LOC_SIZE].copy_from_slice(&loc.serialize());
+                    row[BLOCK_LOC_SIZE..].copy_from_slice(&bytes[..BLOCK_HDR_SIZE]);
+                    self.put_raw_slice(block_idx_key(hash, *height), &row)?;
                 }
 
                 // Stage the new write cursor position.
                 let row = serialize_write_row(store.write_file_num, store.write_offset);
-                self.put_raw(
-                    bucketized_key(METADATA_BUCKET_ID, WRITE_LOC_KEY),
-                    row.to_vec(),
-                )?;
+                self.put_raw_slice(bucketized_key(METADATA_BUCKET_ID, WRITE_LOC_KEY), &row)?;
             }
 
             Ok(())
@@ -1523,7 +1656,7 @@ impl Transaction {
             hook();
         }
 
-        let (puts, removes) = {
+        let (puts, arena, removes) = {
             let mut state = self.state.borrow_mut();
             // Release this transaction's snapshot so the cache's newest
             // layer is unshared when it applies the changes below and
@@ -1533,16 +1666,20 @@ impl Transaction {
             // And its bucket index, so the cache changes its own map in
             // place when this transaction created or deleted a bucket.
             state.buckets = None;
+            state.pending_arena_dead = 0;
             (
                 std::mem::take(&mut state.pending_keys),
+                std::mem::take(&mut state.pending_arena),
                 std::mem::take(&mut state.pending_removes),
             )
         };
+        let shared = Arc::new(arena);
+        let live_puts = puts.into_iter().map(|(k, v)| (k, v.into_live(&shared)));
         self.db
             .cache
             .lock()
             .expect("cache lock poisoned")
-            .commit_pending(puts, removes.into_iter());
+            .commit_pending_live(live_puts, removes.into_iter());
         self.close();
         // Freed here, with the cache lock and the writer semaphore both
         // released, so no other thread waits for either while this one
@@ -1948,8 +2085,7 @@ impl<'tx> Bucket<'tx> {
     /// Save the specified key/value pair to the bucket (dcrd `Put`).
     pub fn put(&self, key: &[u8], value: &[u8]) -> Result<(), Error> {
         self.check_put(key)?;
-        self.tx
-            .put_raw(bucketized_key(self.id, key), value.to_vec())
+        self.tx.put_raw_slice(bucketized_key(self.id, key), value)
     }
 
     /// [`Self::put`] of a value the caller built for the row and has no
@@ -1960,10 +2096,9 @@ impl<'tx> Bucket<'tx> {
     /// the row holds.  Capacity past the value's length is given back
     /// first, so the pending set and the cache overlay retain what they
     /// would for the copy.
-    pub fn put_owned(&self, key: &[u8], mut value: Vec<u8>) -> Result<(), Error> {
+    pub fn put_owned(&self, key: &[u8], value: Vec<u8>) -> Result<(), Error> {
         self.check_put(key)?;
-        value.shrink_to_fit();
-        self.tx.put_raw(bucketized_key(self.id, key), value)
+        self.tx.put_raw_slice(bucketized_key(self.id, key), &value)
     }
 
     /// The checks of dcrd's `Put`, in its order (`ffldb/db.go:877-893`).
@@ -2809,10 +2944,15 @@ mod pending_guard_tests {
                         // model's keys in the order of their bytes.
                         let state = tx.state.borrow();
                         let staged = state.pending_keys.iter();
-                        let staged: Vec<_> =
-                            staged.map(|(key, value)| (key.as_bytes(), value)).collect();
-                        let want: Vec<_> =
-                            puts.iter().map(|(key, value)| (&key[..], value)).collect();
+                        let staged: Vec<_> = staged
+                            .map(|(key, value)| {
+                                (key.as_bytes(), value.to_vec(&state.pending_arena))
+                            })
+                            .collect();
+                        let want: Vec<_> = puts
+                            .iter()
+                            .map(|(key, value)| (&key[..], (*value).clone()))
+                            .collect();
                         assert_eq!(staged, want, "{context}: puts");
                         let staged = state.pending_removes.iter();
                         let staged: Vec<_> = staged.map(LayerKey::as_bytes).collect();
@@ -3751,7 +3891,12 @@ mod in_place_key_tests {
             let state = tx.state.borrow();
             let puts = state.pending_keys.iter();
             let puts: Vec<Row> = puts
-                .map(|(key, value)| (key.as_bytes().to_vec(), Some(value.clone())))
+                .map(|(key, value)| {
+                    (
+                        key.as_bytes().to_vec(),
+                        Some(value.to_vec(&state.pending_arena)),
+                    )
+                })
                 .collect();
             let deletes: Vec<Row> = state
                 .pending_removes
@@ -3950,7 +4095,10 @@ mod presence_tests {
                 assert_eq!(cached, entry(held), "{levels:?}");
             }
             let state = tx.state.borrow();
-            let put = state.pending_keys.get(raw.as_bytes()).map(Vec::as_slice);
+            let put = state
+                .pending_keys
+                .get(raw.as_bytes())
+                .map(|v| v.as_slice(&state.pending_arena));
             let deleted = state.pending_removes.contains(raw.as_bytes());
             let staged = levels[3..].iter().rev().find_map(|held| entry(*held));
             assert_eq!(put, staged.flatten(), "{levels:?}");
@@ -4035,7 +4183,7 @@ mod presence_tests {
             assert!(!tx.has_raw(raw.as_bytes()), "closed, key {key:?}");
         }
         let raw = bucketized_key(bucket.id, b"staged");
-        let put_back = (raw.clone(), b"3".to_vec());
+        let put_back = (raw.clone(), super::PendingVal::Owned(b"3".to_vec()));
         tx.state.borrow_mut().pending_keys.extend([put_back]);
         assert!(tx.has_raw(raw.as_bytes()));
         assert_eq!(bucket.get(b"staged"), None, "closed, a row put back");

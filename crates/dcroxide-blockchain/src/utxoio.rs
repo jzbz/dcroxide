@@ -108,22 +108,20 @@ pub fn decode_outpoint_key(serialized: &[u8]) -> Result<OutPoint, Error> {
     })
 }
 
-/// Serialize a UTXO entry for storage; a spent entry serializes to
-/// `None` (dcrd `serializeUtxoEntry`, which returns nil).
+/// Serialize a UTXO entry into a caller-supplied reusable byte buffer,
+/// clearing any previous contents; returns `false` (leaving `out` empty)
+/// when the entry is spent.
 #[allow(
     clippy::arithmetic_side_effects,
-    reason = "size is at most 5 + 5 + 2 VLQ bytes plus compressed_tx_out_size (at most pk_script.len() + 23) plus the ticket outputs length, all lengths of live buffers; offset counts bytes written into serialized, so offset <= serialized.len()"
+    reason = "size is at most 5 + 5 + 2 VLQ bytes plus compressed_tx_out_size (at most pk_script.len() + 23) plus the ticket outputs length, all lengths of live buffers; offset counts bytes written into out, so offset <= out.len()"
 )]
-pub fn serialize_utxo_entry(entry: &UtxoEntry) -> Option<Vec<u8>> {
-    // Spent outputs have no serialization.
+pub fn serialize_utxo_entry_into(entry: &UtxoEntry, out: &mut Vec<u8>) -> bool {
+    out.clear();
     if entry.is_spent() {
-        return None;
+        return false;
     }
 
     const HAS_AMOUNT: bool = true;
-    // dcrd re-encodes the serialized flags from the entry components
-    // via encodeFlags; the packed entry layout is identical, so this
-    // reconstructs the same byte.
     let mut flags = entry.transaction_type() << 2;
     if entry.is_coin_base() {
         flags |= 1 << 0;
@@ -132,7 +130,6 @@ pub fn serialize_utxo_entry(entry: &UtxoEntry) -> Option<Vec<u8>> {
         flags |= 1 << 1;
     }
 
-    // Calculate the size needed to serialize the entry.
     let mut size = serialize_size_vlq(u64::from(entry.block_height))
         + serialize_size_vlq(u64::from(entry.block_index))
         + serialize_size_vlq(u64::from(flags))
@@ -146,22 +143,28 @@ pub fn serialize_utxo_entry(entry: &UtxoEntry) -> Option<Vec<u8>> {
         size += min_outs.len();
     }
 
-    // Serialize the entry.
-    let mut serialized = vec![0u8; size];
-    let mut offset = put_vlq(&mut serialized, u64::from(entry.block_height));
-    offset += put_vlq(&mut serialized[offset..], u64::from(entry.block_index));
-    offset += put_vlq(&mut serialized[offset..], u64::from(flags));
+    out.resize(size, 0);
+    let mut offset = put_vlq(out, u64::from(entry.block_height));
+    offset += put_vlq(&mut out[offset..], u64::from(entry.block_index));
+    offset += put_vlq(&mut out[offset..], u64::from(flags));
     offset += put_compressed_tx_out(
-        &mut serialized[offset..],
+        &mut out[offset..],
         entry.amount as u64,
         entry.script_version,
         &entry.pk_script,
         HAS_AMOUNT,
     );
     if let Some(min_outs) = &entry.ticket_min_outs {
-        serialized[offset..].copy_from_slice(min_outs);
+        out[offset..].copy_from_slice(min_outs);
     }
-    Some(serialized)
+    true
+}
+
+/// Serialize a UTXO entry for storage; a spent entry serializes to
+/// `None` (dcrd `serializeUtxoEntry`, which returns nil).
+pub fn serialize_utxo_entry(entry: &UtxoEntry) -> Option<Vec<u8>> {
+    let mut out = Vec::new();
+    serialize_utxo_entry_into(entry, &mut out).then_some(out)
 }
 
 /// The number of bytes the serialized minimal outputs at the front of

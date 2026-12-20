@@ -12,7 +12,6 @@
 //! dcrd's, and so is every answer, with the exceptions recorded in
 //! PARITY.md.
 
-use std::collections::HashSet;
 use std::sync::Arc;
 use std::sync::atomic::{AtomicU64, Ordering};
 
@@ -160,6 +159,17 @@ struct PreparedConnect {
     candidates: Vec<Candidate>,
     /// The copy of the unconfirmed overlay the connect was queued with:
     /// what its hook removes from the overlay.
+    copied: Vec<[u8; ADDR_KEY_SIZE]>,
+}
+
+/// The transaction-free work of a consecutive batch of connects prepared
+/// together (`ExistsAddrIndex::prepare_batch_connect`).
+struct PreparedConnectBatch {
+    store: Arc<AddrStore>,
+    blocks: Vec<Arc<MsgBlock>>,
+    last_hash: Hash,
+    last_height: i32,
+    candidates: Vec<Candidate>,
     copied: Vec<[u8; ADDR_KEY_SIZE]>,
 }
 
@@ -324,60 +334,77 @@ pub struct ExistsAddrUnconfirmed {
     mp_exists_addr: Unconfirmed,
 }
 
+/// Fold an [`stdscript::ExtractedAddrHash`] into its 21-byte index key.
+#[inline]
+fn extracted_hash_to_key(extracted: stdscript::ExtractedAddrHash) -> [u8; ADDR_KEY_SIZE] {
+    let (key_type, hash) = match extracted {
+        stdscript::ExtractedAddrHash::PubKeyHashEcdsaSecp256k1(h) => {
+            (ADDR_KEY_TYPE_PUB_KEY_HASH, h)
+        }
+        stdscript::ExtractedAddrHash::PubKeyHashEd25519(h) => {
+            (ADDR_KEY_TYPE_PUB_KEY_HASH_EDWARDS, h)
+        }
+        stdscript::ExtractedAddrHash::PubKeyHashSchnorrSecp256k1(h) => {
+            (ADDR_KEY_TYPE_PUB_KEY_HASH_SCHNORR, h)
+        }
+        stdscript::ExtractedAddrHash::ScriptHash(h) => (ADDR_KEY_TYPE_SCRIPT_HASH, h),
+    };
+    let mut key = [0u8; ADDR_KEY_SIZE];
+    key[0] = key_type;
+    key[1..].copy_from_slice(&hash);
+    key
+}
+
+/// Append every indexed address key of `tx` to `out`, matching dcrd's
+/// `ExistsAddrIndex` input and output address extraction without allocating
+/// [`Address`] values.
+fn collect_tx_addr_keys(tx: &MsgTx, out: &mut Vec<[u8; ADDR_KEY_SIZE]>) {
+    let is_sstx = dcroxide_stake::is_sstx(tx);
+    for tx_in in &tx.tx_in {
+        stdscript::for_each_multi_sig_pub_key_hash_from_sig_script_v0(
+            &tx_in.signature_script,
+            |h| {
+                let mut key = [0u8; ADDR_KEY_SIZE];
+                key[0] = ADDR_KEY_TYPE_PUB_KEY_HASH;
+                key[1..].copy_from_slice(&h);
+                out.push(key);
+            },
+        );
+    }
+
+    for tx_out in &tx.tx_out {
+        let script_type = stdscript::for_each_extracted_addr_hash(
+            tx_out.version,
+            &tx_out.pk_script,
+            |extracted| {
+                out.push(extracted_hash_to_key(extracted));
+            },
+        );
+        if is_sstx
+            && script_type == stdscript::ScriptType::NullData
+            && let Some((is_p2sh, h)) =
+                dcroxide_stake::sstx_pk_scr_commitment_hash(&tx_out.pk_script)
+        {
+            let mut key = [0u8; ADDR_KEY_SIZE];
+            key[0] = if is_p2sh {
+                ADDR_KEY_TYPE_SCRIPT_HASH
+            } else {
+                ADDR_KEY_TYPE_PUB_KEY_HASH
+            };
+            key[1..].copy_from_slice(&h);
+            out.push(key);
+        }
+    }
+}
+
 impl ExistsAddrUnconfirmed {
     /// Add all addresses related to the transaction to the
     /// unconfirmed (memory-only) exists address index (dcrd
     /// `AddUnconfirmedTx`).
     pub fn add_unconfirmed_tx(&self, tx: &MsgTx) {
-        let params = self.chain.chain_params();
-        let is_sstx = dcroxide_stake::is_sstx(tx);
-        let mut keys: Vec<[u8; ADDR_KEY_SIZE]> = Vec::new();
-        for tx_in in &tx.tx_in {
-            // Note that the functions used here require v0 scripts.
-            if !stdscript::is_multi_sig_sig_script_v0(&tx_in.signature_script) {
-                continue;
-            }
-            let Some(rs) =
-                stdscript::multi_sig_redeem_script_from_script_sig_v0(&tx_in.signature_script)
-            else {
-                continue;
-            };
-            let (script_type, addrs) = stdscript::extract_addrs_v0(rs, params);
-            if script_type != stdscript::ScriptType::MultiSig {
-                // This should never happen, but be paranoid.
-                continue;
-            }
-            for addr in &addrs {
-                if let Ok(k) = addr_to_key(addr) {
-                    keys.push(k);
-                }
-            }
-        }
-
-        for tx_out in &tx.tx_out {
-            let (script_type, mut addrs) =
-                stdscript::extract_addrs(tx_out.version, &tx_out.pk_script, params);
-            if script_type == stdscript::ScriptType::NonStandard {
-                // Non-standard outputs are skipped.
-                continue;
-            }
-
-            if is_sstx
-                && script_type == stdscript::ScriptType::NullData
-                && let Ok(addr) =
-                    dcroxide_stake::addr_from_sstx_pk_scr_commitment(&tx_out.pk_script, params)
-            {
-                addrs.push(addr);
-            }
-            // Unsupported address types are ignored.
-
-            for addr in &addrs {
-                // Ignore unsupported address types.
-                if let Ok(k) = addr_to_key(addr) {
-                    keys.push(k);
-                }
-            }
-        }
+        let _ = &self.chain;
+        let mut keys: Vec<[u8; ADDR_KEY_SIZE]> = Vec::with_capacity(tx.tx_out.len());
+        collect_tx_addr_keys(tx, &mut keys);
 
         let mut overlay = self
             .mp_exists_addr
@@ -635,68 +662,28 @@ impl ExistsAddrIndex {
     /// The address keys of every transaction in the block: the address
     /// extraction of dcrd `ExistsAddrIndex.connectBlock`
     /// (`existsaddrindex.go:383-444`).
-    fn used_addrs(&self, block: &MsgBlock) -> HashSet<[u8; ADDR_KEY_SIZE]> {
+    fn used_addrs(&self, block: &MsgBlock) -> Vec<[u8; ADDR_KEY_SIZE]> {
         // NOTE: The fact that the block can disapprove the regular
         // tree of the previous block is ignored for this index: the
         // primary purpose is to track whether or not addresses have
         // ever been seen, and even if they technically end up
         // becoming unused, they were still seen.
-
-        let params = self.chain.chain_params();
-        let mut used_addrs: HashSet<[u8; ADDR_KEY_SIZE]> = HashSet::new();
-        for tx in block.transactions.iter().chain(block.stransactions.iter()) {
-            let is_sstx = dcroxide_stake::is_sstx(tx);
-            for tx_in in &tx.tx_in {
-                // Note that the functions used here require v0
-                // scripts.  This will ultimately need to be updated
-                // to support new script versions.
-                if !stdscript::is_multi_sig_sig_script_v0(&tx_in.signature_script) {
-                    continue;
-                }
-                let Some(rs) =
-                    stdscript::multi_sig_redeem_script_from_script_sig_v0(&tx_in.signature_script)
-                else {
-                    continue;
-                };
-                let (typ, addrs) = stdscript::extract_addrs_v0(rs, params);
-                if typ != stdscript::ScriptType::MultiSig {
-                    // This should never happen, but be paranoid.
-                    continue;
-                }
-
-                for addr in &addrs {
-                    if let Ok(k) = addr_to_key(addr) {
-                        used_addrs.insert(k);
-                    }
-                }
-            }
-
-            for tx_out in &tx.tx_out {
-                let (script_type, mut addrs) =
-                    stdscript::extract_addrs(tx_out.version, &tx_out.pk_script, params);
-                if script_type == stdscript::ScriptType::NonStandard {
-                    // Non-standard outputs are skipped.
-                    continue;
-                }
-
-                if is_sstx
-                    && script_type == stdscript::ScriptType::NullData
-                    && let Ok(addr) =
-                        dcroxide_stake::addr_from_sstx_pk_scr_commitment(&tx_out.pk_script, params)
-                {
-                    addrs.push(addr);
-                }
-                // Unsupported address types are ignored.
-
-                for addr in &addrs {
-                    // Ignore unsupported address types.
-                    if let Ok(k) = addr_to_key(addr) {
-                        used_addrs.insert(k);
-                    }
-                }
-            }
-        }
+        let cap = block
+            .transactions
+            .len()
+            .saturating_add(block.stransactions.len())
+            .saturating_mul(3);
+        let mut used_addrs: Vec<[u8; ADDR_KEY_SIZE]> = Vec::with_capacity(cap);
+        self.append_block_addrs(block, &mut used_addrs);
         used_addrs
+    }
+
+    /// Append every address key seen in `block` to `out`.
+    fn append_block_addrs(&self, block: &MsgBlock, out: &mut Vec<[u8; ADDR_KEY_SIZE]>) {
+        let _ = &self.chain;
+        for tx in block.transactions.iter().chain(block.stransactions.iter()) {
+            collect_tx_addr_keys(tx, out);
+        }
     }
 
     /// The keys a connect hands to the memtable: the block's and the
@@ -704,10 +691,12 @@ impl ExistsAddrIndex {
     /// version, less those the memtable holds now, sorted.
     fn candidates(
         &self,
-        mut used_addrs: HashSet<[u8; ADDR_KEY_SIZE]>,
+        mut used_addrs: Vec<[u8; ADDR_KEY_SIZE]>,
         copied: &[[u8; ADDR_KEY_SIZE]],
     ) -> Vec<Candidate> {
-        used_addrs.extend(copied.iter().copied());
+        used_addrs.extend_from_slice(copied);
+        used_addrs.sort_unstable();
+        used_addrs.dedup();
         let part = self.store.partitioner();
         // Sorted by partition, so the hook takes each partition's lock
         // once and hashes nothing under the writer semaphore; and with the
@@ -777,6 +766,54 @@ impl ExistsAddrIndex {
             candidates,
             copied,
         }
+    }
+
+    /// Prepare a consecutive slice of queued `CONNECT_NTFN` notifications
+    /// outside the write transaction, merging their address sets and overlay
+    /// copies into one memtable filter pass.
+    fn prepare_batch_connect(
+        &self,
+        ntfns: &[IndexNtfn],
+        copies: &mut [Option<ExistsAddrOverlayCopy>],
+    ) -> Option<PreparedConnectBatch> {
+        if ntfns.is_empty() || ntfns.len() != copies.len() {
+            return None;
+        }
+        if ntfns.iter().any(|n| n.ntfn_type != CONNECT_NTFN) || copies.iter().any(Option::is_none) {
+            return None;
+        }
+        let tx_est: usize = ntfns
+            .iter()
+            .map(|n| {
+                n.block
+                    .transactions
+                    .len()
+                    .saturating_add(n.block.stransactions.len())
+                    .saturating_mul(3)
+            })
+            .sum();
+        let mut used_addrs = Vec::with_capacity(tx_est);
+        let mut all_copied = Vec::new();
+        let mut blocks = Vec::with_capacity(ntfns.len());
+        for (ntfn, copy_slot) in ntfns.iter().zip(copies.iter_mut()) {
+            self.append_block_addrs(&ntfn.block, &mut used_addrs);
+            if let Some(copy) = copy_slot.take() {
+                all_copied.extend_from_slice(&copy.0);
+            }
+            blocks.push(Arc::clone(&ntfn.block));
+        }
+        all_copied.sort_unstable();
+        all_copied.dedup();
+        let candidates = self.candidates(used_addrs, &all_copied);
+        let last_block = &ntfns[ntfns.len().saturating_sub(1)].block;
+        Some(PreparedConnectBatch {
+            store: Arc::clone(&self.store),
+            blocks,
+            last_hash: last_block.header.block_hash(),
+            last_height: block_height(last_block) as i32,
+            candidates,
+            copied: all_copied,
+        })
     }
 
     /// Add all addresses associated with transactions in the provided
@@ -875,6 +912,78 @@ impl ExistsAddrIndex {
             // filtered, and a connect outside the subscriber may have
             // handed some of them over; the insert searches again every
             // partition whose version has moved since.
+            store.mem.insert_candidates(&candidates);
+            let mut overlay = overlay.write().expect("unconfirmed overlay lock poisoned");
+            for key in &copied {
+                overlay.remove(key);
+            }
+        };
+        #[cfg(test)]
+        if self.store.faults.hook_after_publish.load(Ordering::SeqCst) {
+            self.store
+                .faults
+                .deferred
+                .lock()
+                .expect("deferred hooks")
+                .push(Box::new(hand_over));
+            return Ok(());
+        }
+        db_tx.on_commit(hand_over)?;
+        Ok(())
+    }
+
+    /// Commit a consecutive batch of `CONNECT_NTFN` blocks in one write
+    /// transaction, advancing the tip row once to the final block and
+    /// registering one `on_commit` memtable hand-over for the merged batch.
+    fn connect_block_batch(
+        &mut self,
+        db_tx: &Transaction,
+        ntfns: &[IndexNtfn],
+        prepared: Option<PreparedConnectBatch>,
+    ) -> Result<(), IdxError> {
+        let Some(prepared) = prepared.filter(|p| {
+            Arc::ptr_eq(&p.store, &self.store)
+                && p.blocks.len() == ntfns.len()
+                && p.blocks
+                    .iter()
+                    .zip(ntfns.iter())
+                    .all(|(a, b)| Arc::ptr_eq(a, &b.block))
+        }) else {
+            for ntfn in ntfns {
+                self.connect_block(db_tx, &ntfn.block, None)?;
+            }
+            return Ok(());
+        };
+
+        #[cfg(test)]
+        self.store
+            .faults
+            .prepared_connects
+            .fetch_add(ntfns.len(), Ordering::SeqCst);
+
+        let meta = db_tx.metadata();
+        meta.bucket(EXISTS_ADDR_INDEX_KEY).ok_or_else(|| {
+            crate::common::make_db_err(
+                dcroxide_database::ErrorKind::BucketNotFound,
+                format!(
+                    "{} bucket not found",
+                    String::from_utf8_lossy(EXISTS_ADDR_INDEX_KEY)
+                ),
+            )
+        })?;
+
+        db_put_indexer_tip(
+            db_tx,
+            EXISTS_ADDR_INDEX_KEY,
+            &prepared.last_hash,
+            prepared.last_height,
+        )?;
+
+        let candidates = prepared.candidates;
+        let copied = prepared.copied;
+        let store = Arc::clone(&self.store);
+        let overlay = Arc::clone(&self.mp_exists_addr);
+        let hand_over = move || {
             store.mem.insert_candidates(&candidates);
             let mut overlay = overlay.write().expect("unconfirmed overlay lock poisoned");
             for key in &copied {
@@ -1014,6 +1123,42 @@ impl Indexer for ExistsAddrIndex {
                 ),
             )),
         }
+    }
+
+    fn can_batch_connects(&self) -> bool {
+        true
+    }
+
+    fn prepare_connect_batch(
+        &self,
+        ntfns: &[IndexNtfn],
+        copies: &mut [Option<ExistsAddrOverlayCopy>],
+    ) -> Option<PreparedNtfn> {
+        let prepared = self.prepare_batch_connect(ntfns, copies)?;
+        #[cfg(test)]
+        self.store
+            .faults
+            .prepares
+            .fetch_add(ntfns.len(), Ordering::SeqCst);
+        Some(Box::new(prepared))
+    }
+
+    fn process_prepared_connect_batch(
+        &mut self,
+        db_tx: &Transaction,
+        ntfns: &[IndexNtfn],
+        prepared: Option<PreparedNtfn>,
+    ) -> Result<(), IdxError> {
+        let prepared = prepared
+            .and_then(|p| p.downcast::<PreparedConnectBatch>().ok())
+            .map(|p| *p);
+        self.connect_block_batch(db_tx, ntfns, prepared)
+            .map_err(|err| {
+                indexer_error(
+                    ErrorKind::ConnectBlock,
+                    format!("{}: unable to connect block: {err}", self.name()),
+                )
+            })
     }
 
     fn wait_for_sync(&mut self) -> SyncWaiter {

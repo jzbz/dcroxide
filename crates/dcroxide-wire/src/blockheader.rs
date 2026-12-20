@@ -1,7 +1,9 @@
 // SPDX-License-Identifier: ISC
 //! The 180-byte Decred block header and its BLAKE-256 block hash.
 
-use dcroxide_chainhash::{HASH_SIZE, Hash, hash_h};
+use alloc::vec::Vec;
+
+use dcroxide_chainhash::{HASH_SIZE, Hash, hash_array_x8, hash_h};
 
 use crate::cursor::Cursor;
 use crate::error::WireError;
@@ -151,6 +153,29 @@ impl BlockHeader {
         #[cfg(any(test, feature = "count-header-hashes"))]
         HEADER_HASHES.set(HEADER_HASHES.get().wrapping_add(1));
         hash_h(&self.serialize())
+    }
+
+    /// Hash eight headers simultaneously across 8-way multi-buffer BLAKE-256.
+    pub fn block_hashes_x8(headers: &[BlockHeader; 8]) -> [Hash; 8] {
+        #[cfg(any(test, feature = "count-header-hashes"))]
+        HEADER_HASHES.set(HEADER_HASHES.get().wrapping_add(8));
+        let raw: [[u8; MAX_BLOCK_HEADER_PAYLOAD]; 8] =
+            core::array::from_fn(|lane| headers[lane].serialize());
+        hash_array_x8(&raw)
+    }
+
+    /// Compute [`Self::block_hash`] for a slice of headers in order using
+    /// 8-way multi-buffer BLAKE-256.
+    pub fn block_hashes_batch(headers: &[BlockHeader]) -> Vec<Hash> {
+        let mut out = Vec::with_capacity(headers.len());
+        let (chunks, rem) = headers.as_chunks::<8>();
+        for chunk in chunks {
+            out.extend_from_slice(&Self::block_hashes_x8(chunk));
+        }
+        for h in rem {
+            out.push(h.block_hash());
+        }
+        out
     }
 
     /// The version 1 proof-of-work hash: identical to [`Self::block_hash`]

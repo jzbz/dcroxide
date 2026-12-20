@@ -424,3 +424,49 @@ fn infinity_is_not_valid() {
     assert!(p.as_ge().is_valid_var());
     assert!(!g.is_valid_var());
 }
+
+/// `Affine::is_valid_x_var` agrees with `Affine::decompress_var` across
+/// boundaries (`0`, `1`, `P - 1`, `P`, `[0xff; 32]`, powers of two) and
+/// random field elements.
+#[test]
+fn is_valid_x_var_matches_decompress_var() {
+    assert_eq!(
+        Affine::is_valid_x_var(&[0u8; 32]),
+        Affine::decompress_var(&[0u8; 32], false).is_some()
+    );
+    assert!(crate::field::Fe::ZERO.is_square_var());
+    assert!(!Affine::is_valid_x_var(&words_to_be(&P)));
+    assert!(!Affine::is_valid_x_var(&[0xff; 32]));
+    let p_minus_1 = words_to_be(&[P[0] - 1, P[1], P[2], P[3]]);
+    assert_eq!(
+        Affine::is_valid_x_var(&p_minus_1),
+        Affine::decompress_var(&p_minus_1, false).is_some()
+    );
+    for bit in 0..255usize {
+        let mut x = [0u8; 32];
+        x[31 - (bit / 8)] = 1u8 << (bit % 8);
+        assert_eq!(
+            Affine::is_valid_x_var(&x),
+            Affine::decompress_var(&x, false).is_some(),
+            "bit {bit}"
+        );
+    }
+    let mut r = SplitMix64(0x6a61_636f_6269_5f78);
+    let mut valid = 0usize;
+    let mut invalid = 0usize;
+    for _ in 0..1024 {
+        let x = words_to_be(&words_below_p(&mut r));
+        let got = Affine::is_valid_x_var(&x);
+        let want = Affine::decompress_var(&x, false).is_some();
+        assert_eq!(got, want, "x = {x:02x?}");
+        if got {
+            valid += 1;
+        } else {
+            invalid += 1;
+        }
+    }
+    assert!(
+        valid > 400 && invalid > 400,
+        "valid={valid} invalid={invalid}"
+    );
+}

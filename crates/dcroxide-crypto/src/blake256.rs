@@ -292,6 +292,269 @@ pub fn sum256d(data: &[u8]) -> [u8; OUT_LEN] {
     sum256(&sum256(data))
 }
 
+/// Number of parallel lanes in the transposed multi-buffer hasher.
+pub const LANES: usize = 8;
+
+#[inline(always)]
+fn add8(a: [u32; LANES], b: [u32; LANES]) -> [u32; LANES] {
+    let mut r = [0u32; LANES];
+    for i in 0..LANES {
+        r[i] = a[i].wrapping_add(b[i]);
+    }
+    r
+}
+
+#[inline(always)]
+fn xor8(a: [u32; LANES], b: [u32; LANES]) -> [u32; LANES] {
+    let mut r = [0u32; LANES];
+    for i in 0..LANES {
+        r[i] = a[i] ^ b[i];
+    }
+    r
+}
+
+#[inline(always)]
+fn xor8_const(a: [u32; LANES], c: u32) -> [u32; LANES] {
+    let mut r = [0u32; LANES];
+    for i in 0..LANES {
+        r[i] = a[i] ^ c;
+    }
+    r
+}
+
+#[inline(always)]
+fn rotr8<const N: u32>(a: [u32; LANES]) -> [u32; LANES] {
+    let mut r = [0u32; LANES];
+    for i in 0..LANES {
+        r[i] = a[i].rotate_right(N);
+    }
+    r
+}
+
+/// Compress eight 64-byte blocks simultaneously across transposed `[u32; 8]`
+/// state words so the compiler auto-vectorizes across 256-bit SIMD registers
+/// in safe Rust. Lanes with `mask[lane] == 0` leave `h[*][lane]` unchanged.
+fn compress_x8(
+    h: &mut [[u32; LANES]; 8],
+    blocks: &[[u8; BLOCK_LEN]; LANES],
+    counters: &[u64; LANES],
+    mask: &[u32; LANES],
+) {
+    let mut m = [[0u32; LANES]; 16];
+    for (lane, block) in blocks.iter().enumerate() {
+        for (w, word) in m.iter_mut().enumerate() {
+            let base = w * 4;
+            word[lane] = u32::from_be_bytes([
+                block[base],
+                block[base + 1],
+                block[base + 2],
+                block[base + 3],
+            ]);
+        }
+    }
+
+    let mut t0 = [0u32; LANES];
+    let mut t1 = [0u32; LANES];
+    for lane in 0..LANES {
+        t0[lane] = counters[lane] as u32;
+        t1[lane] = (counters[lane] >> 32) as u32;
+    }
+
+    let [
+        mut v0,
+        mut v1,
+        mut v2,
+        mut v3,
+        mut v4,
+        mut v5,
+        mut v6,
+        mut v7,
+    ] = *h;
+    let mut v8 = [C[0]; LANES];
+    let mut v9 = [C[1]; LANES];
+    let mut v10 = [C[2]; LANES];
+    let mut v11 = [C[3]; LANES];
+    let mut v12 = xor8_const(t0, C[4]);
+    let mut v13 = xor8_const(t0, C[5]);
+    let mut v14 = xor8_const(t1, C[6]);
+    let mut v15 = xor8_const(t1, C[7]);
+
+    macro_rules! g8 {
+        ($a:ident, $b:ident, $c:ident, $d:ident, $x:expr, $y:expr) => {
+            $a = add8(add8($a, $b), $x);
+            $d = rotr8::<16>(xor8($d, $a));
+            $c = add8($c, $d);
+            $b = rotr8::<12>(xor8($b, $c));
+            $a = add8(add8($a, $b), $y);
+            $d = rotr8::<8>(xor8($d, $a));
+            $c = add8($c, $d);
+            $b = rotr8::<7>(xor8($b, $c));
+        };
+    }
+
+    #[rustfmt::skip]
+    macro_rules! round8 {
+        ($r:expr) => {{
+            const S: &[usize; 16] = &SIGMA[$r];
+            g8!(v0, v4, v8,  v12, xor8_const(m[S[0]],  C[S[1]]),  xor8_const(m[S[1]],  C[S[0]]));
+            g8!(v1, v5, v9,  v13, xor8_const(m[S[2]],  C[S[3]]),  xor8_const(m[S[3]],  C[S[2]]));
+            g8!(v2, v6, v10, v14, xor8_const(m[S[4]],  C[S[5]]),  xor8_const(m[S[5]],  C[S[4]]));
+            g8!(v3, v7, v11, v15, xor8_const(m[S[6]],  C[S[7]]),  xor8_const(m[S[7]],  C[S[6]]));
+            g8!(v0, v5, v10, v15, xor8_const(m[S[8]],  C[S[9]]),  xor8_const(m[S[9]],  C[S[8]]));
+            g8!(v1, v6, v11, v12, xor8_const(m[S[10]], C[S[11]]), xor8_const(m[S[11]], C[S[10]]));
+            g8!(v2, v7, v8,  v13, xor8_const(m[S[12]], C[S[13]]), xor8_const(m[S[13]], C[S[12]]));
+            g8!(v3, v4, v9,  v14, xor8_const(m[S[14]], C[S[15]]), xor8_const(m[S[15]], C[S[14]]));
+        }};
+    }
+
+    round8!(0);
+    round8!(1);
+    round8!(2);
+    round8!(3);
+    round8!(4);
+    round8!(5);
+    round8!(6);
+    round8!(7);
+    round8!(8);
+    round8!(9);
+    round8!(0);
+    round8!(1);
+    round8!(2);
+    round8!(3);
+
+    let hi = [v8, v9, v10, v11, v12, v13, v14, v15];
+    let lo = [v0, v1, v2, v3, v4, v5, v6, v7];
+    for w in 0..8 {
+        for lane in 0..LANES {
+            h[w][lane] ^= (lo[w][lane] ^ hi[w][lane]) & mask[lane];
+        }
+    }
+}
+
+#[inline]
+fn extract_digests_x8(h: &[[u32; LANES]; 8]) -> [[u8; OUT_LEN]; LANES] {
+    let mut out = [[0u8; OUT_LEN]; LANES];
+    for (w, word) in h.iter().enumerate() {
+        let base = w * 4;
+        for lane in 0..LANES {
+            out[lane][base..base + 4].copy_from_slice(&word[lane].to_be_bytes());
+        }
+    }
+    out
+}
+
+#[inline]
+fn total_compression_blocks(len: usize) -> usize {
+    let full = len / BLOCK_LEN;
+    let rem = len % BLOCK_LEN;
+    if rem <= 55 { full + 1 } else { full + 2 }
+}
+
+#[inline]
+fn nth_padded_block(data: &[u8], block_idx: usize) -> ([u8; BLOCK_LEN], u64) {
+    let full = data.len() / BLOCK_LEN;
+    let rem = data.len() % BLOCK_LEN;
+    let total_bits = (data.len() as u64) * 8;
+    if block_idx < full {
+        let start = block_idx * BLOCK_LEN;
+        let mut blk = [0u8; BLOCK_LEN];
+        blk.copy_from_slice(&data[start..start + BLOCK_LEN]);
+        let counter = ((block_idx + 1) as u64) * ((BLOCK_LEN as u64) * 8);
+        return (blk, counter);
+    }
+    if block_idx == full {
+        let start = full * BLOCK_LEN;
+        let mut last = [0u8; BLOCK_LEN];
+        last[..rem].copy_from_slice(&data[start..]);
+        last[rem] = 0x80;
+        if rem <= 55 {
+            last[55] |= 0x01;
+            last[56..].copy_from_slice(&total_bits.to_be_bytes());
+            let counter = if rem == 0 && total_bits != 0 {
+                0
+            } else {
+                total_bits
+            };
+            return (last, counter);
+        }
+        return (last, total_bits);
+    }
+    // Second padding block when `rem > 55`.
+    let mut tail = [0u8; BLOCK_LEN];
+    tail[55] |= 0x01;
+    tail[56..].copy_from_slice(&total_bits.to_be_bytes());
+    (tail, 0)
+}
+
+/// Hash eight fixed-size byte arrays of identical length `N` simultaneously
+/// across 8 SIMD-friendly lanes (e.g. `N = 64` for merkle pairs / `tx_hash_full`,
+/// `N = 180` for `BlockHeader`s).
+pub fn sum256_array_x8<const N: usize>(inputs: &[[u8; N]; LANES]) -> [[u8; OUT_LEN]; LANES] {
+    let mut h = [
+        [IV[0]; LANES],
+        [IV[1]; LANES],
+        [IV[2]; LANES],
+        [IV[3]; LANES],
+        [IV[4]; LANES],
+        [IV[5]; LANES],
+        [IV[6]; LANES],
+        [IV[7]; LANES],
+    ];
+    let all_active = [u32::MAX; LANES];
+    let blocks = total_compression_blocks(N);
+    for b in 0..blocks {
+        let mut blks = [[0u8; BLOCK_LEN]; LANES];
+        let mut counters = [0u64; LANES];
+        for lane in 0..LANES {
+            let (blk, c) = nth_padded_block(&inputs[lane], b);
+            blks[lane] = blk;
+            counters[lane] = c;
+        }
+        compress_x8(&mut h, &blks, &counters, &all_active);
+    }
+    extract_digests_x8(&h)
+}
+
+/// Hash eight arbitrary-length byte slices simultaneously across 8
+/// SIMD-friendly lanes, masking completed lanes once their final padding
+/// block has been absorbed.
+pub fn sum256_slices_x8(inputs: [&[u8]; LANES]) -> [[u8; OUT_LEN]; LANES] {
+    let mut h = [
+        [IV[0]; LANES],
+        [IV[1]; LANES],
+        [IV[2]; LANES],
+        [IV[3]; LANES],
+        [IV[4]; LANES],
+        [IV[5]; LANES],
+        [IV[6]; LANES],
+        [IV[7]; LANES],
+    ];
+    let mut lane_blocks = [0usize; LANES];
+    let mut max_blocks = 0usize;
+    for lane in 0..LANES {
+        let b = total_compression_blocks(inputs[lane].len());
+        lane_blocks[lane] = b;
+        if b > max_blocks {
+            max_blocks = b;
+        }
+    }
+    for b in 0..max_blocks {
+        let mut blks = [[0u8; BLOCK_LEN]; LANES];
+        let mut counters = [0u64; LANES];
+        let mut mask = [0u32; LANES];
+        for lane in 0..LANES {
+            if b < lane_blocks[lane] {
+                let (blk, c) = nth_padded_block(inputs[lane], b);
+                blks[lane] = blk;
+                counters[lane] = c;
+                mask[lane] = u32::MAX;
+            }
+        }
+        compress_x8(&mut h, &blks, &counters, &mask);
+    }
+    extract_digests_x8(&h)
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -462,6 +725,50 @@ mod tests {
             h.compressed_bits = PRESET_BITS;
             h.update(&pattern(n));
             assert_eq!(hex(&h.finalize()), want, "preset counter, len {n}");
+        }
+    }
+
+    #[test]
+    fn x8_matches_single_lane_across_all_padding_boundaries() {
+        let lens: [usize; 17] = [
+            0, 1, 32, 54, 55, 56, 57, 63, 64, 65, 119, 120, 121, 127, 128, 180, 333,
+        ];
+        let patterns: Vec<Vec<u8>> = lens
+            .iter()
+            .enumerate()
+            .map(|(k, &n)| {
+                (0..n)
+                    .map(|i| (i.wrapping_mul(17).wrapping_add(k * 31)) as u8)
+                    .collect()
+            })
+            .collect();
+        for start in 0..patterns.len() {
+            let slices: [&[u8]; LANES] =
+                core::array::from_fn(|lane| patterns[(start + lane) % patterns.len()].as_slice());
+            let got = sum256_slices_x8(slices);
+            for lane in 0..LANES {
+                assert_eq!(
+                    got[lane],
+                    sum256(slices[lane]),
+                    "slices_x8 start={start} lane={lane}"
+                );
+            }
+        }
+
+        let arr64: [[u8; 64]; LANES] = core::array::from_fn(|lane| {
+            core::array::from_fn(|i| (i.wrapping_add(lane * 13)) as u8)
+        });
+        let got64 = sum256_array_x8(&arr64);
+        for lane in 0..LANES {
+            assert_eq!(got64[lane], sum256(&arr64[lane]));
+        }
+
+        let arr180: [[u8; 180]; LANES] = core::array::from_fn(|lane| {
+            core::array::from_fn(|i| (i.wrapping_mul(7).wrapping_add(lane * 29)) as u8)
+        });
+        let got180 = sum256_array_x8(&arr180);
+        for lane in 0..LANES {
+            assert_eq!(got180[lane], sum256(&arr180[lane]));
         }
     }
 }

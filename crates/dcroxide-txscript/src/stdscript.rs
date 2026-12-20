@@ -1180,3 +1180,224 @@ pub fn extract_addrs(
         _ => (ScriptType::NonStandard, Vec::new()),
     }
 }
+
+/// The kind and 20-byte `Hash160` of an address extracted from a script,
+/// folded to its pubkey-hash or script-hash form without allocating an
+/// [`Address`].
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum ExtractedAddrHash {
+    /// Pay-to-pubkey-hash (or folded pay-to-pubkey) ECDSA secp256k1.
+    PubKeyHashEcdsaSecp256k1([u8; 20]),
+    /// Pay-to-pubkey-hash (or folded pay-to-pubkey) Ed25519.
+    PubKeyHashEd25519([u8; 20]),
+    /// Pay-to-pubkey-hash (or folded pay-to-pubkey) Schnorr secp256k1.
+    PubKeyHashSchnorrSecp256k1([u8; 20]),
+    /// Pay-to-script-hash.
+    ScriptHash([u8; 20]),
+}
+
+/// Parse a standard version 0 ECDSA multisig script without heap allocation,
+/// invoking `emit` with the `Hash160` of each valid compressed secp256k1
+/// public key when `script` is a valid standard multisig script.
+fn for_each_multi_sig_pub_key_hash_v0(script: &[u8], mut emit: impl FnMut([u8; 20])) -> bool {
+    #[allow(
+        clippy::arithmetic_side_effects,
+        reason = "script.len() - 1 is evaluated only when script.len() >= 3"
+    )]
+    if script.len() < 3 || script[script.len() - 1] != OP_CHECKMULTISIG {
+        return false;
+    }
+
+    const SCRIPT_VERSION: u16 = 0;
+    let mut tokenizer = ScriptTokenizer::new(SCRIPT_VERSION, script);
+    if !tokenizer.next() || !is_small_int(tokenizer.opcode()) {
+        return false;
+    }
+    let required_sigs = as_small_int(tokenizer.opcode());
+    if required_sigs == 0 {
+        return false;
+    }
+
+    // `as_small_int` only accepts `OP_0` and `OP_1..=OP_16`, so any valid
+    // standard multisig script has at most 16 public keys.
+    let mut pub_keys: [&[u8]; 16] = [&[]; 16];
+    let mut num_pub_keys = 0usize;
+    while tokenizer.next() {
+        let data = tokenizer.data();
+        if !is_strict_compressed_pub_key_encoding(data) {
+            break;
+        }
+        if num_pub_keys >= pub_keys.len() {
+            return false;
+        }
+        pub_keys[num_pub_keys] = data;
+        #[allow(
+            clippy::arithmetic_side_effects,
+            reason = "num_pub_keys < pub_keys.len() = 16 is checked immediately above"
+        )]
+        {
+            num_pub_keys += 1;
+        }
+    }
+    if tokenizer.done() {
+        return false;
+    }
+
+    let op = tokenizer.opcode();
+    if !is_small_int(op) || as_small_int(op) != num_pub_keys {
+        return false;
+    }
+    if num_pub_keys < required_sigs {
+        return false;
+    }
+    #[allow(
+        clippy::arithmetic_side_effects,
+        reason = "the tokenizer's byte_index only grows up to script.len()"
+    )]
+    if script.len() - tokenizer.byte_index() != 1 {
+        return false;
+    }
+
+    for &pk in &pub_keys[..num_pub_keys] {
+        if dcroxide_dcrec::secp256k1::PublicKey::is_valid_compressed(pk) {
+            emit(stdaddr::hash160(pk));
+        }
+    }
+    true
+}
+
+/// Extract the `Hash160` of every valid public key in the multisig redeem
+/// script of a version 0 P2SH-multisig signature script, matching
+/// [`is_multi_sig_sig_script_v0`] + [`multi_sig_redeem_script_from_script_sig_v0`]
+/// + [`extract_addrs_v0`] in one allocation-free pass.
+pub fn for_each_multi_sig_pub_key_hash_from_sig_script_v0(
+    sig_script: &[u8],
+    emit: impl FnMut([u8; 20]),
+) {
+    #[allow(
+        clippy::arithmetic_side_effects,
+        reason = "sig_script.len() - 1 is evaluated only when sig_script.len() >= 4"
+    )]
+    if sig_script.len() < 4 || sig_script[sig_script.len() - 1] != OP_CHECKMULTISIG {
+        return;
+    }
+    let Some(redeem_script) = final_opcode_data_v0(sig_script) else {
+        return;
+    };
+    let _ = for_each_multi_sig_pub_key_hash_v0(redeem_script, emit);
+}
+
+/// Analyze `pk_script` at `script_version` without heap allocation, returning
+/// the exact [`ScriptType`] of [`extract_addrs`] and invoking `emit` with the
+/// folded 20-byte hash of each extracted address in the same order.
+pub fn for_each_extracted_addr_hash(
+    script_version: u16,
+    pk_script: &[u8],
+    mut emit: impl FnMut(ExtractedAddrHash),
+) -> ScriptType {
+    if script_version != 0 {
+        return ScriptType::NonStandard;
+    }
+    fn to_20(slice: &[u8]) -> [u8; 20] {
+        slice.try_into().expect("20-byte hash slice")
+    }
+
+    if let Some(h) = extract_pub_key_hash_v0(pk_script) {
+        emit(ExtractedAddrHash::PubKeyHashEcdsaSecp256k1(to_20(h)));
+        return ScriptType::PubKeyHashEcdsaSecp256k1;
+    }
+    if let Some(h) = extract_script_hash_v0(pk_script) {
+        emit(ExtractedAddrHash::ScriptHash(to_20(h)));
+        return ScriptType::ScriptHash;
+    }
+    if let Some(h) = extract_pub_key_hash_ed25519_v0(pk_script) {
+        emit(ExtractedAddrHash::PubKeyHashEd25519(to_20(h)));
+        return ScriptType::PubKeyHashEd25519;
+    }
+    if let Some(h) = extract_pub_key_hash_schnorr_secp256k1_v0(pk_script) {
+        emit(ExtractedAddrHash::PubKeyHashSchnorrSecp256k1(to_20(h)));
+        return ScriptType::PubKeyHashSchnorrSecp256k1;
+    }
+    if let Some(data) = extract_compressed_pub_key_v0(pk_script) {
+        if dcroxide_dcrec::secp256k1::PublicKey::is_valid_compressed(data) {
+            emit(ExtractedAddrHash::PubKeyHashEcdsaSecp256k1(
+                stdaddr::hash160(data),
+            ));
+        }
+        return ScriptType::PubKeyEcdsaSecp256k1;
+    }
+    if let Some(data) = extract_uncompressed_pub_key_v0(pk_script) {
+        if let Ok(pk) = dcroxide_dcrec::secp256k1::PublicKey::parse(data) {
+            emit(ExtractedAddrHash::PubKeyHashEcdsaSecp256k1(
+                stdaddr::hash160(&pk.serialize_compressed()),
+            ));
+        }
+        return ScriptType::PubKeyEcdsaSecp256k1;
+    }
+    if let Some(data) = extract_pub_key_ed25519_v0(pk_script) {
+        if dcroxide_dcrec::edwards::parse_pub_key(data).is_ok() {
+            emit(ExtractedAddrHash::PubKeyHashEd25519(stdaddr::hash160(data)));
+        }
+        return ScriptType::PubKeyEd25519;
+    }
+    if let Some(data) = extract_pub_key_schnorr_secp256k1_v0(pk_script) {
+        if dcroxide_dcrec::secp256k1::PublicKey::is_valid_compressed(data) {
+            emit(ExtractedAddrHash::PubKeyHashSchnorrSecp256k1(
+                stdaddr::hash160(data),
+            ));
+        }
+        return ScriptType::PubKeySchnorrSecp256k1;
+    }
+    if for_each_multi_sig_pub_key_hash_v0(pk_script, |h| {
+        emit(ExtractedAddrHash::PubKeyHashEcdsaSecp256k1(h));
+    }) {
+        return ScriptType::MultiSig;
+    }
+    if let Some(h) = extract_stake_submission_pub_key_hash_v0(pk_script) {
+        emit(ExtractedAddrHash::PubKeyHashEcdsaSecp256k1(to_20(h)));
+        return ScriptType::StakeSubmissionPubKeyHash;
+    }
+    if let Some(h) = extract_stake_submission_script_hash_v0(pk_script) {
+        emit(ExtractedAddrHash::ScriptHash(to_20(h)));
+        return ScriptType::StakeSubmissionScriptHash;
+    }
+    if let Some(h) = extract_stake_gen_pub_key_hash_v0(pk_script) {
+        emit(ExtractedAddrHash::PubKeyHashEcdsaSecp256k1(to_20(h)));
+        return ScriptType::StakeGenPubKeyHash;
+    }
+    if let Some(h) = extract_stake_gen_script_hash_v0(pk_script) {
+        emit(ExtractedAddrHash::ScriptHash(to_20(h)));
+        return ScriptType::StakeGenScriptHash;
+    }
+    if let Some(h) = extract_stake_revocation_pub_key_hash_v0(pk_script) {
+        emit(ExtractedAddrHash::PubKeyHashEcdsaSecp256k1(to_20(h)));
+        return ScriptType::StakeRevocationPubKeyHash;
+    }
+    if let Some(h) = extract_stake_revocation_script_hash_v0(pk_script) {
+        emit(ExtractedAddrHash::ScriptHash(to_20(h)));
+        return ScriptType::StakeRevocationScriptHash;
+    }
+    if let Some(h) = extract_stake_change_pub_key_hash_v0(pk_script) {
+        emit(ExtractedAddrHash::PubKeyHashEcdsaSecp256k1(to_20(h)));
+        return ScriptType::StakeChangePubKeyHash;
+    }
+    if let Some(h) = extract_stake_change_script_hash_v0(pk_script) {
+        emit(ExtractedAddrHash::ScriptHash(to_20(h)));
+        return ScriptType::StakeChangeScriptHash;
+    }
+    if is_null_data_script_v0(pk_script) {
+        return ScriptType::NullData;
+    }
+    if is_treasury_add_script_v0(pk_script) {
+        return ScriptType::TreasuryAdd;
+    }
+    if let Some(h) = extract_treasury_gen_pub_key_hash_v0(pk_script) {
+        emit(ExtractedAddrHash::PubKeyHashEcdsaSecp256k1(to_20(h)));
+        return ScriptType::TreasuryGenPubKeyHash;
+    }
+    if let Some(h) = extract_treasury_gen_script_hash_v0(pk_script) {
+        emit(ExtractedAddrHash::ScriptHash(to_20(h)));
+        return ScriptType::TreasuryGenScriptHash;
+    }
+    ScriptType::NonStandard
+}

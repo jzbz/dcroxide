@@ -355,6 +355,19 @@ impl Ge {
         Some(r)
     }
 
+    /// Whether `x^3 + 7` is a square mod `p` (i.e. a curve point has
+    /// x-coordinate `x`), without computing `y`.
+    #[inline]
+    #[must_use]
+    pub(crate) fn has_valid_x_var(x: &Fe) -> bool {
+        x.verify();
+        x.verify_magnitude(GE_X_MAGNITUDE_MAX);
+        let x2 = x.sqr();
+        let mut x3 = x.mul(&x2);
+        x3.add_int(CURVE_B);
+        x3.is_square_var()
+    }
+
     /// `ge_is_valid_var` (group_impl.h:446-458): on the curve y^2 = x^3 + 7
     /// and not infinity.
     #[inline]

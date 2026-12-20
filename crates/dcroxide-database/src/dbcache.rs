@@ -66,9 +66,129 @@ pub(crate) const DEFAULT_CACHE_SIZE: u64 = 300 * 1024 * 1024;
 /// `defaultFlushSecs`, five minutes).
 pub(crate) const DEFAULT_FLUSH_SECS: u64 = 300;
 
+/// Maximum value length stored inline inside [`LiveVal`] without touching a
+/// heap slab.  At 22 bytes, `Option<LiveVal>` occupies 24 bytes on 64-bit
+/// targets — identical to `Option<Vec<u8>>` — keeping each [`CacheLayer`]
+/// slot at 72 bytes.
+pub(crate) const INLINE_VAL_MAX: usize = 22;
+
+/// A live value in a [`CacheLayer`]: held inline up to [`INLINE_VAL_MAX`]
+/// bytes, or referencing a shared immutable byte slab produced by a
+/// committed transaction so millions of UTXO and metadata rows avoid
+/// per-row cross-thread heap allocations and frees.
+#[derive(Clone)]
+pub(crate) enum LiveVal {
+    Inline {
+        len: u8,
+        bytes: [u8; INLINE_VAL_MAX],
+    },
+    Slab {
+        buf: Arc<Vec<u8>>,
+        offset: u32,
+        len: u32,
+    },
+    Owned(Arc<Vec<u8>>),
+}
+
+#[cfg(target_pointer_width = "64")]
+const _: () = assert!(size_of::<Option<LiveVal>>() == 24);
+
+impl LiveVal {
+    #[inline]
+    pub(crate) fn inline_from(slice: &[u8]) -> Option<LiveVal> {
+        if slice.len() > INLINE_VAL_MAX {
+            return None;
+        }
+        let mut bytes = [0u8; INLINE_VAL_MAX];
+        bytes[..slice.len()].copy_from_slice(slice);
+        Some(LiveVal::Inline {
+            len: slice.len() as u8,
+            bytes,
+        })
+    }
+
+    #[inline]
+    pub(crate) fn from_vec(v: Vec<u8>) -> LiveVal {
+        if let Some(inline) = Self::inline_from(&v) {
+            return inline;
+        }
+        LiveVal::Owned(Arc::new(v))
+    }
+
+    #[inline]
+    pub(crate) fn as_slice(&self) -> &[u8] {
+        match self {
+            LiveVal::Inline { len, bytes } => &bytes[..usize::from(*len)],
+            LiveVal::Slab { buf, offset, len } => {
+                let start = *offset as usize;
+                let end = start.saturating_add(*len as usize);
+                &buf[start..end]
+            }
+            LiveVal::Owned(v) => v.as_slice(),
+        }
+    }
+
+    #[inline]
+    pub(crate) fn to_vec(&self) -> Vec<u8> {
+        self.as_slice().to_vec()
+    }
+}
+
+impl std::ops::Deref for LiveVal {
+    type Target = [u8];
+
+    #[inline]
+    fn deref(&self) -> &[u8] {
+        self.as_slice()
+    }
+}
+
+impl AsRef<[u8]> for LiveVal {
+    #[inline]
+    fn as_ref(&self) -> &[u8] {
+        self.as_slice()
+    }
+}
+
+impl std::fmt::Debug for LiveVal {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        self.as_slice().fmt(f)
+    }
+}
+
+impl PartialEq for LiveVal {
+    #[inline]
+    fn eq(&self, other: &Self) -> bool {
+        self.as_slice() == other.as_slice()
+    }
+}
+
+impl Eq for LiveVal {}
+
+impl PartialEq<Vec<u8>> for LiveVal {
+    #[inline]
+    fn eq(&self, other: &Vec<u8>) -> bool {
+        self.as_slice() == other.as_slice()
+    }
+}
+
+impl PartialEq<LiveVal> for Vec<u8> {
+    #[inline]
+    fn eq(&self, other: &LiveVal) -> bool {
+        self.as_slice() == other.as_slice()
+    }
+}
+
+impl From<Vec<u8>> for LiveVal {
+    #[inline]
+    fn from(v: Vec<u8>) -> LiveVal {
+        LiveVal::from_vec(v)
+    }
+}
+
 /// One immutable layer of the cache overlay: key to live value, or
 /// `None` for a pending deletion of a stored key.
-pub(crate) type CacheLayer = BTreeMap<LayerKey, Option<Vec<u8>>>;
+pub(crate) type CacheLayer = BTreeMap<LayerKey, Option<LiveVal>>;
 
 /// The longest key a [`LayerKey`] holds in place, in bytes.  A key that
 /// keeps its bytes on the heap takes 48 bytes on a 64-bit target: the
@@ -821,7 +941,7 @@ impl CacheSnapshot {
     /// the durable store).  The walk stops at the first layer holding
     /// the key — a deletion in a newer layer hides a value in an older
     /// one.
-    pub(crate) fn get(&self, key: &[u8]) -> Option<&Option<Vec<u8>>> {
+    pub(crate) fn get(&self, key: &[u8]) -> Option<&Option<LiveVal>> {
         let probe = KeyProbe::of(key);
         for layer in &self.layers {
             if let Some(entry) = layer.get(&probe) {
@@ -878,7 +998,7 @@ pub(crate) struct LayerMerge<'a> {
 
 /// An ascending range over one layer, one entry of lookahead deep.
 type LayerRange<'a> =
-    std::iter::Peekable<std::collections::btree_map::Range<'a, LayerKey, Option<Vec<u8>>>>;
+    std::iter::Peekable<std::collections::btree_map::Range<'a, LayerKey, Option<LiveVal>>>;
 
 impl<'a> LayerMerge<'a> {
     fn new(layers: &'a [Arc<CacheLayer>], from: Option<&[u8]>) -> LayerMerge<'a> {
@@ -902,7 +1022,7 @@ impl<'a> LayerMerge<'a> {
 }
 
 impl<'a> Iterator for LayerMerge<'a> {
-    type Item = (&'a [u8], &'a Option<Vec<u8>>);
+    type Item = (&'a [u8], &'a Option<LiveVal>);
 
     fn next(&mut self) -> Option<Self::Item> {
         // The smallest key across the layer heads.
@@ -965,7 +1085,7 @@ fn merge_newest_pair(layers: &mut Vec<Arc<CacheLayer>>) -> u64 {
         // Start from the newer layer, and add each older entry it does
         // not shadow.
         let mut merged = Arc::unwrap_or_clone(newer);
-        let mut keep = |key: LayerKey, entry: Option<Vec<u8>>| {
+        let mut keep = |key: LayerKey, entry: Option<LiveVal>| {
             #[cfg(test)]
             count_merge_insert();
             match merged.entry(key) {
@@ -991,7 +1111,7 @@ fn merge_newest_pair(layers: &mut Vec<Arc<CacheLayer>>) -> u64 {
         // Start from the older layer — taking it outright when no
         // snapshot still names it — and let the newer layer overwrite.
         let mut merged = Arc::unwrap_or_clone(older);
-        let mut absorb = |key: LayerKey, entry: Option<Vec<u8>>| {
+        let mut absorb = |key: LayerKey, entry: Option<LiveVal>| {
             #[cfg(test)]
             count_merge_insert();
             let key_len = key.as_bytes().len();
@@ -1285,10 +1405,53 @@ impl DbCache {
     /// A key the transaction staged is the overlay's key already and
     /// moves into the layer as it is; `K` is there for the tests, which
     /// hold their keys as byte buffers.
+    #[cfg(test)]
     pub(crate) fn commit_pending<K: Into<LayerKey>>(
         &mut self,
         puts: BTreeMap<K, Vec<u8>>,
         removes: impl Iterator<Item = K>,
+    ) {
+        let total_slab: usize = puts
+            .values()
+            .filter(|v| v.len() > INLINE_VAL_MAX)
+            .map(Vec::len)
+            .sum();
+        type StagedPut = (LayerKey, Option<(u32, u32)>, Option<LiveVal>);
+        let mut slab = Vec::with_capacity(total_slab);
+        let mut staged: Vec<StagedPut> = Vec::with_capacity(puts.len());
+        for (k, v) in puts {
+            let key: LayerKey = k.into();
+            if let Some(inline) = LiveVal::inline_from(&v) {
+                staged.push((key, None, Some(inline)));
+            } else if let (Ok(off), Ok(len)) = (u32::try_from(slab.len()), u32::try_from(v.len()))
+                && off.checked_add(len).is_some()
+            {
+                slab.extend_from_slice(&v);
+                staged.push((key, Some((off, len)), None));
+            } else {
+                staged.push((key, None, Some(LiveVal::from_vec(v))));
+            }
+        }
+        let shared = Arc::new(slab);
+        let live_puts = staged.into_iter().map(|(k, range, direct)| {
+            let val = match (range, direct) {
+                (Some((offset, len)), _) => LiveVal::Slab {
+                    buf: Arc::clone(&shared),
+                    offset,
+                    len,
+                },
+                (None, Some(v)) => v,
+                (None, None) => unreachable!(),
+            };
+            (k, val)
+        });
+        self.commit_pending_live(live_puts, removes.map(Into::into));
+    }
+
+    pub(crate) fn commit_pending_live(
+        &mut self,
+        puts: impl ExactSizeIterator<Item = (LayerKey, LiveVal)>,
+        removes: impl Iterator<Item = LayerKey>,
     ) {
         // Take the layer list out of the published snapshot when no
         // reader holds it; otherwise clone the (at most `MAX_LAYERS`)
@@ -1337,18 +1500,17 @@ impl DbCache {
             // `BTreeMap::from_iter`, avoiding hundreds of thousands of
             // individual B-tree descents and splits without rebuilding a
             // huge `top` layer for small per-block commits.
-            let mut rem_vec: Vec<LayerKey> = removes.map(Into::into).collect();
+            let mut rem_vec: Vec<LayerKey> = removes.collect();
             if !rem_vec.is_sorted_by(|a, b| a < b) {
                 rem_vec.sort_unstable();
                 rem_vec.dedup();
             }
-            let mut put_vec: Vec<(LayerKey, Vec<u8>)> =
-                puts.into_iter().map(|(k, v)| (k.into(), v)).collect();
+            let mut put_vec: Vec<(LayerKey, LiveVal)> = puts.collect();
             if !put_vec.is_sorted_by(|a, b| a.0 < b.0) {
                 put_vec.sort_by(|a, b| a.0.cmp(&b.0));
                 // If two distinct K values ever mapped to the same LayerKey,
                 // keep the last one as sequential `insert` would.
-                let mut deduped: Vec<(LayerKey, Vec<u8>)> = Vec::with_capacity(put_vec.len());
+                let mut deduped: Vec<(LayerKey, LiveVal)> = Vec::with_capacity(put_vec.len());
                 for (k, v) in put_vec {
                     if let Some(last) = deduped.last_mut()
                         && last.0 == k
@@ -1361,7 +1523,7 @@ impl DbCache {
                 put_vec = deduped;
             }
 
-            let mut merged: Vec<(LayerKey, Option<Vec<u8>>)> = Vec::with_capacity(
+            let mut merged: Vec<(LayerKey, Option<LiveVal>)> = Vec::with_capacity(
                 top.len()
                     .max(put_vec.len())
                     .saturating_add(rem_vec.len() / 2),
@@ -1459,7 +1621,6 @@ impl DbCache {
             top = merged.into_iter().collect();
         } else {
             for key in removes {
-                let key: LayerKey = key.into();
                 if key.as_bytes().starts_with(BUCKET_INDEX_PREFIX) {
                     Arc::make_mut(&mut self.buckets).remove_row(key.as_bytes());
                 }
@@ -1480,7 +1641,6 @@ impl DbCache {
                 }
             }
             for (key, value) in puts {
-                let key: LayerKey = key.into();
                 if key.as_bytes().starts_with(BUCKET_INDEX_PREFIX) {
                     Arc::make_mut(&mut self.buckets).put_row(key.as_bytes(), &value);
                 }
@@ -2108,7 +2268,7 @@ mod tests {
 
     use tempfile::TempDir;
 
-    use super::{DEFAULT_FLUSH_SECS, DbCache, MAX_LAYERS, NODE_FIELDS_SIZE, node_size};
+    use super::{DEFAULT_FLUSH_SECS, DbCache, LiveVal, MAX_LAYERS, NODE_FIELDS_SIZE, node_size};
     use crate::{Database, Options};
 
     /// simnet magic, matching the interface battery.
@@ -2175,7 +2335,11 @@ mod tests {
             // A reader snapshots the overlay before every commit.
             let pin = Arc::clone(&cache.cached);
             if first_pin_view.is_none() && round == 3 {
-                first_pin_view = Some(pin.merged().map(|(k, v)| (k.to_vec(), v.clone())).collect());
+                first_pin_view = Some(
+                    pin.merged()
+                        .map(|(k, v)| (k.to_vec(), v.as_ref().map(LiveVal::to_vec)))
+                        .collect(),
+                );
             }
             pins.push(pin);
 
@@ -2201,14 +2365,21 @@ mod tests {
         let merged: Vec<(Vec<u8>, Option<Vec<u8>>)> = cache
             .cached
             .merged()
-            .map(|(k, v)| (k.to_vec(), v.clone()))
+            .map(|(k, v)| (k.to_vec(), v.as_ref().map(LiveVal::to_vec)))
             .collect();
         let flat: Vec<(Vec<u8>, Option<Vec<u8>>)> = expected.clone().into_iter().collect();
         assert_eq!(merged, flat);
 
         // Point lookups agree too, deletions included.
         for (key, entry) in &expected {
-            assert_eq!(cache.cached.get(key), Some(entry), "lookup of {key:?}");
+            assert_eq!(
+                cache
+                    .cached
+                    .get(key)
+                    .map(|e| e.as_ref().map(LiveVal::to_vec)),
+                Some(entry.clone()),
+                "lookup of {key:?}"
+            );
         }
 
         // The accounting measures bytes retained across the layers, so
@@ -2238,7 +2409,7 @@ mod tests {
         // followed it.
         let pinned_now: Vec<(Vec<u8>, Option<Vec<u8>>)> = pins[3]
             .merged()
-            .map(|(k, v)| (k.to_vec(), v.clone()))
+            .map(|(k, v)| (k.to_vec(), v.as_ref().map(LiveVal::to_vec)))
             .collect();
         assert_eq!(Some(pinned_now), first_pin_view);
     }
@@ -3535,7 +3706,7 @@ mod tests {
         cache
             .cached
             .merged()
-            .map(|(k, v)| (k.to_vec(), v.clone()))
+            .map(|(k, v)| (k.to_vec(), v.as_ref().map(LiveVal::to_vec)))
             .collect()
     }
 
@@ -3578,7 +3749,7 @@ mod tests {
         // wide layer, and walks only those three and its own one.
         let reader_view: FlatView = reader
             .merged()
-            .map(|(k, v)| (k.to_vec(), v.clone()))
+            .map(|(k, v)| (k.to_vec(), v.as_ref().map(LiveVal::to_vec)))
             .collect();
         assert_eq!(reader_view, frozen, "the reader saw no commit after it");
         drop(reader);
@@ -3712,7 +3883,8 @@ mod tests {
                 *seed ^= *seed >> 7;
                 *seed ^= *seed << 17;
                 let key = format!("k{:05}", *seed % 400).into_bytes();
-                let entry = (!seed.is_multiple_of(4)).then(|| vec![0xab; (*seed % 37) as usize]);
+                let entry = (!seed.is_multiple_of(4))
+                    .then(|| super::LiveVal::from_vec(vec![0xab; (*seed % 37) as usize]));
                 map.insert(super::LayerKey::new(key), entry);
             }
             map
@@ -4138,7 +4310,7 @@ mod flush_barrier_tests {
     use std::collections::BTreeMap;
     use std::sync::Arc;
 
-    use super::{DbCache, FlushOutcome};
+    use super::{DbCache, FlushOutcome, LiveVal};
 
     fn put(cache: &mut DbCache, keys: &[&str]) {
         let mut puts = BTreeMap::new();
@@ -4329,7 +4501,13 @@ mod flush_barrier_tests {
             "{err}"
         );
         assert_eq!(cache.cached.layers.len(), 1, "nothing was truncated");
-        assert_eq!(cache.cached.get(b"key"), Some(&Some(b"value".to_vec())));
+        assert_eq!(
+            cache
+                .cached
+                .get(b"key")
+                .map(|e| e.as_ref().map(LiveVal::as_slice)),
+            Some(Some(b"value".as_slice()))
+        );
         assert_eq!(cache.total_size, held, "the bytes went back");
         assert!(!cache.in_flight() && cache.in_flight_layers == 0);
 
@@ -4397,7 +4575,10 @@ mod layer_key_tests {
     fn a_key_is_48_bytes_and_a_layers_slot_72() {
         assert_eq!(size_of::<LayerKey>(), 48);
         assert_eq!(align_of::<LayerKey>(), 8);
-        assert_eq!(size_of::<LayerKey>() + size_of::<Option<Vec<u8>>>(), 72);
+        assert_eq!(
+            size_of::<LayerKey>() + size_of::<Option<super::LiveVal>>(),
+            72
+        );
     }
 
     /// Keys that meet the edges of the words: empty and short keys,
@@ -4552,19 +4733,30 @@ mod layer_key_tests {
         for (i, key) in keys.iter().enumerate().filter(|(i, _)| i % 2 == 0) {
             let entry = (i % 3 != 0).then(|| vec![u8::try_from(i % 251).expect("fits"); i % 5]);
             want.insert(key.clone(), entry.clone());
-            layer.insert(LayerKey::new(key.clone()), entry);
+            layer.insert(
+                LayerKey::new(key.clone()),
+                entry.map(super::LiveVal::from_vec),
+            );
         }
         let snapshot = CacheSnapshot {
             layers: vec![Arc::new(layer)],
         };
         let layer = &snapshot.layers[0];
         for key in &keys {
-            assert_eq!(snapshot.get(key), want.get(key), "lookup of {key:02x?}");
+            assert_eq!(
+                snapshot
+                    .get(key)
+                    .map(|e| e.as_ref().map(super::LiveVal::to_vec)),
+                want.get(key).cloned(),
+                "lookup of {key:02x?}"
+            );
             // By the key's bytes alone, as a transaction searches its
             // pending sets.
             assert_eq!(
-                layer.get(&key[..]),
-                want.get(key),
+                layer
+                    .get(&key[..])
+                    .map(|e| e.as_ref().map(super::LiveVal::to_vec)),
+                want.get(key).cloned(),
                 "{key:02x?} by its bytes"
             );
         }
@@ -4578,7 +4770,7 @@ mod layer_key_tests {
         for from in &starts {
             let walked: Vec<(Vec<u8>, Option<Vec<u8>>)> = snapshot
                 .merged_from(from)
-                .map(|(k, v)| (k.to_vec(), v.clone()))
+                .map(|(k, v)| (k.to_vec(), v.as_ref().map(super::LiveVal::to_vec)))
                 .collect();
             let expected: Vec<(Vec<u8>, Option<Vec<u8>>)> = want
                 .range::<[u8], _>((
@@ -4593,7 +4785,12 @@ mod layer_key_tests {
                     std::ops::Bound::Included(&from[..]),
                     std::ops::Bound::Unbounded,
                 ))
-                .map(|(k, v)| (k.as_bytes().to_vec(), v.clone()))
+                .map(|(k, v)| {
+                    (
+                        k.as_bytes().to_vec(),
+                        v.as_ref().map(super::LiveVal::to_vec),
+                    )
+                })
                 .collect();
             assert_eq!(by_bytes, expected, "a walk by bytes from {from:02x?}");
             assert_eq!(
