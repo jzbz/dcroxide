@@ -28,7 +28,7 @@
 //!   front of the table drains, and each new entry, landing there, is
 //!   evicted by the very next add.  The port therefore keeps every
 //!   key in a vector beside the map and removes one at an index drawn
-//!   from a keyed hash of a counter (a per-cache `RandomState`), so
+//!   from a keyed hash of a counter (a per-shard `RandomState`), so
 //!   the victim is uniform and, as dcrd's comment requires, cannot be
 //!   steered without the secret key.  Go's own draw is not uniform,
 //!   since it picks a starting slot rather than an entry; no caller
@@ -190,9 +190,46 @@ struct ValidSigs {
     /// Every key of `entries`, each at its entry's `slot`, so that a
     /// victim can be drawn by index.
     keys: Vec<[u8; 32]>,
+    /// The secret key of this shard's eviction draw, standing in for
+    /// the runtime randomness Go seeds each map iteration with.
+    draw_key: std::hash::RandomState,
     /// The number of victims drawn so far: the counter each draw
     /// hashes.
     draws: u64,
+}
+
+#[cfg(any(test, feature = "std"))]
+impl ValidSigs {
+    /// Remove one uniformly drawn entry (dcrd's delete of the first
+    /// key a `range` over the map yields).
+    fn evict_random(&mut self) {
+        use std::hash::BuildHasher;
+
+        let len = self.keys.len();
+        if len == 0 {
+            return;
+        }
+        let draw = self.draw_key.hash_one(self.draws);
+        self.draws = self.draws.wrapping_add(1);
+
+        // The modulo bias is below one part in 2^40 for any cache
+        // that fits in memory.
+        #[allow(
+            clippy::arithmetic_side_effects,
+            reason = "len != 0 is checked above and both operands are unsigned, so the \
+                      remainder cannot panic"
+        )]
+        let slot = (draw % len as u64) as usize;
+        let victim = self.keys.swap_remove(slot);
+        self.entries.remove(&victim);
+
+        // The last key moved into the vacated slot.
+        if let Some(moved) = self.keys.get(slot)
+            && let Some(entry) = self.entries.get_mut(moved)
+        {
+            entry.slot = slot;
+        }
+    }
 }
 
 /// One independently locked shard of [`SigCache`], aligned to a 64-byte
@@ -214,9 +251,6 @@ struct SigCacheShard {
 #[cfg(any(test, feature = "std"))]
 pub struct SigCache {
     shards: Box<[SigCacheShard]>,
-    /// The secret key of the eviction draw, standing in for the
-    /// runtime randomness Go seeds each map iteration with.
-    draw_key: std::hash::RandomState,
     /// The maximum number of entries (dcrd `maxEntries`); zero
     /// disables the cache — adds are dropped, exactly like dcrd's
     /// early return in `Add`.
@@ -257,6 +291,7 @@ impl SigCache {
                 valid_sigs: std::sync::RwLock::new(ValidSigs {
                     entries,
                     keys,
+                    draw_key: std::hash::RandomState::new(),
                     draws: 0,
                 }),
                 max_entries: shard_max,
@@ -264,7 +299,6 @@ impl SigCache {
         }
         SigCache {
             shards: shards.into_boxed_slice(),
-            draw_key: std::hash::RandomState::new(),
             max_entries,
         }
     }
@@ -358,7 +392,7 @@ impl SigCache {
         // maximum number of allowed entries, evict one, even when the
         // entry replaces one under the same hash, as dcrd does.
         if valid_sigs.entries.len() >= shard.max_entries {
-            self.evict_random(valid_sigs);
+            valid_sigs.evict_random();
         }
 
         // dcrd overwrites an entry whose sig hash collides.
@@ -377,37 +411,6 @@ impl SigCache {
                 valid_sigs.keys.push(*sig_hash);
                 vacant.insert(entry);
             }
-        }
-    }
-
-    /// Remove one uniformly drawn entry (dcrd's delete of the first
-    /// key a `range` over the map yields).
-    fn evict_random(&self, valid_sigs: &mut ValidSigs) {
-        use std::hash::BuildHasher;
-
-        let len = valid_sigs.keys.len();
-        if len == 0 {
-            return;
-        }
-        let draw = self.draw_key.hash_one(valid_sigs.draws);
-        valid_sigs.draws = valid_sigs.draws.wrapping_add(1);
-
-        // The modulo bias is below one part in 2^40 for any cache
-        // that fits in memory.
-        #[allow(
-            clippy::arithmetic_side_effects,
-            reason = "len != 0 is checked above and both operands are unsigned, so the \
-                      remainder cannot panic"
-        )]
-        let slot = (draw % len as u64) as usize;
-        let victim = valid_sigs.keys.swap_remove(slot);
-        valid_sigs.entries.remove(&victim);
-
-        // The last key moved into the vacated slot.
-        if let Some(moved) = valid_sigs.keys.get(slot)
-            && let Some(entry) = valid_sigs.entries.get_mut(moved)
-        {
-            entry.slot = slot;
         }
     }
 }
@@ -578,6 +581,70 @@ mod tests {
             recent >= 80,
             "only {recent} of the last {} entries survived",
             MAX / 10
+        );
+    }
+
+    /// Shards must draw eviction victims independently: sharing one
+    /// `RandomState` across shards that each start `draws` at zero makes
+    /// every equal-sized shard evict the exact same slot on each draw,
+    /// turning a 1/shard_max tail event into a lockstep eviction across
+    /// all shards.
+    #[test]
+    fn shards_evict_independently() {
+        const PER_SHARD: usize = 16;
+        let cache = SigCache::new(super::SHARDS * PER_SHARD);
+        let sig = [0x55u8; 71];
+        let pub_key = [0x66u8; 33];
+
+        let shard_key = |shard: usize, seq: usize| -> [u8; 32] {
+            let mut k = [0u8; 32];
+            k[0] = u8::try_from(shard).expect("SHARDS fits in u8");
+            k[1..9].copy_from_slice(&(seq as u64).to_le_bytes());
+            k
+        };
+
+        // Fill every shard identically, then force one eviction per shard.
+        for seq in 0..=PER_SHARD {
+            for shard in 0..super::SHARDS {
+                cache.add(
+                    &shard_key(shard, seq),
+                    SigCacheSuite::EcdsaSecp256k1,
+                    &sig,
+                    &pub_key,
+                );
+            }
+        }
+        assert_eq!(entry_count(&cache), super::SHARDS * PER_SHARD);
+
+        // Identify which initial slot in `0..PER_SHARD` each shard evicted.
+        let mut distinct_victims = std::collections::HashSet::new();
+        for shard in 0..super::SHARDS {
+            let evicted: Vec<usize> = (0..PER_SHARD)
+                .filter(|&seq| {
+                    !cache.exists(
+                        &shard_key(shard, seq),
+                        SigCacheSuite::EcdsaSecp256k1,
+                        &sig,
+                        &pub_key,
+                    )
+                })
+                .collect();
+            assert_eq!(
+                evicted.len(),
+                1,
+                "shard {shard} did not evict exactly one entry"
+            );
+            distinct_victims.insert(evicted[0]);
+        }
+
+        // With 64 independent uniform draws over 16 slots, fewer than 8
+        // distinct victims has probability < 10^-19; a shared draw key
+        // produces exactly 1.
+        assert!(
+            distinct_victims.len() >= 8,
+            "shards evicted in lockstep: only {} distinct victim slots across {} shards",
+            distinct_victims.len(),
+            super::SHARDS,
         );
     }
 
