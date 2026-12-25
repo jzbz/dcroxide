@@ -1378,8 +1378,10 @@ fn ours_hung(shared: &Shared, worker: usize) -> ! {
         .map(|f| f.detail.clone())
         .unwrap_or_default();
     eprintln!("sigsoak: {detail}; aborting");
-    let mut scratch = Totals::new(shared.plans.len());
-    shared.account(worker, &mut scratch, &work, &result, None, None);
+    {
+        let mut slot_totals = lock(&shared.slots[worker].totals);
+        shared.account(worker, &mut slot_totals, &work, &result, None, None);
+    }
     shared.abort(detail);
     let summary = summarize(shared);
     let _ = shared.recorder.write_final(&summary);

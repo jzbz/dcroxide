@@ -818,23 +818,34 @@ impl<S: Read + Write + SocketTimeout> WireTransport<S> {
         let payload_len = header.payload_len as usize;
         let for_waiter = matches!(start, BudgetStart::Waiter(_));
         if payload_len > 0 {
-            // A read made for a waiter may hand its buffer on as a
-            // block-file record ([`BlockFrame`]), which ends with a
-            // checksum behind the payload: room for it is reserved with
-            // the payload, so that appending it does not move the block.
-            if for_waiter {
-                buf.reserve_exact(payload_len.saturating_add(BlockRecord::SUFFIX_LEN));
+            // Grow the payload buffer incrementally in bounded chunks as
+            // wire bytes actually arrive, instead of zero-faulting up to
+            // 26.3 MiB on a 24-byte header alone before any payload is
+            // sent.  For a block read for a waiter, reserve room for
+            // `BlockRecord::SUFFIX_LEN` on the final chunk so appending
+            // the block-file checksum does not move the completed buffer.
+            const INITIAL_PAYLOAD_CHUNK: usize = 64 * 1024;
+            let mut remaining = payload_len;
+            let mut step = payload_len.min(INITIAL_PAYLOAD_CHUNK);
+            while remaining > 0 {
+                let take = remaining.min(step);
+                if for_waiter && header.command == "block" && take == remaining {
+                    buf.reserve_exact(take.saturating_add(BlockRecord::SUFFIX_LEN));
+                }
+                let start_off = buf.len();
+                buf.resize(start_off.saturating_add(take), 0);
+                read_exact_by_deadline(
+                    &mut self.stream,
+                    &mut buf[start_off..],
+                    deadline,
+                    self.cancel.as_ref(),
+                    got,
+                    &mut self.read_timeout_armed,
+                )
+                .map_err(|e| dcroxide_peer::ReadError::io(e.to_string()))?;
+                remaining = remaining.saturating_sub(take);
+                step = step.saturating_mul(2);
             }
-            buf.resize(MESSAGE_HEADER_SIZE.saturating_add(payload_len), 0);
-            read_exact_by_deadline(
-                &mut self.stream,
-                &mut buf[MESSAGE_HEADER_SIZE..],
-                deadline,
-                self.cancel.as_ref(),
-                got,
-                &mut self.read_timeout_armed,
-            )
-            .map_err(|e| dcroxide_peer::ReadError::io(e.to_string()))?;
         }
 
         if defer_block && for_waiter && header.command == "block" {

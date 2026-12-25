@@ -22,7 +22,7 @@ use dcroxide_blockchain::sequencelock::SequenceLock;
 use dcroxide_blockchain::utxoview::UtxoView;
 use dcroxide_blockchain::validate::{
     AgendaFlags, check_transaction, check_transaction_inputs, count_total_sig_ops, is_expired_tx,
-    sequence_lock_active, validate_transaction_scripts, verify_tspend_signature,
+    sequence_lock_active, validate_transaction_scripts_with_hash, verify_tspend_signature,
 };
 use dcroxide_chaincfg::Params;
 use dcroxide_chainhash::Hash;
@@ -108,6 +108,19 @@ pub trait PoolChain {
         tree: i8,
         tree_valid: bool,
     ) -> Result<UtxoView, String>;
+    /// Atomically inspect the current tip hash with `is_disapproved` and
+    /// fetch the matching UTXO view under one chain lock so disapproval
+    /// cannot invert across a concurrent block connect.
+    fn fetch_utxo_view_for_tip(
+        &self,
+        tx: &MsgTx,
+        tx_hash: &Hash,
+        tree: i8,
+        is_disapproved: &dyn Fn(&Hash) -> bool,
+    ) -> Result<UtxoView, String> {
+        let known_disapproved = is_disapproved(&self.best_hash());
+        self.fetch_utxo_view(tx, tx_hash, tree, !known_disapproved)
+    }
     /// The current best block hash (dcrd `Config.BestHash`).
     fn best_hash(&self) -> Hash;
     /// The current best block height (dcrd `Config.BestHeight`).
@@ -149,6 +162,24 @@ pub trait PoolChain {
     /// Whether the modified subsidy split round 2 agenda is active
     /// (dcrd `Config.IsSubsidySplitR2AgendaActive`).
     fn is_subsidy_split_r2_agenda_active(&self) -> Result<bool, String>;
+    /// Read all four agenda activation flags atomically against one
+    /// consistent tip.
+    fn agenda_flags(&self) -> Result<AgendaFlags, String> {
+        let mut flags = AgendaFlags::EXPLICIT_VER_UPGRADES.0;
+        if self.is_treasury_agenda_active()? {
+            flags |= AgendaFlags::TREASURY_ENABLED.0;
+        }
+        if self.is_auto_revocations_agenda_active()? {
+            flags |= AgendaFlags::AUTO_REVOCATIONS_ENABLED.0;
+        }
+        if self.is_subsidy_split_agenda_active()? {
+            flags |= AgendaFlags::SUBSIDY_SPLIT_ENABLED.0;
+        }
+        if self.is_subsidy_split_r2_agenda_active()? {
+            flags |= AgendaFlags::SUBSIDY_SPLIT_R2_ENABLED.0;
+        }
+        Ok(AgendaFlags(flags))
+    }
     /// An error when the given treasury spend was mined on an ancestor
     /// block (dcrd `Config.TSpendMinedOnAncestor`).
     fn tspend_mined_on_ancestor(&self, tspend: &Hash) -> Result<(), String>;
@@ -1645,10 +1676,11 @@ impl<C: PoolChain> TxPool<C> {
         tree: i8,
         is_treasury_enabled: bool,
     ) -> Result<UtxoView, PoolError> {
-        let known_disapproved = self.is_reg_tx_tree_known_disapproved(&self.chain.best_hash());
         let mut view = self
             .chain
-            .fetch_utxo_view(tx, tx_hash, tree, !known_disapproved)
+            .fetch_utxo_view_for_tip(tx, tx_hash, tree, &|tip_hash| {
+                self.is_reg_tx_tree_known_disapproved(tip_hash)
+            })
             .map_err(PoolError::Other)?;
 
         // Attempt to populate any missing inputs from the transaction
@@ -1779,39 +1811,7 @@ impl<C: PoolChain> TxPool<C> {
     /// The flags to use when checking transactions based on the active
     /// agendas (dcrd `determineCheckTxFlags`).
     pub fn determine_check_tx_flags(&self) -> Result<AgendaFlags, PoolError> {
-        let is_treasury_enabled = self
-            .chain
-            .is_treasury_agenda_active()
-            .map_err(PoolError::Other)?;
-        let is_auto_revocations_enabled = self
-            .chain
-            .is_auto_revocations_agenda_active()
-            .map_err(PoolError::Other)?;
-        let is_subsidy_split_enabled = self
-            .chain
-            .is_subsidy_split_agenda_active()
-            .map_err(PoolError::Other)?;
-        let is_subsidy_split_r2_enabled = self
-            .chain
-            .is_subsidy_split_r2_agenda_active()
-            .map_err(PoolError::Other)?;
-
-        // Note that explicit version upgrades are always enforced by
-        // policy.
-        let mut flags = AgendaFlags::EXPLICIT_VER_UPGRADES.0;
-        if is_treasury_enabled {
-            flags |= AgendaFlags::TREASURY_ENABLED.0;
-        }
-        if is_auto_revocations_enabled {
-            flags |= AgendaFlags::AUTO_REVOCATIONS_ENABLED.0;
-        }
-        if is_subsidy_split_enabled {
-            flags |= AgendaFlags::SUBSIDY_SPLIT_ENABLED.0;
-        }
-        if is_subsidy_split_r2_enabled {
-            flags |= AgendaFlags::SUBSIDY_SPLIT_R2_ENABLED.0;
-        }
-        Ok(AgendaFlags(flags))
+        self.chain.agenda_flags().map_err(PoolError::Other)
     }
 
     /// The internal acceptance gauntlet (dcrd
@@ -2270,8 +2270,9 @@ impl<C: PoolChain> TxPool<C> {
             .standard_verify_flags()
             .map_err(PoolError::Other)?;
         let sig_cache = self.chain.sig_cache();
-        validate_transaction_scripts(
+        validate_transaction_scripts_with_hash(
             &tx,
+            Some(&tx_hash),
             |op| utxo_view.lookup_entry(op),
             flags,
             sig_cache.as_deref(),

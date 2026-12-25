@@ -207,10 +207,9 @@ pub fn serialize_best_chain_state(state: &BestChainState) -> Vec<u8> {
     data
 }
 
-/// Deserialize the best chain state (dcrd
-/// `deserializeBestChainState`).  Only the minimum size is length
-/// checked; reading the winner list past the end of short data panics
-/// exactly as dcrd's slice indexing does.
+/// Deserialize the best chain state (dcrd `deserializeBestChainState`),
+/// verifying both the fixed header length and the full winner-list byte
+/// length before allocating or slicing.
 pub fn deserialize_best_chain_state(data: &[u8]) -> Result<BestChainState, TicketDbError> {
     if data.len() < MINIMUM_BEST_CHAIN_STATE_SIZE {
         return Err(ticket_db_error(
@@ -229,6 +228,14 @@ pub fn deserialize_best_chain_state(data: &[u8]) -> Result<BestChainState, Ticke
     revoked_bytes.copy_from_slice(&data[48..56]);
     let revoked = u64::from_le_bytes(revoked_bytes);
     let per_block = u16::from_le_bytes([data[56], data[57]]);
+    let required_len = MINIMUM_BEST_CHAIN_STATE_SIZE
+        .saturating_add(32usize.saturating_mul(usize::from(per_block)));
+    if data.len() < required_len {
+        return Err(ticket_db_error(
+            TicketDbErrorKind::ChainStateShortRead,
+            "short read when deserializing best chain state winners",
+        ));
+    }
     let mut next_winners = Vec::with_capacity(per_block as usize);
     let mut offset = 58;
     #[allow(

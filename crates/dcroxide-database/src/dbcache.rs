@@ -1271,6 +1271,23 @@ pub(crate) struct DbCache {
     /// place dcrd's accounting draws the line for a treap snapshot an
     /// open transaction still holds.
     total_size: u64,
+    /// Retained per-commit slab allocations (`LiveVal::Slab`) still
+    /// referenced by at least one post-capture overlay entry, with each
+    /// slab's allocated capacity in bytes.  Overwriting or deleting
+    /// individual `LiveVal::Slab` entries subtracts their logical lengths
+    /// from `total_size` even though the underlying `Arc<Vec<u8>>` stays
+    /// allocated until its last entry drops; tracking live slabs here
+    /// keeps `needs_flush` and `over_ceiling` honest under >22-byte
+    /// overwrite churn.
+    live_slabs: Vec<(std::sync::Weak<Vec<u8>>, u64)>,
+    /// Cached sum of capacities across `live_slabs`.
+    retained_slab_bytes: u64,
+    /// Slabs moved out of `live_slabs` at `begin_flush` while a flush is
+    /// in flight, mirroring `in_flight_size` so `needs_flush` disarms at
+    /// handoff while `over_ceiling` still counts them until retirement.
+    in_flight_slabs: Vec<(std::sync::Weak<Vec<u8>>, u64)>,
+    /// Cached sum of capacities across `in_flight_slabs`.
+    in_flight_slab_bytes: u64,
     /// The last time the cache was flushed.
     last_flush: Instant,
     /// The maximum size threshold before a flush (dcrd `maxSize`).
@@ -1334,6 +1351,10 @@ impl DbCache {
             cached: Arc::new(CacheSnapshot::default()),
             buckets: Arc::new(BucketIndex::default()),
             total_size: 0,
+            live_slabs: Vec::new(),
+            retained_slab_bytes: 0,
+            in_flight_slabs: Vec::new(),
+            in_flight_slab_bytes: 0,
             last_flush: Instant::now(),
             max_size: DEFAULT_CACHE_SIZE,
             flush_interval: Duration::from_secs(DEFAULT_FLUSH_SECS),
@@ -1686,14 +1707,43 @@ impl DbCache {
         }
     }
 
+    /// Register a newly committed slab allocation (if any) and prune
+    /// slabs whose last [`LiveVal::Slab`] reference has dropped, keeping
+    /// `retained_slab_bytes` accurate for `needs_flush` / `over_ceiling`.
+    pub(crate) fn track_slab(&mut self, slab: Option<&Arc<Vec<u8>>>) {
+        if let Some(slab) = slab
+            && slab.capacity() > 0
+            && Arc::strong_count(slab) > 1
+        {
+            self.live_slabs
+                .push((Arc::downgrade(slab), slab.capacity() as u64));
+        }
+        self.prune_live_slabs();
+    }
+
+    fn prune_live_slabs(&mut self) {
+        let mut retained: u64 = 0;
+        self.live_slabs.retain(|(weak, cap)| {
+            if weak.strong_count() > 0 {
+                retained = retained.saturating_add(*cap);
+                true
+            } else {
+                false
+            }
+        });
+        self.retained_slab_bytes = retained;
+    }
+
     /// Whether the cache must flush before accepting more (dcrd
     /// `needsFlush`): the flush interval elapsed, or one and a half
-    /// times the overlay size exceeds the maximum.
+    /// times the overlay size (accounting for pinned slab allocations)
+    /// exceeds the maximum.
     pub(crate) fn needs_flush(&self) -> bool {
         if self.last_flush.elapsed() > self.flush_interval {
             return true;
         }
-        let total = (self.total_size as f64 * 1.5) as u64;
+        let effective = self.total_size.max(self.retained_slab_bytes);
+        let total = (effective as f64 * 1.5) as u64;
         total > self.max_size
     }
 
@@ -1713,7 +1763,11 @@ impl DbCache {
     /// waits for the flush in flight to retire before it adds more
     /// (`flush_locked`); it does not flush for this reason alone.
     pub(crate) fn over_ceiling(&self) -> bool {
-        self.in_flight && self.total_size.saturating_add(self.in_flight_size) > self.max_size
+        self.in_flight
+            && self.total_size.saturating_add(self.in_flight_size).max(
+                self.retained_slab_bytes
+                    .saturating_add(self.in_flight_slab_bytes),
+            ) > self.max_size
     }
 
     /// The counted bytes of everything the overlay has published: what a
@@ -1751,11 +1805,14 @@ impl DbCache {
                 .fold(0usize, |n, layer| n.saturating_add(layer.len())),
             ..crate::FlushMemory::default()
         };
-        // Move the bytes out of the figure `needs_flush` gates on, so
-        // the trigger disarms at handoff rather than staying armed for
-        // the whole commit and re-firing on every commit inside it.
+        // Move the bytes and slabs out of the figure `needs_flush` gates
+        // on, so the trigger disarms at handoff rather than staying armed
+        // for the whole commit and re-firing on every commit inside it.
         self.total_size = 0;
         self.in_flight_size = bytes;
+        self.prune_live_slabs();
+        self.in_flight_slabs = std::mem::take(&mut self.live_slabs);
+        self.in_flight_slab_bytes = std::mem::take(&mut self.retained_slab_bytes);
         self.in_flight_layers = layers.len();
         self.in_flight = true;
         // The sequence is assigned in `retire`, so an empty flush --
@@ -2123,6 +2180,8 @@ impl DbCache {
         self.in_flight_layers = 0;
         let bytes = self.in_flight_size;
         self.in_flight_size = 0;
+        let captured_slabs = std::mem::take(&mut self.in_flight_slabs);
+        self.in_flight_slab_bytes = 0;
         self.in_flight = false;
         // What the overlay held with the captured layers still in it.
         let overlay_at_retirement = self.total_size.saturating_add(bytes);
@@ -2133,6 +2192,8 @@ impl DbCache {
             // byte, so the accounting has to go back or the cache grows
             // without ever tripping its own ceiling again.
             self.total_size = self.total_size.saturating_add(bytes);
+            self.live_slabs.extend(captured_slabs);
+            self.prune_live_slabs();
             return Ok(());
         };
 
@@ -2147,14 +2208,18 @@ impl DbCache {
             });
         let Some(kept) = kept.filter(|_| intact) else {
             self.total_size = self.total_size.saturating_add(bytes);
+            self.live_slabs.extend(captured_slabs);
+            self.prune_live_slabs();
             return Err(db_error(
                 ErrorKind::DriverSpecific,
                 "the metadata overlay's pinned layers are no longer the ones the flush captured; \
                  refusing to retire them",
             ));
         };
+        drop(captured_slabs);
         layers.truncate(kept);
         self.publish(layers);
+        self.prune_live_slabs();
 
         // A flush that committed takes a sequence number, including one in
         // which only the participant wrote: without that, the flushes a

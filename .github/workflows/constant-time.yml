@@ -333,9 +333,20 @@ jobs:
           else
             filter=ct_check
             exact=()
+            listed_count=$(cargo test -p dcroxide-tlscrypto --release --lib --locked "$filter" -- \
+              --ignored --list | grep -c ': test$' || true)
+            expected_count=$(grep -c '^#\[ignore' crates/dcroxide-tlscrypto/src/ct_check.rs || true)
+            if [ "$listed_count" -eq 0 ] || [ "$listed_count" -ne "$expected_count" ]; then
+              echo "::error::ct_check listed $listed_count ignored tests, expected $expected_count"
+              exit 1
+            fi
           fi
           cargo test -p dcroxide-tlscrypto --release --lib --locked "$filter" -- \
             --ignored --test-threads=1 --nocapture "${exact[@]}" 2>&1 | tee "$RUNNER_TEMP/ct-check.log"
+          if [ -z "$CT_TARGET" ] && ! grep -q 'control found' "$RUNNER_TEMP/ct-check.log"; then
+            echo "::error::full ct_check run did not record a positive control ('control found')"
+            exit 1
+          fi
           if [ "$CT_DIT" = on ] && ! { grep -q 'ct_check dit | PSTATE.DIT read [01] at load, 1 once set, 1 in a new thread' "$RUNNER_TEMP/ct-check.log" \
               && grep -q 'ct_check dit | PSTATE.DIT read 1 at exit' "$RUNNER_TEMP/ct-check.log"; }; then
             echo "::error::DIT was asked for, and the log does not show it on"
@@ -527,10 +538,21 @@ jobs:
           else
             filter=ct_check
             exact=()
+            listed_count=$(cargo test -p dcroxide-dcrec --release --lib --locked $CT_FEATURES "$filter" -- \
+              --ignored --list | grep -c ': test$' || true)
+            expected_count=$(grep -c '^#\[ignore' crates/dcroxide-dcrec/src/ct_check.rs || true)
+            if [ "$listed_count" -eq 0 ] || [ "$listed_count" -ne "$expected_count" ]; then
+              echo "::error::dcrec ct_check listed $listed_count ignored tests, expected $expected_count"
+              exit 1
+            fi
           fi
           cpu=$(( $(nproc) - 1 ))
           taskset -c "$cpu" cargo test -p dcroxide-dcrec --release --lib --locked $CT_FEATURES "$filter" -- \
             --ignored --test-threads=1 --nocapture "${exact[@]}" 2>&1 | tee "$RUNNER_TEMP/ct-check.log"
+          if [ -z "$CT_TARGET" ] && ! grep -q 'control found' "$RUNNER_TEMP/ct-check.log"; then
+            echo "::error::full dcrec ct_check run did not record a positive control ('control found')"
+            exit 1
+          fi
           if [ "$CT_DIT" = on ] && ! { grep -q 'ct_check dit | PSTATE.DIT read [01] at load, 1 once set, 1 in a new thread' "$RUNNER_TEMP/ct-check.log" \
               && grep -q 'ct_check dit | PSTATE.DIT read 1 at exit' "$RUNNER_TEMP/ct-check.log"; }; then
             echo "::error::DIT was asked for, and the log does not show it on"

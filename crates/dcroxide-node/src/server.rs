@@ -1170,7 +1170,7 @@ pub fn on_addr(
             return OnAddrOutcome::Processed;
         }
 
-        // Set the timestamp to 5 days ago if it's more than 24 hours
+        // Set the timestamp to 5 days ago if it's more than 10 minutes
         // in the future so this address is one of the first to be
         // removed when space is needed.
         if na.timestamp > now_nanos + 10 * 60 * 1_000_000_000 {

@@ -202,6 +202,38 @@ pub trait RpcChain {
     ) -> Result<RpcVoteCounts, String> {
         Err(unwired_seam("get_vote_counts"))
     }
+    /// Atomic `getvoteinfo` snapshot: reads the tip, deployments,
+    /// version vote count, threshold states, and started agenda counts
+    /// against one consistent tip.
+    fn vote_info_snapshot(&self, version: u32) -> Result<RpcVoteInfoSnapshot, VoteInfoError> {
+        let snapshot = self.best_snapshot();
+        let agendas = self
+            .get_vote_info(&snapshot.hash, version)
+            .map_err(VoteInfoError::GetVoteInfo)?;
+        let total_votes = self
+            .count_vote_version(version)
+            .map_err(|e| VoteInfoError::Internal("Could not count voter versions", e))?;
+        let mut entries = Vec::with_capacity(agendas.len());
+        for agenda in agendas {
+            let state = self
+                .next_threshold_state(&snapshot.hash, agenda.vote.id)
+                .map_err(|e| VoteInfoError::Internal("Could not fetch next threshold state", e))?;
+            let counts = if state == crate::helpers::threshold::State::Started {
+                Some(
+                    self.get_vote_counts(version, agenda.vote.id)
+                        .map_err(|e| VoteInfoError::Internal("Could not obtain vote count", e))?,
+                )
+            } else {
+                None
+            };
+            entries.push((agenda, state, counts));
+        }
+        Ok(RpcVoteInfoSnapshot {
+            snapshot,
+            total_votes,
+            entries,
+        })
+    }
     /// The total value of the live ticket pool (dcrd
     /// `TicketPoolValue`).
     fn ticket_pool_value(&self) -> Result<i64, String> {
@@ -230,10 +262,31 @@ pub trait RpcChain {
     ) -> Result<Option<RpcUtxoEntry>, String> {
         unimplemented!("fetch_utxo_entry")
     }
+    /// Read the chain tip and an unspent output entry atomically against
+    /// the same tip so `gettxout` confirmations cannot go non-positive
+    /// across a concurrent block connect.
+    fn fetch_utxo_entry_with_tip(
+        &self,
+        tx_hash: &Hash,
+        index: u32,
+        tree: i8,
+    ) -> Result<(RpcBestState, Option<RpcUtxoEntry>), String> {
+        let best = self.best_snapshot();
+        let entry = self.fetch_utxo_entry(tx_hash, index, tree)?;
+        Ok((best, entry))
+    }
     /// Statistics on the unspent transaction output set (dcrd
     /// `FetchUtxoStats`).
     fn fetch_utxo_stats(&self) -> Result<RpcUtxoStats, String> {
         Err(unwired_seam("fetch_utxo_stats"))
+    }
+    /// Read the chain tip and UTXO set statistics atomically against
+    /// the same tip (flushing and opening the read snapshot under one
+    /// chain lock before walking unlocked).
+    fn fetch_utxo_stats_with_tip(&self) -> Result<(RpcBestState, RpcUtxoStats), String> {
+        let best = self.best_snapshot();
+        let stats = self.fetch_utxo_stats()?;
+        Ok((best, stats))
     }
     /// The live tickets paying to the given stake address (dcrd
     /// `TicketsWithAddress`).
@@ -1232,6 +1285,31 @@ pub struct RpcVoteCounts {
     pub total_abstain: u32,
     /// Per-choice vote counts, parallel to the agenda's choices.
     pub vote_choices: Vec<u32>,
+}
+
+/// Consistent snapshot returned by [`RpcChain::vote_info_snapshot`].
+#[derive(Debug, Clone)]
+pub struct RpcVoteInfoSnapshot {
+    /// Chain tip the vote info was computed against.
+    pub snapshot: RpcBestState,
+    /// Total votes cast with the queried vote version.
+    pub total_votes: u32,
+    /// Deployments paired with their threshold state and (when
+    /// `Started`) vote counts.
+    pub entries: Vec<(
+        dcroxide_chaincfg::ConsensusDeployment,
+        crate::helpers::threshold::State,
+        Option<RpcVoteCounts>,
+    )>,
+}
+
+/// Error returned by [`RpcChain::vote_info_snapshot`].
+#[derive(Debug, Clone)]
+pub enum VoteInfoError {
+    /// Deployment lookup failure (may be unknown deployment version).
+    GetVoteInfo(VoteInfoFailure),
+    /// Internal failure with its dcrd RPC context message and detail.
+    Internal(&'static str, String),
 }
 
 /// Treasury balance information (dcrd

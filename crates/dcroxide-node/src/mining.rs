@@ -329,6 +329,26 @@ impl TemplateChain for NodeTemplateChain {
         .map_err(|e| e.description)
     }
 
+    fn validate_transaction_scripts_with_hash(
+        &self,
+        tx: &MsgTx,
+        tx_hash: &Hash,
+        view: &UtxoView,
+        flags: ScriptFlags,
+        is_auto_revocations_enabled: bool,
+    ) -> Result<(), String> {
+        let sig_cache = self.locked().sig_cache.clone();
+        dcroxide_blockchain::validate::validate_transaction_scripts_with_hash(
+            tx,
+            Some(tx_hash),
+            |op| view.lookup_entry(op),
+            flags,
+            sig_cache.as_deref(),
+            is_auto_revocations_enabled,
+        )
+        .map_err(|e| e.description)
+    }
+
     /// The script verification flags for the next block
     /// (`chain_standard_verify_flags`, the same
     /// `standardScriptVerifyFlags` dcrd wires into its mempool

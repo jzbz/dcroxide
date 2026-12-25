@@ -274,6 +274,27 @@ impl PoolChain for NodePoolChain {
         )
     }
 
+    fn fetch_utxo_view_for_tip(
+        &self,
+        tx: &MsgTx,
+        tx_hash: &Hash,
+        tree: i8,
+        is_disapproved: &dyn Fn(&Hash) -> bool,
+    ) -> Result<UtxoView, String> {
+        let chain = self.locked();
+        let tip_hash = chain.best_snapshot().hash;
+        let tree_valid = !is_disapproved(&tip_hash);
+        chain_fetch_utxo_view(
+            &chain,
+            &self.params,
+            &self.disapproved_view,
+            tx,
+            tx_hash,
+            tree,
+            tree_valid,
+        )
+    }
+
     fn best_hash(&self) -> Hash {
         self.locked().best_snapshot().hash
     }
@@ -366,6 +387,38 @@ impl PoolChain for NodePoolChain {
         chain
             .is_subsidy_split_r2_agenda_active(&tip_hash, &self.params)
             .map_err(|e| e.description)
+    }
+
+    fn agenda_flags(&self) -> Result<dcroxide_blockchain::validate::AgendaFlags, String> {
+        use dcroxide_blockchain::validate::AgendaFlags;
+        let chain = self.locked();
+        let tip_hash = chain.best_snapshot().hash;
+        let mut flags = AgendaFlags::EXPLICIT_VER_UPGRADES.0;
+        if chain
+            .is_treasury_agenda_active(&tip_hash, &self.params)
+            .map_err(|e| e.description)?
+        {
+            flags |= AgendaFlags::TREASURY_ENABLED.0;
+        }
+        if chain
+            .is_auto_revocations_agenda_active(&tip_hash, &self.params)
+            .map_err(|e| e.description)?
+        {
+            flags |= AgendaFlags::AUTO_REVOCATIONS_ENABLED.0;
+        }
+        if chain
+            .is_subsidy_split_agenda_active(&tip_hash, &self.params)
+            .map_err(|e| e.description)?
+        {
+            flags |= AgendaFlags::SUBSIDY_SPLIT_ENABLED.0;
+        }
+        if chain
+            .is_subsidy_split_r2_agenda_active(&tip_hash, &self.params)
+            .map_err(|e| e.description)?
+        {
+            flags |= AgendaFlags::SUBSIDY_SPLIT_R2_ENABLED.0;
+        }
+        Ok(AgendaFlags(flags))
     }
 
     fn tspend_mined_on_ancestor(&self, tspend: &Hash) -> Result<(), String> {
@@ -524,6 +577,11 @@ impl SyncTxPool for NodeSyncTxPool {
 
     fn have_transaction(&mut self, hash: &Hash) -> bool {
         self.locked().have_transaction(hash)
+    }
+
+    fn have_transactions(&mut self, hashes: &[Hash]) -> Vec<bool> {
+        let pool = self.locked();
+        hashes.iter().map(|h| pool.have_transaction(h)).collect()
     }
 
     fn prune_stake_tx(&mut self, required_stake_difficulty: i64, height: i64) {

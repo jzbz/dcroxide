@@ -241,6 +241,8 @@ pub struct UtxoCacheMap {
     shard_seed: u64,
     #[cfg(feature = "std")]
     len: usize,
+    #[cfg(feature = "std")]
+    removed_since_compact: [usize; UTXO_CACHE_SHARDS],
     #[cfg(not(feature = "std"))]
     entries: BTreeMap<UtxoKey, Option<UtxoEntry>>,
 }
@@ -269,6 +271,7 @@ impl Default for UtxoCacheMap {
                 shards,
                 shard_seed,
                 len: 0,
+                removed_since_compact: [0; UTXO_CACHE_SHARDS],
             }
         }
         #[cfg(not(feature = "std"))]
@@ -451,16 +454,27 @@ impl UtxoCacheMap {
         #[cfg(feature = "std")]
         {
             let mut total_len = 0usize;
-            for shard in self.shards.iter_mut() {
+            for (shard, removed) in self
+                .shards
+                .iter_mut()
+                .zip(self.removed_since_compact.iter_mut())
+            {
                 let before = shard.len();
                 shard.retain(|k, v| keep(k, v));
                 let after = shard.len();
                 total_len = total_len.saturating_add(after);
-                if after < before {
+                let evicted = before.saturating_sub(after);
+                *removed = removed.saturating_add(evicted);
+                // Rehash a shard once cumulative evictions reach 1/16 of its
+                // live entries (minimum 32) or when it empties completely,
+                // amortizing compaction across single-block caught-up flushes
+                // while still preventing hashbrown tombstone buildup.
+                if (after == 0 && before > 0) || *removed >= (after / 16).max(32) {
                     let mut fresh =
                         UtxoKeyMap::with_capacity_and_hasher(after, shard.hasher().clone());
                     fresh.extend(shard.drain());
                     *shard = fresh;
+                    *removed = 0;
                 }
             }
             self.len = total_len;
@@ -736,6 +750,13 @@ pub struct Chain {
     /// read through the database fallback beyond it (the whole bucket
     /// for chains without a database).
     pub treasury_state: BTreeMap<[u8; 32], crate::treasurydb::TreasuryState>,
+    /// Bounded FIFO summary cache `(balance, net_value)` for treasury rows
+    /// evicted from `treasury_state` during IBD parent pruning, keeping
+    /// `calculate_treasury_balance`'s `coinbase_maturity` lookback in memory
+    /// without opening two `db.view` transactions per post-DCP0006 block.
+    treasury_balance_cache: BTreeMap<[u8; 32], (i64, i64)>,
+    /// Insertion order for [`Self::treasury_balance_cache`] eviction.
+    treasury_balance_cache_order: VecDeque<[u8; 32]>,
     /// The blocks each treasury spend was mined in: the in-memory
     /// mirror of dcrd's tspend bucket.
     pub tspend_blocks: BTreeMap<[u8; 32], Vec<Hash>>,
@@ -1244,6 +1265,8 @@ impl Chain {
             min_known_work: params.min_known_chain_work,
             db: None,
             treasury_state: BTreeMap::new(),
+            treasury_balance_cache: BTreeMap::new(),
+            treasury_balance_cache_order: VecDeque::new(),
             tspend_blocks: BTreeMap::new(),
             #[allow(
                 clippy::arithmetic_side_effects,
@@ -1433,12 +1456,14 @@ impl Chain {
         chain.utxo_cache_max_bytes = config.utxo_cache_max_bytes;
         let created_unix = config.created_unix;
 
-        // Determine the state of the database.
-        let mut db_info: Option<chaindb::DatabaseInfo> = None;
+        // Determine the state of the database, propagating store read or
+        // corruption errors rather than treating them as an empty DB.
+        let mut db_info: Result<Option<chaindb::DatabaseInfo>, chaindb::ChainDbError> = Ok(None);
         db.view(|tx| {
-            db_info = chaindb::db_fetch_database_info(tx).ok().flatten();
+            db_info = chaindb::db_fetch_database_info(tx);
             Ok(())
         })?;
+        let db_info = db_info?;
 
         // Don't allow downgrades of the database, its compression
         // version, or its block index (dcrd `initChainState`,
@@ -1757,7 +1782,7 @@ impl Chain {
         // Determine the earliest start time of newly detected
         // deployment versions and update the stored version.
         let cur_version = crate::thresholdstate::current_deployment_version(params);
-        let prev_version = chaindb::db_fetch_deployment_ver(tx);
+        let prev_version = chaindb::db_fetch_deployment_ver(tx)?;
         let mut new_rules_start_time: u64 = 0;
         if cur_version != 0 && cur_version > prev_version {
             let next_version = crate::thresholdstate::next_deployment_version(params, prev_version);
@@ -1924,7 +1949,8 @@ impl Chain {
             })?;
             self.blocks.insert(hash.0, Arc::new(block));
 
-            if let Some(journal) = crate::chaindb::db_fetch_spend_journal_entry(tx, &hash, height) {
+            if let Some(journal) = crate::chaindb::db_fetch_spend_journal_entry(tx, &hash, height)?
+            {
                 self.spend_journal.insert(hash.0, journal);
             }
             if let Some(filter) = crate::chaindb::db_fetch_gcs_filter(tx, &hash, height)? {
@@ -1946,21 +1972,27 @@ impl Chain {
         let meta = tx.metadata();
 
         // The treasury spend rows, one per mined treasury spend, are
-        // loaded in full: `check_tspend_exists` reads only the mirror.
+        // loaded in full: `check_tspend_exists` reads only the mirror,
+        // so read errors and malformed key lengths must propagate rather
+        // than silently dropping mined tspends.
         if let Some(bucket) = meta.bucket(crate::chaindb::TREASURY_TSPEND_BUCKET_NAME) {
             let mut rows: Vec<(Vec<u8>, Vec<u8>)> = Vec::new();
-            bucket.for_each(|k, v| {
+            bucket.try_for_each(|k, v| {
                 rows.push((k.to_vec(), v.to_vec()));
                 Ok(())
             })?;
             for (k, v) in rows {
-                if k.len() == 32 {
-                    let mut hash = [0u8; 32];
-                    hash.copy_from_slice(&k);
-                    let blocks = crate::treasurydb::deserialize_tspend(&v)
-                        .map_err(crate::chaindb::ChainDbError::Corrupt)?;
-                    self.tspend_blocks.insert(hash, blocks);
+                if k.len() != 32 {
+                    return Err(crate::chaindb::ChainDbError::Corrupt(format!(
+                        "corrupt tspend key length: expected 32 bytes, got {}",
+                        k.len()
+                    )));
                 }
+                let mut hash = [0u8; 32];
+                hash.copy_from_slice(&k);
+                let blocks = crate::treasurydb::deserialize_tspend(&v)
+                    .map_err(crate::chaindb::ChainDbError::Corrupt)?;
+                self.tspend_blocks.insert(hash, blocks);
             }
         }
 
@@ -2041,7 +2073,9 @@ impl Chain {
         };
         let log_sink = &mut self.log_sink;
         db.update(|tx| {
-            if crate::chaindb::db_fetch_deployment_ver(tx) != cur_version {
+            let stored =
+                crate::chaindb::db_fetch_deployment_ver(tx).map_err(chain_db_to_db_error)?;
+            if stored != cur_version {
                 crate::chaindb::db_put_deployment_ver(tx, cur_version)
                     .map_err(chain_db_to_db_error)?;
             }
@@ -3498,6 +3532,19 @@ impl Chain {
     pub fn utxo_stats_from_backend(
         db: &dcroxide_database::Database,
     ) -> Result<UtxoStats, crate::chaindb::ChainDbError> {
+        let tx = db.begin(false).map_err(crate::chaindb::ChainDbError::Db)?;
+        let res = Self::utxo_stats_from_tx(&tx);
+        let _ = tx.rollback();
+        res
+    }
+
+    /// Walk the UTXO set bucket from an already-opened read transaction
+    /// so callers (such as `gettxoutsetinfo`) can pin the MVCC snapshot
+    /// alongside `best_snapshot()` under the chain lock and then run the
+    /// multi-million-row walk unlocked against that exact tip.
+    pub fn utxo_stats_from_tx(
+        tx: &dcroxide_database::Transaction,
+    ) -> Result<UtxoStats, crate::chaindb::ChainDbError> {
         // The forced flush means the backend holds the full set: the
         // utxo bucket, walked in serialized-key order exactly as dcrd's
         // backend iterates.  The walk is already in key order, so the
@@ -3519,19 +3566,19 @@ impl Chain {
         let mut leaves: Vec<Hash> = Vec::new();
         {
             let mut corrupt: Option<String> = None;
-            db.view(|tx| {
-                let Some(bucket) = tx.metadata().bucket(crate::chaindb::UTXO_SET_BUCKET_NAME)
-                else {
-                    corrupt = Some("missing utxo set bucket".into());
-                    return Ok(());
-                };
-                // `try_for_each`: dcrd's `FetchStats` checks the
-                // iterator's error after its walk, so a read fault fails
-                // the stats instead of truncating them.  The walk streams
-                // the bucket a window at a time rather than gathering
-                // every key of the set before the first row (dcrd's
-                // iterator holds one row).
-                bucket.try_for_each(|k, v| {
+            let Some(bucket) = tx.metadata().bucket(crate::chaindb::UTXO_SET_BUCKET_NAME) else {
+                return Err(crate::chaindb::ChainDbError::Corrupt(
+                    "missing utxo set bucket".into(),
+                ));
+            };
+            // `try_for_each`: dcrd's `FetchStats` checks the
+            // iterator's error after its walk, so a read fault fails
+            // the stats instead of truncating them.  The walk streams
+            // the bucket a window at a time rather than gathering
+            // every key of the set before the first row (dcrd's
+            // iterator holds one row).
+            bucket
+                .try_for_each(|k, v| {
                     if corrupt.is_some() {
                         return Ok(());
                     }
@@ -3588,8 +3635,7 @@ impl Chain {
                     }
                     Ok(())
                 })
-            })
-            .map_err(crate::chaindb::ChainDbError::Db)?;
+                .map_err(crate::chaindb::ChainDbError::Db)?;
             if let Some(desc) = corrupt {
                 return Err(crate::chaindb::ChainDbError::Corrupt(desc));
             }
@@ -4660,17 +4706,13 @@ impl Chain {
         let tickets_new = stake_node.new_tickets().to_vec();
 
         // The database writes: the spend journal record, the ticket
-        // database rows, the filter, and the commitment leaves.  The
-        // mirrors take the journal, the filter and the leaves
-        // themselves, and the connect transaction below writes each row
-        // from the mirror's entry.
+        // database rows, the filter, and the commitment leaves.  Build
+        // them in locals first and only publish into the in-memory
+        // mirrors AFTER `db.update` commits so a persistence error
+        // leaves no partially-mutated mirror state behind.
         let serialized_journal =
             crate::chainio::serialize_spend_journal_entry(stxos).unwrap_or_default();
-        self.spend_journal.insert(node_hash.0, serialized_journal);
-        self.write_stake_db_rows(node);
-        self.filters.insert(node_hash.0, Arc::new(filter));
-        self.header_commitments
-            .insert(node_hash.0, hdr_commitment_leaves);
+        let filter = Arc::new(filter);
         // The treasury account and spend rows when the agenda is active
         // (dcrd `connectBlock` taking the flag once at `chain.go:602`).
         // Computed before the transaction opens and published after it
@@ -4693,12 +4735,6 @@ impl Chain {
             let work_sum = self.store.node(node).work_sum;
             let (total_txns, total_subsidy) = (state.total_txns, state.total_subsidy);
             let db = self.db.as_ref().expect("checked above");
-            // Nothing between the inserts above and here removes a
-            // mirror entry: entries are evicted where a connect ends
-            // and by the timed prune.
-            let serialized_journal = &self.spend_journal[&node_hash.0];
-            let filter = &self.filters[&node_hash.0];
-            let hdr_commitment_leaves = &self.header_commitments[&node_hash.0];
             db.update(|tx| {
                 for (hash, height, entry) in &index_rows {
                     crate::chaindb::db_put_block_index_entry(tx, hash, *height, entry)
@@ -4717,7 +4753,7 @@ impl Chain {
                     tx,
                     &node_hash,
                     node_height as u32,
-                    serialized_journal,
+                    &serialized_journal,
                 )
                 .map_err(chain_db_to_db_error)?;
                 dcroxide_stake::stakedb::write_connected_best_node(tx, stake_node, &node_hash)
@@ -4731,13 +4767,13 @@ impl Chain {
                         tspend_updates,
                     )?;
                 }
-                crate::chaindb::db_put_gcs_filter(tx, &node_hash, node_height as u32, filter)
+                crate::chaindb::db_put_gcs_filter(tx, &node_hash, node_height as u32, &filter)
                     .map_err(chain_db_to_db_error)?;
                 crate::chaindb::db_put_header_commitments(
                     tx,
                     &node_hash,
                     node_height as u32,
-                    hdr_commitment_leaves,
+                    &hdr_commitment_leaves,
                 )
                 .map_err(chain_db_to_db_error)?;
                 Ok(())
@@ -4745,8 +4781,13 @@ impl Chain {
             .map_err(|e| persist_rule_error(crate::chaindb::ChainDbError::Db(e)))?;
         }
 
-        // The rows are committed now (or there is no database), so the
-        // mirrors consensus reads can catch up.
+        // The rows are committed now (or there is no database), so all
+        // mirrors consensus reads can catch up atomically.
+        self.spend_journal.insert(node_hash.0, serialized_journal);
+        self.write_stake_db_rows(node);
+        self.filters.insert(node_hash.0, filter);
+        self.header_commitments
+            .insert(node_hash.0, hdr_commitment_leaves);
         if let Some((block_hash, ts, tspend_updates)) = treasury_records {
             self.apply_treasury_records(block_hash, ts, &tspend_updates);
         }
@@ -4804,6 +4845,9 @@ impl Chain {
         // something else held it, so there is usually no stake node left
         // here to drop.
         if prunes_parent {
+            if self.db.is_some() {
+                self.remember_treasury_summary(parent_id, params);
+            }
             self.prune_node_memory(parent_id, self.db.is_some());
         }
         Ok(())
@@ -4902,11 +4946,10 @@ impl Chain {
             next_final_state: parent_stake_node.final_state(),
         };
 
-        // Drop the ticket database rows above the new tip (the row
-        // effect of dcrd `stake.WriteDisconnectedBestNode`).
+        // Persist the disconnected best state and ticket rows before
+        // pruning the in-memory stake mirrors so a failed write leaves
+        // no partially-mutated mirror state behind.
         let node_height = self.store.node(node).height;
-        self.stake_undo.retain(|h, _| *h < node_height);
-        self.stake_new_tickets.retain(|h, _| *h < node_height);
         if self.db.is_some() {
             self.flush_block_index(params).map_err(persist_rule_error)?;
             let parent_work = self.store.node(parent_id).work_sum;
@@ -4943,6 +4986,11 @@ impl Chain {
             })
             .map_err(|e| persist_rule_error(crate::chaindb::ChainDbError::Db(e)))?;
         }
+        // Drop the ticket database mirror rows above the new tip now
+        // that the database write has committed (the row effect of dcrd
+        // `stake.WriteDisconnectedBestNode`).
+        self.stake_undo.retain(|h, _| *h < node_height);
+        self.stake_new_tickets.retain(|h, _| *h < node_height);
 
         // Commit all entries in the view to the UTXO set.  dcrd then
         // forces a cache flush on every disconnect, which drops the
@@ -5475,7 +5523,15 @@ impl Chain {
                 if is_interrupt_rule_error(&err) {
                     return self.reorganize_interrupted(sent_reorging_ntfn);
                 }
+                let is_rule = err.kind.is_rule_violation();
                 reorg_errs.push(err);
+                // Do not continue trying other candidates after a
+                // persistence/database error (non-rule failure), since
+                // the UTXO cache or durable tip may have been modified
+                // prior to the fault.
+                if !is_rule {
+                    break;
+                }
 
                 // Determine a new best candidate since the reorg
                 // failed; bail out if it does not change to avoid
@@ -5756,38 +5812,12 @@ impl Chain {
             }
             None => block.header.block_hash(),
         };
-        let mirrored = arriving.shared();
-        // The hashes go with the allocation the mirror holds, which is
-        // the one the connect that follows in this call is handed.  It
-        // is the block they were computed from or a field for field copy
-        // of it, so they are its hashes either way, and the block hash
-        // is its header's.  A block that arrived counted files its
-        // counts of signature operations with them: the mirror then
-        // holds the very allocation that was counted.  The block's
-        // transactions are classified here, once, from that allocation,
-        // for the contextual checks and the connect that follow.
-        let sig_ops = arriving.hashed().map(|hashed| *hashed.sig_ops());
-        self.accepted_tx_hashes = tx_hashes.map(|tx_hashes| {
-            tx_hashes.assert_for(&mirrored);
-            let tx_types = Arc::new(BlockTxTypes::compute(&mirrored));
-            AcceptedHashes {
-                block: Arc::clone(&mirrored),
-                tx_hashes: Arc::clone(tx_hashes),
-                block_hash,
-                sig_ops,
-                tx_types,
-            }
-        });
-        #[cfg(test)]
-        FILED_TX_HASHES.set(tx_hashes.map_or(core::ptr::null(), Arc::as_ptr));
-        self.blocks.insert(block_hash.0, mirrored);
-        self.remember_ticket_purchases(
-            block_hash.0,
-            block,
-            tx_hashes.map(|tx_hashes| tx_hashes.stake()),
-            params,
-        );
         if let Some(db) = &self.db {
+            // Persist the block to disk BEFORE mutating in-memory
+            // `blocks`, `accepted_tx_hashes`, or `ticket_purchases`, so
+            // a failed store leaves no phantom cached body or evicted
+            // ticket-purchase entries behind.
+            //
             // A block that arrived with the bytes it was decoded from
             // laid out as its record is stored as that record, as dcrd's
             // `StoreBlock` writes the bytes its block was made from
@@ -5814,6 +5844,37 @@ impl Chain {
                 return Err(persist_rule_error(crate::chaindb::ChainDbError::Db(err)));
             }
         }
+        let sig_ops = arriving.hashed().map(|hashed| *hashed.sig_ops());
+        let mirrored = arriving.shared();
+        // The hashes go with the allocation the mirror holds, which is
+        // the one the connect that follows in this call is handed.  It
+        // is the block they were computed from or a field for field copy
+        // of it, so they are its hashes either way, and the block hash
+        // is its header's.  A block that arrived counted files its
+        // counts of signature operations with them: the mirror then
+        // holds the very allocation that was counted.  The block's
+        // transactions are classified here, once, from that allocation,
+        // for the contextual checks and the connect that follow.
+        self.accepted_tx_hashes = tx_hashes.map(|tx_hashes| {
+            tx_hashes.assert_for(&mirrored);
+            let tx_types = Arc::new(BlockTxTypes::compute(&mirrored));
+            AcceptedHashes {
+                block: Arc::clone(&mirrored),
+                tx_hashes: Arc::clone(tx_hashes),
+                block_hash,
+                sig_ops,
+                tx_types,
+            }
+        });
+        #[cfg(test)]
+        FILED_TX_HASHES.set(tx_hashes.map_or(core::ptr::null(), Arc::as_ptr));
+        self.remember_ticket_purchases(
+            block_hash.0,
+            &mirrored,
+            tx_hashes.map(|tx_hashes| tx_hashes.stake()),
+            params,
+        );
+        self.blocks.insert(block_hash.0, mirrored);
         self.index
             .set_status_flags(&mut self.store, node, BlockStatus::DATA_STORED);
         let tip = self.best_chain.tip().expect("best chain tip");
@@ -6145,12 +6206,11 @@ impl Chain {
 
         // Skip the more expensive validation checks when the block is
         // an ancestor of the assumed valid block or a bulk import.
-        let mut fast_add = false;
-        if self.bulk_import_mode || self.is_assume_valid_ancestor(node) {
-            self.index
-                .set_status_flags(&mut self.store, node, BlockStatus::VALIDATED);
-            fast_add = true;
-        }
+        // Defer setting `BlockStatus::VALIDATED` until `maybe_accept_blocks`
+        // actually accepts `node`, so a non-marking error (e.g.
+        // `BadMerkleRoot` or a transient read fault) cannot leave
+        // `VALIDATED` set ahead of `reorganize_chain`.
+        let fast_add = self.bulk_import_mode || self.is_assume_valid_ancestor(node);
 
         // Accept the block data and determine the blocks now eligible
         // for full validation, marking a rule violation exactly as the
@@ -6179,6 +6239,10 @@ impl Chain {
         let mut final_errs = Vec::new();
         let (accepted, accept_err) =
             self.maybe_accept_blocks(linked, fast_add, adjusted_time_unix, params);
+        if fast_add && accepted.contains(&node) && !self.store.node(node).status.known_invalid() {
+            self.index
+                .set_status_flags(&mut self.store, node, BlockStatus::VALIDATED);
+        }
         if let Some(err) = accept_err {
             final_errs.push(err);
         }
@@ -7154,12 +7218,12 @@ impl Chain {
         let Some(db) = self.db.as_ref() else {
             return Ok(None);
         };
-        let mut found = None;
+        let mut found = Ok(None);
         db.view(|tx| {
             found = crate::chaindb::db_fetch_spend_journal_entry(tx, hash, height);
             Ok(())
         })?;
-        Ok(found)
+        found
     }
 
     /// A block's version 2 GCS filter from the recent window or the
@@ -7415,6 +7479,7 @@ impl Chain {
         if self.db.is_some() {
             let hash = self.store.node(node).hash;
             self.blocks.remove(&hash.0);
+            self.ticket_purchases.remove(&hash.0);
         }
     }
 
@@ -8757,6 +8822,60 @@ impl Chain {
         )
     }
 
+    /// Summarize a block's `treasury_state` row into `(balance, net_value)`
+    /// inside the bounded FIFO balance cache before IBD parent pruning drops
+    /// the full `TreasuryState` vector from memory.
+    fn remember_treasury_summary(&mut self, node: NodeId, params: &Params) {
+        let keep = usize::from(params.coinbase_maturity).saturating_mul(2);
+        if keep == 0 {
+            return;
+        }
+        let hash = self.store.node(node).hash.0;
+        let Some(ts) = self.treasury_state.get(&hash) else {
+            return;
+        };
+        let mut net_value = 0i64;
+        for v in &ts.values {
+            net_value = net_value.wrapping_add(v.amount);
+        }
+        if self
+            .treasury_balance_cache
+            .insert(hash, (ts.balance, net_value))
+            .is_none()
+        {
+            self.treasury_balance_cache_order.push_back(hash);
+            while self.treasury_balance_cache_order.len() > keep {
+                if let Some(oldest) = self.treasury_balance_cache_order.pop_front() {
+                    self.treasury_balance_cache.remove(&oldest);
+                }
+            }
+        }
+    }
+
+    /// Look up `(balance, net_value)` for a block node from the live
+    /// `treasury_state` mirror, the IBD summary ring cache, or the database.
+    fn treasury_balance_summary(&self, node: NodeId) -> Option<(i64, i64)> {
+        let hash = self.store.node(node).hash.0;
+        if let Some(ts) = self.treasury_state.get(&hash) {
+            let mut net_value = 0i64;
+            for v in &ts.values {
+                net_value = net_value.wrapping_add(v.amount);
+            }
+            return Some((ts.balance, net_value));
+        }
+        if let Some(&summary) = self.treasury_balance_cache.get(&hash) {
+            return Some(summary);
+        }
+        let Ok(Some(ts)) = self.treasury_state_row(node) else {
+            return None;
+        };
+        let mut net_value = 0i64;
+        for v in &ts.values {
+            net_value = net_value.wrapping_add(v.amount);
+        }
+        Some((ts.balance, net_value))
+    }
+
     /// The treasury balance as of the block after the given node:
     /// the node's stored balance plus the maturing values from the
     /// coinbase-maturity ancestor (dcrd `calculateTreasuryBalance`).
@@ -8767,17 +8886,13 @@ impl Chain {
         };
         // dcrd reads any error from either fetch as a zero balance, not
         // only the missing key.
-        let Ok(Some(ts)) = self.treasury_state_row(prev_node) else {
+        let Some((prev_balance, _)) = self.treasury_balance_summary(prev_node) else {
             return 0;
         };
-        let Ok(Some(wts)) = self.treasury_state_row(want_node) else {
+        let Some((_, net_value)) = self.treasury_balance_summary(want_node) else {
             return 0;
         };
-        let mut net_value = 0i64;
-        for v in &wts.values {
-            net_value = net_value.wrapping_add(v.amount);
-        }
-        ts.balance.wrapping_add(net_value)
+        prev_balance.wrapping_add(net_value)
     }
 
     /// The treasury state and spend rows a connected block produces
@@ -12664,7 +12779,8 @@ mod tests {
             let db = chain.db.as_ref().expect("database");
             db.view(|tx| {
                 assert_eq!(
-                    crate::chaindb::db_fetch_spend_journal_entry(tx, &hash, height),
+                    crate::chaindb::db_fetch_spend_journal_entry(tx, &hash, height)
+                        .expect("journal row"),
                     Some(journal.clone()),
                     "block {height}: journal row"
                 );
@@ -12776,7 +12892,8 @@ mod tests {
                     "block {height}: leaves row"
                 );
                 assert_eq!(
-                    crate::chaindb::db_fetch_spend_journal_entry(tx, &hash, height),
+                    crate::chaindb::db_fetch_spend_journal_entry(tx, &hash, height)
+                        .expect("journal row"),
                     Some(journal.clone()),
                     "block {height}: journal row"
                 );

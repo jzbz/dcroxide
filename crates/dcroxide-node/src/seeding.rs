@@ -103,6 +103,13 @@ impl UreqTransport {
             .timeout_global(Some(Duration::from_secs(60)))
             // The seeder logic inspects the status itself.
             .http_status_as_error(false)
+            // Seeders are HTTPS-only JSON endpoints and never redirect
+            // (matching ProxySeederTransport): disable redirects and
+            // require HTTPS so a compromised seeder cannot downgrade to
+            // cleartext, redirect into RFC1918/loopback hosts, or drain
+            // an uncapped redirect response body.
+            .https_only(true)
+            .max_redirects(0)
             // dcrd's seeder client is a bare `http.Transport{DialContext:
             // dialFn}` (`addrmgr/seed.go`), whose nil `Proxy` never reads
             // the environment; ureq's default config would route through
@@ -130,15 +137,22 @@ impl SeederTransport for UreqTransport {
             .call()
             .map_err(|e| format!("seeder request failed: {e}"))?;
         let status = u32::from(response.status().as_u16());
-        // Read at most the connmgr's response cap off the wire from an
-        // untrusted seeder (dcrd's `io.LimitReader(resp.Body,
-        // maxNodes*maxAddrLen)`), rather than ureq's 10 MiB default; a
-        // larger body is truncated to the cap, not rejected.  `seed_addrs`
-        // truncates to the same cap again as a safety net.
+        // Bound both the raw wire stream (before ureq's gzip decoder,
+        // since `Body::as_reader()` defaults to `u64::MAX`) and the
+        // decompressed output (dcrd's `io.LimitReader(resp.Body,
+        // maxNodes*maxAddrLen)`).  Allow 64 bytes of gzip header/trailer
+        // slack on the wire so any valid payload up to `MAX_RESP_SIZE`
+        // bytes (compressed or uncompressed) truncates cleanly via
+        // `.take(MAX_RESP_SIZE)` without hitting `BodyExceedsLimit`,
+        // while a malicious compressed stream cannot spin past the cap.
+        // `seed_addrs` truncates to `MAX_RESP_SIZE` again as a safety net.
         let mut body = Vec::new();
+        let wire_cap = (MAX_RESP_SIZE as u64).saturating_add(64);
         response
             .body_mut()
-            .as_reader()
+            .with_config()
+            .limit(wire_cap)
+            .reader()
             .take(MAX_RESP_SIZE as u64)
             .read_to_end(&mut body)
             .map_err(|e| format!("seeder response read failed: {e}"))?;
@@ -830,6 +844,15 @@ mod tests {
         assert!(
             transport.agent.config().proxy().is_none(),
             "the seeder transport must dial directly, as dcrd's does"
+        );
+        assert!(
+            transport.agent.config().https_only(),
+            "the seeder transport must require HTTPS"
+        );
+        assert_eq!(
+            transport.agent.config().max_redirects(),
+            0,
+            "the seeder transport must not follow redirects"
         );
         println!("seeder-proxy=none;");
     }

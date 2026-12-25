@@ -260,7 +260,7 @@ pub fn db_fetch_treasury_balance(
     let bucket = meta
         .bucket(TREASURY_BUCKET_NAME)
         .ok_or_else(|| ChainDbError::Corrupt("missing treasury bucket".into()))?;
-    match bucket.get(&block_row_key(hash, height)) {
+    match bucket.try_get(&block_row_key(hash, height))? {
         None => Ok(None),
         Some(v) => Ok(Some(
             deserialize_treasury_state(&v).map_err(ChainDbError::Corrupt)?,
@@ -291,7 +291,7 @@ pub fn db_fetch_tspend(
     let bucket = meta
         .bucket(TREASURY_TSPEND_BUCKET_NAME)
         .ok_or_else(|| ChainDbError::Corrupt("missing tspend bucket".into()))?;
-    match bucket.get(&tx_hash.0) {
+    match bucket.try_get(&tx_hash.0)? {
         None => Ok(None),
         Some(v) => Ok(Some(deserialize_tspend(&v).map_err(ChainDbError::Corrupt)?)),
     }

@@ -218,6 +218,37 @@ impl TxDescGraph {
         }
     }
 
+    /// Like [`Self::for_each_ancestor_pre_order`], except any edge
+    /// pointing to `ignore` is skipped without abandoning the remaining
+    /// sibling parents at the current level.
+    pub(crate) fn for_each_ancestor_pre_order_ignoring(
+        &self,
+        tx_hash: &Hash,
+        ignore: &Hash,
+        seen: &mut BTreeMap<[u8; 32], Arc<TxDesc>>,
+        f: &mut dyn FnMut(&Arc<TxDesc>) -> bool,
+    ) {
+        let mut frames: Vec<WalkFrame> = vec![WalkFrame::new(self.parents_list(tx_hash))];
+        while let Some(frame) = frames.last_mut() {
+            let Some((parent_hash, parent_desc)) = frame.next_relative() else {
+                frames.pop();
+                continue;
+            };
+            if parent_hash == *ignore || seen.contains_key(&parent_hash.0) {
+                continue;
+            }
+
+            let move_next = f(&parent_desc);
+            if !move_next {
+                frames.pop();
+                continue;
+            }
+
+            seen.insert(parent_hash.0, parent_desc);
+            frames.push(WalkFrame::new(self.parents_list(&parent_hash)));
+        }
+    }
+
     /// Visit all dependents depth-first in post-order (dcrd
     /// `forEachDescendant`).
     ///

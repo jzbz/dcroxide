@@ -72,6 +72,10 @@ impl<V: VoteChainView> VersionChainView for AsVersionView<'_, V> {
             num_required,
         )
     }
+
+    fn past_median_time(&self, height: i64) -> Option<i64> {
+        VersionChainView::past_median_time(self.0, height)
+    }
 }
 
 /// Compute the relative lock times for the passed transaction from the

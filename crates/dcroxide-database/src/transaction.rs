@@ -1673,13 +1673,16 @@ impl Transaction {
                 std::mem::take(&mut state.pending_removes),
             )
         };
+        let mut arena = arena;
+        arena.shrink_to_fit();
         let shared = Arc::new(arena);
         let live_puts = puts.into_iter().map(|(k, v)| (k, v.into_live(&shared)));
-        self.db
-            .cache
-            .lock()
-            .expect("cache lock poisoned")
-            .commit_pending_live(live_puts, removes.into_iter());
+        {
+            let mut cache = self.db.cache.lock().expect("cache lock poisoned");
+            cache.commit_pending_live(live_puts, removes.into_iter());
+            cache.track_slab((!shared.is_empty()).then_some(&shared));
+        }
+        drop(shared);
         self.close();
         // Freed here, with the cache lock and the writer semaphore both
         // released, so no other thread waits for either while this one
@@ -1846,12 +1849,29 @@ impl<'tx> Bucket<'tx> {
                 format!("bucket {:?} does not exist", String::from_utf8_lossy(key)),
             )
         })?;
+        if child_id.len() != 4 {
+            return Err(db_error(
+                ErrorKind::Corruption,
+                format!(
+                    "corrupt bucket index entry for {:?}: expected 4-byte bucket ID, got {} bytes",
+                    String::from_utf8_lossy(key),
+                    child_id.len()
+                ),
+            ));
+        }
 
         // Remove all nested buckets and their keys, iteratively.
         let mut child_ids: Vec<Vec<u8>> = vec![child_id];
         while let Some(child_id) = child_ids.pop() {
-            // Delete all keys in the nested bucket.
-            for raw_key in self.tx.scan_prefix_keys(&child_id) {
+            // Delete all keys in the nested bucket, propagating store
+            // read errors instead of silently leaving orphaned rows.
+            let key_window = self
+                .tx
+                .scan_prefix_window(&child_id, None, None, false, true);
+            if let Some(err) = key_window.store_error {
+                return Err(err);
+            }
+            for (raw_key, _) in key_window.rows {
                 self.tx.delete_raw(LayerKey::new(raw_key))?;
             }
 
@@ -1866,11 +1886,20 @@ impl<'tx> Bucket<'tx> {
             let mut prefix = Vec::with_capacity(BUCKET_INDEX_PREFIX.len() + 4);
             prefix.extend_from_slice(BUCKET_INDEX_PREFIX);
             prefix.extend_from_slice(&child_id);
-            let rows = self
-                .tx
-                .scan_prefix_window(&prefix, None, None, true, true)
-                .rows;
-            for (raw_key, grandchild) in rows {
+            let nested_window = self.tx.scan_prefix_window(&prefix, None, None, true, true);
+            if let Some(err) = nested_window.store_error {
+                return Err(err);
+            }
+            for (raw_key, grandchild) in nested_window.rows {
+                if grandchild.len() != 4 {
+                    return Err(db_error(
+                        ErrorKind::Corruption,
+                        format!(
+                            "corrupt nested bucket index entry: expected 4-byte bucket ID, got {} bytes",
+                            grandchild.len()
+                        ),
+                    ));
+                }
                 child_ids.push(grandchild);
                 self.tx.delete_raw(LayerKey::new(raw_key))?;
             }
@@ -2022,6 +2051,59 @@ impl<'tx> Bucket<'tx> {
     /// that wrongly has children still fails with
     /// [`ErrorKind::IncompatibleValue`] -- at the end of the walk
     /// rather than partway through it.
+    /// [`Self::cursor_window`], returning any store read error
+    /// encountered while materializing the window instead of stopping
+    /// early as if the bucket were exhausted.
+    pub fn try_cursor_window(
+        &self,
+        after: Option<&[u8]>,
+        limit: usize,
+    ) -> Result<Cursor<'tx>, Error> {
+        self.tx.check_closed()?;
+
+        let first = self
+            .tx
+            .scan_prefix_window(&self.id, after, Some(limit), false, true);
+        if let Some(err) = first.store_error {
+            return Err(err);
+        }
+        let mut keys: Vec<Vec<u8>> = first.rows.into_iter().map(|(k, _)| k).collect();
+        if keys.len() < limit {
+            #[allow(
+                clippy::arithmetic_side_effects,
+                reason = "constant lengths: 4 + 4 = 8"
+            )]
+            let mut prefix = Vec::with_capacity(BUCKET_INDEX_PREFIX.len() + 4);
+            prefix.extend_from_slice(BUCKET_INDEX_PREFIX);
+            prefix.extend_from_slice(&self.id);
+            let bidx_after = after.filter(|a| a.starts_with(BUCKET_INDEX_PREFIX));
+            let second = self.tx.scan_prefix_window(
+                &prefix,
+                bidx_after,
+                Some(limit.saturating_sub(keys.len())),
+                false,
+                true,
+            );
+            if let Some(err) = second.store_error {
+                return Err(err);
+            }
+            keys.extend(second.rows.into_iter().map(|(k, _)| k));
+        }
+        keys.sort();
+
+        Ok(Cursor {
+            tx: self.tx,
+            bucket_id: self.id,
+            keys,
+            pos: CursorPos::Unpositioned,
+            parked: None,
+        })
+    }
+
+    /// A cursor over the keys of this bucket starting strictly after
+    /// `after` (when given), capped at `limit` rows.  See
+    /// [`Self::try_cursor_window`] for the variant that propagates store
+    /// read errors.
     pub fn cursor_window(&self, after: Option<&[u8]>, limit: usize) -> Cursor<'tx> {
         if self.tx.check_closed().is_err() {
             return Cursor {

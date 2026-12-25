@@ -101,7 +101,7 @@ pub fn db_fetch_database_info(tx: &Transaction) -> Result<Option<DatabaseInfo>, 
     let Some(bucket) = meta.bucket(STAKE_DB_INFO_BUCKET_NAME) else {
         return Ok(None);
     };
-    match bucket.get(STAKE_DB_INFO_BUCKET_NAME) {
+    match bucket.try_get(STAKE_DB_INFO_BUCKET_NAME)? {
         None => Ok(None),
         Some(v) => Ok(Some(deserialize_database_info(&v)?)),
     }
@@ -111,7 +111,7 @@ pub fn db_fetch_database_info(tx: &Transaction) -> Result<Option<DatabaseInfo>, 
 pub fn db_fetch_best_state(tx: &Transaction) -> Result<BestChainState, StakeDbError> {
     let v = tx
         .metadata()
-        .get(STAKE_CHAIN_STATE_KEY_NAME)
+        .try_get(STAKE_CHAIN_STATE_KEY_NAME)?
         .ok_or_else(|| {
             ticket_db_error(
                 TicketDbErrorKind::MissingKey,
@@ -138,7 +138,7 @@ pub fn db_fetch_block_undo_data(
     let bucket = meta
         .bucket(STAKE_BLOCK_UNDO_DATA_BUCKET_NAME)
         .ok_or_else(|| missing_bucket(STAKE_BLOCK_UNDO_DATA_BUCKET_NAME))?;
-    let v = bucket.get(&height_key(height)).ok_or_else(|| {
+    let v = bucket.try_get(&height_key(height))?.ok_or_else(|| {
         ticket_db_error(
             TicketDbErrorKind::MissingKey,
             "missing key for block undo data",
@@ -178,7 +178,7 @@ pub fn db_fetch_new_tickets(tx: &Transaction, height: u32) -> Result<Vec<Hash>, 
     let bucket = meta
         .bucket(TICKETS_IN_BLOCK_BUCKET_NAME)
         .ok_or_else(|| missing_bucket(TICKETS_IN_BLOCK_BUCKET_NAME))?;
-    let v = bucket.get(&height_key(height)).ok_or_else(|| {
+    let v = bucket.try_get(&height_key(height))?.ok_or_else(|| {
         ticket_db_error(TicketDbErrorKind::MissingKey, "missing key for new tickets")
     })?;
     Ok(deserialize_ticket_hashes(&v)?)
@@ -223,8 +223,9 @@ pub fn db_delete_ticket(
 
 /// [`db_delete_ticket`] once the ticket bucket is in hand.
 fn delete_ticket(bucket: &Bucket<'_>, hash: &Hash) -> Result<(), StakeDbError> {
-    // Check to see if the value exists before we delete it.
-    if !bucket.contains(&hash.0) {
+    // Check to see if the value exists before we delete it, propagating
+    // any store read error rather than mistaking it for MissingKey.
+    if bucket.try_get(&hash.0)?.is_none() {
         return Err(ticket_db_error(
             TicketDbErrorKind::MissingKey,
             &format!("missing key {hash} to delete"),
@@ -337,7 +338,7 @@ pub fn db_load_all_tickets(
         .ok_or_else(|| missing_bucket(ticket_bucket))?;
     let mut treap = Immutable::new();
     let mut rows: Vec<(Vec<u8>, Vec<u8>)> = Vec::new();
-    bucket.for_each(|k: &[u8], v: &[u8]| {
+    bucket.try_for_each(|k: &[u8], v: &[u8]| {
         rows.push((k.to_vec(), v.to_vec()));
         Ok(())
     })?;

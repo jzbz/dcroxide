@@ -8,7 +8,7 @@ use dcroxide_chainhash::Hash;
 use dcroxide_stake as stake;
 use dcroxide_wire::{MsgBlock, MsgTx, OutPoint, TX_TREE_REGULAR, TX_TREE_STAKE};
 
-use crate::{Error, FilterV2, KEY_SIZE};
+use crate::{Error, FilterV2, KEY_SIZE, siphash};
 
 /// The Golomb coding bin size for version 2 block filters (dcrd `B`).
 pub const B: u8 = 19;
@@ -106,41 +106,49 @@ fn is_ticket_commit_p2sh(script: &[u8]) -> bool {
     script[COMMIT_AMOUNT_END_IDX - 1] & 0x80 != 0
 }
 
-/// Converts ticket output commitment scripts into the P2PKH or P2SH
-/// payment scripts they commit to, into one backing array (dcrd
-/// `commitmentConverter`).
-///
-/// dcrd hands out subslices of that array as it goes, which Go's
-/// garbage collector keeps alive across the array's regrowth.  Here the
-/// converter records each script's range and the slices are taken once
-/// every conversion is done ([`CommitmentConverter::scripts`]), so the
-/// converted scripts join the entries after the others rather than in
-/// block order.  The filter does not depend on entry order: its values
-/// are hashed, deduplicated and sorted.
-struct CommitmentConverter {
-    all_scripts: Vec<u8>,
-    ranges: Vec<core::ops::Range<usize>>,
+/// Streaming SipHash-2-4 collector for [`build`]: hashes each kept
+/// script and stack-encoded ticket commitment payment script directly
+/// into one `Vec<u64>`, eliminating the intermediate slice list and
+/// commitment script/range buffers.
+struct FilterHashCollector {
+    k0: u64,
+    k1: u64,
+    values: Vec<u64>,
 }
 
-impl CommitmentConverter {
-    /// A converter with room for the typical commitments of the
-    /// block's tickets (dcrd `makeCommitmentConverter`: two P2PKH
-    /// conversions per ticket).
-    fn new(num_tickets: u8) -> CommitmentConverter {
-        const P2PKH_SCRIPT_LEN: usize = 25;
-        #[allow(
-            clippy::arithmetic_side_effects,
-            reason = "at most 255 * 25 * 2 = 12750"
-        )]
-        CommitmentConverter {
-            all_scripts: Vec::with_capacity(usize::from(num_tickets) * P2PKH_SCRIPT_LEN * 2),
-            ranges: Vec::new(),
+impl FilterHashCollector {
+    fn new(key: [u8; KEY_SIZE], capacity: usize) -> Self {
+        let k0 = u64::from_le_bytes(key[0..8].try_into().expect("8 bytes"));
+        let k1 = u64::from_le_bytes(key[8..16].try_into().expect("8 bytes"));
+        Self {
+            k0,
+            k1,
+            values: Vec::with_capacity(capacity),
         }
     }
 
-    /// Convert a commitment output script of a ticket purchase to the
-    /// payment script it commits to (dcrd `paymentScript`).
-    fn add_payment_script(&mut self, commitment_script: &[u8]) {
+    /// Hash a regular output script if non-empty (matching
+    /// `Entries::add_regular_pk_script` + v2 empty-entry skip).
+    fn add_regular_pk_script(&mut self, script: &[u8]) {
+        if script.is_empty() {
+            return;
+        }
+        self.values.push(siphash(self.k0, self.k1, script));
+    }
+
+    /// Hash a stake output script with its leading tag byte stripped if
+    /// the remainder is non-empty (matching `Entries::add_stake_pk_script`
+    /// + v2 empty-entry skip).
+    fn add_stake_pk_script(&mut self, script: &[u8]) {
+        if script.len() <= 1 {
+            return;
+        }
+        self.values.push(siphash(self.k0, self.k1, &script[1..]));
+    }
+
+    /// Convert a ticket commitment script into its P2PKH or P2SH payment
+    /// script on the stack and hash it directly.
+    fn add_commitment_payment_script(&mut self, commitment_script: &[u8]) {
         const OP_DUP: u8 = 0x76;
         const OP_HASH160: u8 = 0xa9;
         const OP_DATA_20: u8 = 0x14;
@@ -149,27 +157,25 @@ impl CommitmentConverter {
         const OP_CHECKSIG: u8 = 0xac;
 
         let commitment_hash = extract_ticket_commit_hash(commitment_script);
-        let start = self.all_scripts.len();
-        if is_ticket_commit_p2sh(commitment_script) {
+        let mut buf = [0u8; 25];
+        let slice = if is_ticket_commit_p2sh(commitment_script) {
             // OP_HASH160 <20-byte hash> OP_EQUAL
-            self.all_scripts
-                .extend_from_slice(&[OP_HASH160, OP_DATA_20]);
-            self.all_scripts.extend_from_slice(commitment_hash);
-            self.all_scripts.push(OP_EQUAL);
+            buf[0] = OP_HASH160;
+            buf[1] = OP_DATA_20;
+            buf[2..22].copy_from_slice(commitment_hash);
+            buf[22] = OP_EQUAL;
+            &buf[..23]
         } else {
             // OP_DUP OP_HASH160 <20-byte hash> OP_EQUALVERIFY OP_CHECKSIG
-            self.all_scripts
-                .extend_from_slice(&[OP_DUP, OP_HASH160, OP_DATA_20]);
-            self.all_scripts.extend_from_slice(commitment_hash);
-            self.all_scripts
-                .extend_from_slice(&[OP_EQUALVERIFY, OP_CHECKSIG]);
-        }
-        self.ranges.push(start..self.all_scripts.len());
-    }
-
-    /// The converted payment scripts.
-    fn scripts(&self) -> impl Iterator<Item = &[u8]> {
-        self.ranges.iter().map(|r| &self.all_scripts[r.clone()])
+            buf[0] = OP_DUP;
+            buf[1] = OP_HASH160;
+            buf[2] = OP_DATA_20;
+            buf[3..23].copy_from_slice(commitment_hash);
+            buf[23] = OP_EQUALVERIFY;
+            buf[24] = OP_CHECKSIG;
+            &buf[..25]
+        };
+        self.values.push(siphash(self.k0, self.k1, slice));
     }
 }
 
@@ -303,13 +309,11 @@ fn build(
     prev_scripts: &impl InputScripts,
 ) -> Result<FilterV2, RegularError> {
     // Room for every entry the block can commit ([`entries_bound`]), so
-    // the list is allocated once.  dcrd sizes it by `numEntriesHint`,
-    // two entries per regular transaction and one per stake
-    // transaction, which most blocks outgrow, and the slice is grown as
-    // it fills.  The capacity is not part of the filter.
+    // the hash vector is allocated once and scripts are hashed on the
+    // fly without intermediate slice or commitment-script buffers.
     let room = entries_bound(block);
-    let mut data = Entries(Vec::with_capacity(room));
-    let mut commitments = CommitmentConverter::new(block.header.fresh_stake);
+    let key = key(&block.header.merkle_root);
+    let mut data = FilterHashCollector::new(key, room);
 
     // Regular tree: all output scripts, plus the previous output
     // scripts spent by every non-coinbase transaction.
@@ -396,7 +400,7 @@ fn build(
                     if tx_out.pk_script.is_empty() {
                         continue;
                     }
-                    commitments.add_payment_script(&tx_out.pk_script);
+                    data.add_commitment_payment_script(&tx_out.pk_script);
                 }
             }
             stake::TxType::SSGen => {
@@ -446,17 +450,12 @@ fn build(
         }
     }
 
-    // The converted commitment scripts are committed as regular
-    // scripts; they are never empty.
-    let mut entries = data.0;
-    entries.extend(commitments.scripts());
     debug_assert!(
-        entries.len() <= room,
+        data.values.len() <= room,
         "the filter's entries outgrew the room made for them"
     );
 
-    let key = key(&block.header.merkle_root);
-    FilterV2::new(B, M, key, &entries).map_err(RegularError::Gcs)
+    FilterV2::from_v2_hashes(B, M, data.values).map_err(RegularError::Gcs)
 }
 
 /// An upper bound on the entries a block's filter holds: the number of

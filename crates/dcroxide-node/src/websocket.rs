@@ -664,6 +664,12 @@ impl RpcNtfnManager for NodeNtfnMgr {
     }
 
     fn notify_winning_tickets(&self, block_hash: &Hash, block_height: i64, tickets: &[Hash]) {
+        if !self.has_clients() {
+            return;
+        }
+        if self.inner.lock().expect("subs").winning_tickets.is_empty() {
+            return;
+        }
         self.send(NtfnEvent::WinningTickets {
             block_hash: *block_hash,
             block_height,

@@ -96,6 +96,14 @@ pub trait VersionChainView {
         None
     }
 
+    /// Fast path for [`calc_past_median_time`]: return `Some(median)`
+    /// directly without materializing full [`VersionNode`]s (including
+    /// their vote lists) at every ancestor.  Returns `None` by default
+    /// so generic views fall back to [`Self::walk_back`].
+    fn past_median_time(&self, _height: i64) -> Option<i64> {
+        None
+    }
+
     /// The hash identifying the node at the height along this branch,
     /// used as the memoization key exactly as dcrd keys its caches by
     /// block hash.  `None` when the branch has no node at the height;
@@ -166,13 +174,23 @@ pub fn calc_want_height(stake_validation_height: i64, interval: i64, height: i64
 /// (dcrd `blockNode.CalcPastMedianTime`), preserving dcrd's
 /// simple-middle-element behavior for even counts near genesis.
 pub fn calc_past_median_time(view: &impl VersionChainView, height: i64) -> i64 {
-    let mut timestamps = Vec::with_capacity(MEDIAN_TIME_BLOCKS);
+    if let Some(median) = view.past_median_time(height) {
+        return median;
+    }
+    let mut timestamps = [0i64; MEDIAN_TIME_BLOCKS];
+    let mut len = 0usize;
+    #[allow(
+        clippy::arithmetic_side_effects,
+        reason = "the visitor stops once len == MEDIAN_TIME_BLOCKS = 11"
+    )]
     view.walk_back(height, &mut |node| {
-        timestamps.push(node.timestamp);
-        timestamps.len() < MEDIAN_TIME_BLOCKS
+        timestamps[len] = node.timestamp;
+        len += 1;
+        len < MEDIAN_TIME_BLOCKS
     });
-    timestamps.sort_unstable();
-    timestamps.get(timestamps.len() / 2).copied().unwrap_or(0)
+    let slice = &mut timestamps[..len];
+    slice.sort_unstable();
+    slice.get(len / 2).copied().unwrap_or(0)
 }
 
 /// The final node of the previous stake version interval, or `None`

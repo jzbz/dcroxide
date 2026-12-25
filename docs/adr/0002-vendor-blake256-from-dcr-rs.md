@@ -77,8 +77,12 @@ the only commits to touch the file after `fd32c1a`, up to `66a2ec9`, are
 `89932d4` (2026-07-29), which added a `Drop` that zeroizes `buf` and `h`,
 declined here in `72c2e0f` for the reasons the file's header gives (lines
 7-18), and `b65424b` (2026-08-25), which changed a comment. dcr-rs serves
-signing firmware and runs secret scalars through the hasher; dcroxide
-hashes no secrets and tunes for sync speed. Tracking would have meant a
+signing firmware and runs secret scalars through the hasher; the dcroxide
+full node binary hashes no secrets through BLAKE-256 and tunes for sync
+speed (the library-only client DC-net helper
+`dcroxide_mixing::dcnet::sr_mix_pads`, which the node does not invoke, is
+the sole workspace caller passing shared-secret padding seeds through it).
+Tracking would have meant a
 recurring read of dcr-rs for one decline and one comment, and it would add
 little to correctness here: this copy is compared with dcrd live on every
 CI run, where `DCROXIDE_REQUIRE_ORACLE` makes a missing Go toolchain a

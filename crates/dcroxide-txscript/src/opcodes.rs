@@ -1629,6 +1629,7 @@ pub(crate) fn opcode_check_sig_verify(
 struct ParsedSigInfo {
     signature: Vec<u8>,
     parsed_signature: Option<dcroxide_dcrec::secp256k1::ecdsa::Signature>,
+    encoding_checked: bool,
     parsed: bool,
 }
 
@@ -1695,6 +1696,7 @@ pub(crate) fn opcode_check_multi_sig(
         signatures.push(ParsedSigInfo {
             signature,
             parsed_signature: None,
+            encoding_checked: false,
             parsed: false,
         });
     }
@@ -1708,6 +1710,36 @@ pub(crate) fn opcode_check_multi_sig(
             script = Cow::Owned(stripped);
         }
     }
+
+    // Cache signature hashes by hash-type byte across `(sig, pubkey)` pairs:
+    // `script`, `vm.tx`, `vm.tx_idx`, and `vm.tx_hash` are invariant for the
+    // duration of this opcode, and at most 6 distinct valid hash types exist.
+    let mut cached_hashes: [(u8, [u8; 32]); 6] = [(0, [0u8; 32]); 6];
+    let mut cached_hash_len: usize = 0;
+    let mut calc_or_cached_hash =
+        |hash_type: SigHashType, vm: &Engine| -> Result<[u8; 32], ScriptError> {
+            for &(ht, h) in &cached_hashes[..cached_hash_len] {
+                if ht == hash_type.0 {
+                    return Ok(h);
+                }
+            }
+            let h = calc_signature_hash_with_prefix(
+                &script,
+                hash_type,
+                vm.tx,
+                vm.tx_idx,
+                vm.tx_hash.as_ref(),
+            )?;
+            #[allow(
+                clippy::arithmetic_side_effects,
+                reason = "guarded by cached_hash_len < cached_hashes.len() = 6"
+            )]
+            if cached_hash_len < cached_hashes.len() {
+                cached_hashes[cached_hash_len] = (hash_type.0, h);
+                cached_hash_len += 1;
+            }
+            Ok(h)
+        };
 
     let mut success = true;
     #[allow(
@@ -1762,29 +1794,64 @@ pub(crate) fn opcode_check_multi_sig(
         )]
         let signature = &raw_sig[..raw_sig.len() - 1];
 
-        // Only parse and check the signature encoding once.
-        let parsed_sig;
-        if !sig_info.parsed {
+        // Only check the signature encoding once per signature.
+        if !sig_info.encoding_checked {
             check_hash_type_encoding(hash_type)?;
             check_signature_encoding(signature)?;
+            sig_info.encoding_checked = true;
+        }
+        if sig_info.parsed && sig_info.parsed_signature.is_none() {
+            // Skip to the next pubkey if the signature already failed to parse.
+            continue;
+        }
 
-            // Parse the signature.
+        // Fast path on signature cache hit: SigCache::add is crate-private
+        // and only called after both `signature` and `pub_key` parsed and
+        // verified, so a cache hit guarantees both parses would succeed.
+        // Still run `check_pub_key_encoding` to preserve exact error behavior.
+        let mut computed_hash: Option<[u8; 32]> = None;
+        if let Some(sig_cache) = vm.sig_cache
+            && let Ok(hash) = calc_or_cached_hash(hash_type, vm)
+        {
+            computed_hash = Some(hash);
+            if sig_cache.exists(
+                &hash,
+                crate::SigCacheSuite::EcdsaSecp256k1,
+                signature,
+                pub_key,
+            ) {
+                check_pub_key_encoding(pub_key)?;
+                #[allow(
+                    clippy::arithmetic_side_effects,
+                    reason = "num_signatures >= 1 inside the loop, and signature_idx + \
+                              num_signatures stays equal to the signature count, so \
+                              signature_idx + 1 <= it"
+                )]
+                {
+                    signature_idx += 1;
+                    num_signatures -= 1;
+                }
+                continue;
+            }
+        }
+
+        // Only parse the signature once.
+        let parsed_sig = if !sig_info.parsed {
             let parse_result = dcroxide_dcrec::secp256k1::ecdsa::parse_der_signature(signature);
             sig_info.parsed = true;
             match parse_result {
                 Ok(sig) => {
                     sig_info.parsed_signature = Some(sig);
-                    parsed_sig = sig;
+                    sig
                 }
                 Err(_) => continue,
             }
         } else {
-            // Skip to the next pubkey if the signature is invalid.
-            match &sig_info.parsed_signature {
-                Some(sig) => parsed_sig = *sig,
+            match sig_info.parsed_signature {
+                Some(sig) => sig,
                 None => continue,
             }
-        }
+        };
 
         check_pub_key_encoding(pub_key)?;
 
@@ -1794,16 +1861,13 @@ pub(crate) fn opcode_check_multi_sig(
             Err(_) => continue,
         };
 
-        // Generate the signature hash based on the signature hash type,
-        // its prefix hash from the transaction hash when the engine was
-        // given one (dcrd `opcode.go:2717-2722`).
-        let hash = calc_signature_hash_with_prefix(
-            &script,
-            hash_type,
-            vm.tx,
-            vm.tx_idx,
-            vm.tx_hash.as_ref(),
-        )?;
+        // Generate (or reuse cached) signature hash based on the signature
+        // hash type, its prefix hash from the transaction hash when the
+        // engine was given one (dcrd `opcode.go:2717-2722`).
+        let hash = match computed_hash {
+            Some(hash) => hash,
+            None => calc_or_cached_hash(hash_type, vm)?,
+        };
 
         let valid = vm.verify_sig_with_cache(
             crate::SigCacheSuite::EcdsaSecp256k1,

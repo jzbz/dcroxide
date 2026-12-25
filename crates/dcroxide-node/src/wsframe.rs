@@ -83,6 +83,47 @@ fn is_timeout(e: &std::io::Error) -> bool {
     )
 }
 
+/// Chunk size for incrementally reading WebSocket data frame payloads so
+/// declaring a 16 MiB frame and stalling cannot pre-allocate 16 MiB.
+const WS_READ_CHUNK: usize = 64 * 1024;
+
+/// Maximum number of zero-length data/continuation frames allowed within
+/// a single fragmented message before closing with 1002 Protocol Error.
+const MAX_EMPTY_DATA_FRAGMENTS: usize = 1024;
+
+/// Maximum total number of data frames in a single fragmented message.
+const MAX_MESSAGE_FRAGMENTS: usize = 65_536;
+
+/// Mid-frame read progress saved on [`WsConn`] when a read times out so
+/// [`WsConn::read_message`] can return [`WsIn::Idle`] immediately without
+/// losing partial header or payload bytes (preventing `ws-writer`
+/// starvation and shutdown delays).
+enum PartialFrame {
+    /// Received byte 0 of the 2-byte base header; waiting for byte 1.
+    HeaderSecond(u8),
+    /// Parsed the 2-byte base header; collecting extended length (0, 2, or
+    /// 8 bytes) plus the 4-byte masking key.
+    ExtAndMask {
+        fin: bool,
+        opcode: u8,
+        len_code: u8,
+        buf: [u8; 12],
+        filled: usize,
+        need: usize,
+    },
+    /// Header and mask parsed; streaming payload bytes incrementally.
+    Payload {
+        fin: bool,
+        opcode: u8,
+        mask: [u8; 4],
+        remaining: usize,
+        mask_offset: usize,
+        /// Control frame payload (<= 125 bytes); unused for data frames,
+        /// which stream directly into `WsConn::pending_msg`.
+        control: Vec<u8>,
+    },
+}
+
 /// A WebSocket connection over a byte stream, after the handshake.
 pub struct WsConn<S> {
     stream: S,
@@ -91,6 +132,16 @@ pub struct WsConn<S> {
     /// `:482-484`), which is what keeps dcrd's writer from putting a
     /// data frame on the wire after the close frame its reader sent.
     close_sent: bool,
+    /// Reassembled data bytes for an in-progress message.
+    pending_msg: Vec<u8>,
+    /// Whether an earlier non-FIN data frame left a message open.
+    in_message: bool,
+    /// Number of data frames seen in the current fragmented message.
+    message_fragments: usize,
+    /// Number of zero-length data frames seen in the current message.
+    empty_fragments: usize,
+    /// Saved mid-frame state across read timeouts.
+    partial_frame: Option<PartialFrame>,
 }
 
 impl<S: Read + Write> WsConn<S> {
@@ -99,6 +150,11 @@ impl<S: Read + Write> WsConn<S> {
         WsConn {
             stream,
             close_sent: false,
+            pending_msg: Vec::new(),
+            in_message: false,
+            message_fragments: 0,
+            empty_fragments: 0,
+            partial_frame: None,
         }
     }
 
@@ -108,39 +164,44 @@ impl<S: Read + Write> WsConn<S> {
     /// authenticated/unauthenticated websocket read limits).  A
     /// protocol violation or an oversized message is answered with the
     /// matching close frame and returns an error.
+    ///
+    /// On a read timeout (even mid-frame or between fragments), state is
+    /// preserved on `self` and [`WsIn::Idle`] is returned so the caller
+    /// can release the connection lock, drain outbound frames, and check
+    /// shutdown without starvation.
     pub fn read_message(&mut self, read_limit: usize) -> Result<WsIn, String> {
-        // The reassembled payload, and whether a data frame without FIN
-        // has left it open: the inverse of gorilla's `readFinal`.
-        let mut message: Vec<u8> = Vec::new();
-        let mut in_message = false;
-
         loop {
-            let frame = match self.read_frame(read_limit, in_message, message.len())? {
+            let frame = match self.read_frame(read_limit)? {
                 FrameRead::Frame(frame) => frame,
-                // A clean EOF between messages is a normal disconnect.
+                // A clean EOF at a frame boundary is a normal disconnect.
                 FrameRead::Eof => return Ok(WsIn::Close),
-                FrameRead::Idle => {
-                    // Idleness between a message's fragments keeps
-                    // waiting for the rest; between messages it
-                    // surfaces so the caller can write pending
-                    // notifications.
-                    if in_message {
-                        continue;
-                    }
-                    return Ok(WsIn::Idle);
-                }
+                FrameRead::Idle => return Ok(WsIn::Idle),
             };
 
             match frame.opcode {
                 // Continuation, text or binary: `read_frame` has already
-                // held the frame to the message's sequencing and to the
-                // read limit.  dcrd discards the frame type.
+                // validated sequencing, enforced `read_limit`, and
+                // streamed the unmasked payload directly into
+                // `self.pending_msg` without an intermediate copy.
                 0x0..=0x2 => {
-                    message.extend_from_slice(&frame.payload);
-                    in_message = !frame.fin;
-                    if frame.fin {
-                        return Ok(WsIn::Text(message));
+                    self.message_fragments = self.message_fragments.saturating_add(1);
+                    if frame.payload_len == 0 {
+                        self.empty_fragments = self.empty_fragments.saturating_add(1);
                     }
+                    if frame.fin {
+                        self.in_message = false;
+                        self.message_fragments = 0;
+                        self.empty_fragments = 0;
+                        return Ok(WsIn::Text(core::mem::take(&mut self.pending_msg)));
+                    }
+                    if self.empty_fragments > MAX_EMPTY_DATA_FRAGMENTS
+                        || self.message_fragments >= MAX_MESSAGE_FRAGMENTS
+                    {
+                        self.pending_msg.clear();
+                        self.in_message = false;
+                        return self.fail(close_code::PROTOCOL_ERROR, "too many fragments");
+                    }
+                    self.in_message = true;
                 }
                 // Close: gorilla refuses a code the peer may not send and
                 // a reason that is not UTF-8 (`conn.go:978-990`), then
@@ -149,7 +210,7 @@ impl<S: Read + Write> WsConn<S> {
                 // `FormatCloseMessage(CloseNoStatusReceived, "")` is
                 // empty (`:1164-1166`, `:1257-1261`).
                 0x8 => {
-                    let echo = match frame.payload.get(..2) {
+                    let echo = match frame.control_payload.get(..2) {
                         Some(&[hi, lo]) => {
                             let code = u16::from_be_bytes([hi, lo]);
                             if !valid_received_close_code(code) {
@@ -158,7 +219,7 @@ impl<S: Read + Write> WsConn<S> {
                                     &format!("bad close code {code}"),
                                 );
                             }
-                            if std::str::from_utf8(&frame.payload[2..]).is_err() {
+                            if std::str::from_utf8(&frame.control_payload[2..]).is_err() {
                                 return self.fail(
                                     close_code::PROTOCOL_ERROR,
                                     "invalid utf8 payload in close frame",
@@ -172,7 +233,7 @@ impl<S: Read + Write> WsConn<S> {
                     return Ok(WsIn::Close);
                 }
                 // Ping: answer with a pong echoing the payload.
-                0x9 => self.write_control(0xA, &frame.payload)?,
+                0x9 => self.write_control(0xA, &frame.control_payload)?,
                 // Pong: ignored (dcrd never pings, so this only arrives
                 // unsolicited).  No other opcode gets past `read_frame`.
                 _ => {}
@@ -186,157 +247,300 @@ impl<S: Read + Write> WsConn<S> {
         self.write_frame(0x1, payload)
     }
 
-    /// A decoded frame header and its unmasked payload.  Only the
-    /// first header byte may report idleness: once a frame has begun,
-    /// the remaining reads absorb timeouts so a frame split across
-    /// segments is never lost.
+    /// Advance frame reading until one complete frame is decoded, the
+    /// stream hits EOF, or a read times out (in which case progress is
+    /// stored in `self.partial_frame` and `FrameRead::Idle` is returned).
     ///
     /// The checks run in gorilla's order (`advanceFrame`,
     /// `conn.go:810-990`): everything the first two bytes can show is
     /// judged before the length is read, and a data frame is held to the
     /// read limit by its declared length before its payload is read.
-    /// `in_message` says whether an earlier data frame left a message
-    /// open, and `message_len` how much of it has been read.
-    fn read_frame(
-        &mut self,
-        read_limit: usize,
-        in_message: bool,
-        message_len: usize,
-    ) -> Result<FrameRead, String> {
-        let first = loop {
-            let mut byte = [0u8; 1];
-            match self.stream.read(&mut byte) {
-                // A clean EOF right at a frame boundary is a disconnect.
-                Ok(0) => return Ok(FrameRead::Eof),
-                Ok(_) => break byte[0],
-                Err(e) if e.kind() == std::io::ErrorKind::Interrupted => continue,
-                Err(e) if is_timeout(&e) => return Ok(FrameRead::Idle),
-                Err(e) => return Err(e.to_string()),
-            }
-        };
-        let mut second = [0u8; 1];
-        self.read_full(&mut second)?;
-        let header = [first, second[0]];
-
-        let fin = header[0] & 0x80 != 0;
-        let opcode = header[0] & 0x0F;
-        let masked = header[1] & 0x80 != 0;
-        let len_code = header[1] & 0x7F;
-
-        // gorilla collects every fault the two bytes show and reports
-        // them together, in this order (`conn.go:846-884`).  No
-        // extension is negotiated, so each reserved bit is one.
-        let mut faults: Vec<String> = Vec::new();
-        for (bit, name) in [(0x40, "RSV1 set"), (0x20, "RSV2 set"), (0x10, "RSV3 set")] {
-            if header[0] & bit != 0 {
-                faults.push(name.to_string());
-            }
-        }
-        match opcode {
-            // Control frames must be final and carry at most 125 bytes,
-            // judged by the 7-bit length code.
-            0x8..=0xA => {
-                if len_code > 125 {
-                    faults.push("len > 125 for control".to_string());
+    fn read_frame(&mut self, read_limit: usize) -> Result<FrameRead, String> {
+        loop {
+            match self.partial_frame.take() {
+                None => {
+                    let mut byte = [0u8; 1];
+                    match self.stream.read(&mut byte) {
+                        // A clean EOF right at a frame boundary is a disconnect.
+                        Ok(0) => return Ok(FrameRead::Eof),
+                        Ok(_) => {
+                            self.partial_frame = Some(PartialFrame::HeaderSecond(byte[0]));
+                        }
+                        Err(e) if e.kind() == std::io::ErrorKind::Interrupted => continue,
+                        Err(e) if is_timeout(&e) => return Ok(FrameRead::Idle),
+                        Err(e) => return Err(e.to_string()),
+                    }
                 }
-                if !fin {
-                    faults.push("FIN not set on control".to_string());
+                Some(PartialFrame::HeaderSecond(first)) => {
+                    let mut second = [0u8; 1];
+                    match self.stream.read(&mut second) {
+                        Ok(0) => return Err("connection ended mid-frame".to_string()),
+                        Ok(_) => {
+                            let header = [first, second[0]];
+                            let fin = header[0] & 0x80 != 0;
+                            let opcode = header[0] & 0x0F;
+                            let masked = header[1] & 0x80 != 0;
+                            let len_code = header[1] & 0x7F;
+
+                            // gorilla collects every fault the two bytes show and reports
+                            // them together, in this order (`conn.go:846-884`).  No
+                            // extension is negotiated, so each reserved bit is one.
+                            let mut faults: Vec<String> = Vec::new();
+                            for (bit, name) in
+                                [(0x40, "RSV1 set"), (0x20, "RSV2 set"), (0x10, "RSV3 set")]
+                            {
+                                if header[0] & bit != 0 {
+                                    faults.push(name.to_string());
+                                }
+                            }
+                            match opcode {
+                                // Control frames must be final and carry at most 125 bytes,
+                                // judged by the 7-bit length code.
+                                0x8..=0xA => {
+                                    if len_code > 125 {
+                                        faults.push("len > 125 for control".to_string());
+                                    }
+                                    if !fin {
+                                        faults.push("FIN not set on control".to_string());
+                                    }
+                                }
+                                0x1 | 0x2 => {
+                                    if self.in_message {
+                                        faults.push("data before FIN".to_string());
+                                    }
+                                }
+                                0x0 => {
+                                    if !self.in_message {
+                                        faults.push("continuation after FIN".to_string());
+                                    }
+                                }
+                                other => faults.push(format!("bad opcode {other}")),
+                            }
+                            // Every client frame must be masked (RFC 6455 section 5.1).
+                            if !masked {
+                                faults.push("bad MASK".to_string());
+                            }
+                            if !faults.is_empty() {
+                                return self
+                                    .fail(close_code::PROTOCOL_ERROR, &faults.join(", "))
+                                    .map(|_| FrameRead::Eof);
+                            }
+
+                            let ext_len = match len_code {
+                                126 => 2usize,
+                                127 => 8usize,
+                                _ => 0usize,
+                            };
+                            self.partial_frame = Some(PartialFrame::ExtAndMask {
+                                fin,
+                                opcode,
+                                len_code,
+                                buf: [0u8; 12],
+                                filled: 0,
+                                need: ext_len.saturating_add(4),
+                            });
+                        }
+                        Err(e) if e.kind() == std::io::ErrorKind::Interrupted => {
+                            self.partial_frame = Some(PartialFrame::HeaderSecond(first));
+                            continue;
+                        }
+                        Err(e) if is_timeout(&e) => {
+                            self.partial_frame = Some(PartialFrame::HeaderSecond(first));
+                            return Ok(FrameRead::Idle);
+                        }
+                        Err(e) => return Err(e.to_string()),
+                    }
+                }
+                Some(PartialFrame::ExtAndMask {
+                    fin,
+                    opcode,
+                    len_code,
+                    mut buf,
+                    mut filled,
+                    need,
+                }) => {
+                    let ext_len = need.saturating_sub(4);
+                    // Read the extended length first so a negative 64-bit
+                    // length fails before attempting to read a mask that
+                    // may never arrive (matching gorilla's exact check
+                    // order and existing unit test coverage).
+                    let target = if filled < ext_len { ext_len } else { need };
+                    match self.stream.read(&mut buf[filled..target]) {
+                        Ok(0) => return Err("connection ended mid-frame".to_string()),
+                        Ok(n) => {
+                            filled = filled.saturating_add(n);
+                            if filled == ext_len && ext_len == 8 {
+                                let declared = u64::from_be_bytes([
+                                    buf[0], buf[1], buf[2], buf[3], buf[4], buf[5], buf[6], buf[7],
+                                ]);
+                                if i64::try_from(declared).is_err() {
+                                    return Err(SILENT_READ_LIMIT.to_string());
+                                }
+                            }
+                            if filled < need {
+                                self.partial_frame = Some(PartialFrame::ExtAndMask {
+                                    fin,
+                                    opcode,
+                                    len_code,
+                                    buf,
+                                    filled,
+                                    need,
+                                });
+                                continue;
+                            }
+                            let declared: u64 = match len_code {
+                                126 => u64::from(u16::from_be_bytes([buf[0], buf[1]])),
+                                127 => u64::from_be_bytes([
+                                    buf[0], buf[1], buf[2], buf[3], buf[4], buf[5], buf[6], buf[7],
+                                ]),
+                                other => u64::from(other),
+                            };
+                            let Ok(declared) = i64::try_from(declared) else {
+                                return Err(SILENT_READ_LIMIT.to_string());
+                            };
+                            let mask = [
+                                buf[ext_len],
+                                buf[ext_len.saturating_add(1)],
+                                buf[ext_len.saturating_add(2)],
+                                buf[ext_len.saturating_add(3)],
+                            ];
+
+                            // A data frame is held to the limit by the message's running
+                            // total of declared lengths, before its payload is read, and an
+                            // oversized message draws a 1009 close with no reason
+                            // (`conn.go:928-946`).
+                            if opcode <= 0x2 {
+                                let total = i64::try_from(self.pending_msg.len())
+                                    .ok()
+                                    .and_then(|so_far| so_far.checked_add(declared));
+                                let Some(total) = total else {
+                                    return Err(SILENT_READ_LIMIT.to_string());
+                                };
+                                if total > i64::try_from(read_limit).unwrap_or(i64::MAX) {
+                                    self.pending_msg.clear();
+                                    self.in_message = false;
+                                    return self
+                                        .fail(close_code::TOO_BIG, "")
+                                        .map(|_| FrameRead::Eof);
+                                }
+                            }
+                            let payload_len = usize::try_from(declared)
+                                .map_err(|_| SILENT_READ_LIMIT.to_string())?;
+                            if payload_len == 0 {
+                                return Ok(FrameRead::Frame(Frame {
+                                    fin,
+                                    opcode,
+                                    payload_len: 0,
+                                    control_payload: Vec::new(),
+                                }));
+                            }
+                            let control = if opcode <= 0x2 {
+                                Vec::new()
+                            } else {
+                                Vec::with_capacity(payload_len)
+                            };
+                            self.partial_frame = Some(PartialFrame::Payload {
+                                fin,
+                                opcode,
+                                mask,
+                                remaining: payload_len,
+                                mask_offset: 0,
+                                control,
+                            });
+                        }
+                        Err(e) if e.kind() == std::io::ErrorKind::Interrupted => {
+                            self.partial_frame = Some(PartialFrame::ExtAndMask {
+                                fin,
+                                opcode,
+                                len_code,
+                                buf,
+                                filled,
+                                need,
+                            });
+                            continue;
+                        }
+                        Err(e) if is_timeout(&e) => {
+                            self.partial_frame = Some(PartialFrame::ExtAndMask {
+                                fin,
+                                opcode,
+                                len_code,
+                                buf,
+                                filled,
+                                need,
+                            });
+                            return Ok(FrameRead::Idle);
+                        }
+                        Err(e) => return Err(e.to_string()),
+                    }
+                }
+                Some(PartialFrame::Payload {
+                    fin,
+                    opcode,
+                    mask,
+                    mut remaining,
+                    mut mask_offset,
+                    mut control,
+                }) => {
+                    let mut scratch = [0u8; 8 * 1024];
+                    let want = remaining.min(scratch.len()).min(WS_READ_CHUNK);
+                    match self.stream.read(&mut scratch[..want]) {
+                        Ok(0) => return Err("connection ended mid-frame".to_string()),
+                        Ok(n) => {
+                            let chunk = &mut scratch[..n];
+                            for (i, byte) in chunk.iter_mut().enumerate() {
+                                *byte ^= mask[mask_offset.saturating_add(i) & 3];
+                            }
+                            if opcode <= 0x2 {
+                                self.pending_msg.extend_from_slice(chunk);
+                            } else {
+                                control.extend_from_slice(chunk);
+                            }
+                            mask_offset = mask_offset.saturating_add(n);
+                            remaining = remaining.saturating_sub(n);
+                            if remaining == 0 {
+                                return Ok(FrameRead::Frame(Frame {
+                                    fin,
+                                    opcode,
+                                    payload_len: mask_offset,
+                                    control_payload: control,
+                                }));
+                            }
+                            self.partial_frame = Some(PartialFrame::Payload {
+                                fin,
+                                opcode,
+                                mask,
+                                remaining,
+                                mask_offset,
+                                control,
+                            });
+                        }
+                        Err(e) if e.kind() == std::io::ErrorKind::Interrupted => {
+                            self.partial_frame = Some(PartialFrame::Payload {
+                                fin,
+                                opcode,
+                                mask,
+                                remaining,
+                                mask_offset,
+                                control,
+                            });
+                            continue;
+                        }
+                        Err(e) if is_timeout(&e) => {
+                            self.partial_frame = Some(PartialFrame::Payload {
+                                fin,
+                                opcode,
+                                mask,
+                                remaining,
+                                mask_offset,
+                                control,
+                            });
+                            return Ok(FrameRead::Idle);
+                        }
+                        Err(e) => return Err(e.to_string()),
+                    }
                 }
             }
-            0x1 | 0x2 => {
-                if in_message {
-                    faults.push("data before FIN".to_string());
-                }
-            }
-            0x0 => {
-                if !in_message {
-                    faults.push("continuation after FIN".to_string());
-                }
-            }
-            other => faults.push(format!("bad opcode {other}")),
         }
-        // Every client frame must be masked (RFC 6455 section 5.1).
-        if !masked {
-            faults.push("bad MASK".to_string());
-        }
-        if !faults.is_empty() {
-            return self
-                .fail(close_code::PROTOCOL_ERROR, &faults.join(", "))
-                .map(|_| FrameRead::Eof);
-        }
-
-        let declared: u64 = match len_code {
-            126 => {
-                let mut ext = [0u8; 2];
-                self.read_full(&mut ext)?;
-                u64::from(u16::from_be_bytes(ext))
-            }
-            127 => {
-                let mut ext = [0u8; 8];
-                self.read_full(&mut ext)?;
-                u64::from_be_bytes(ext)
-            }
-            other => u64::from(other),
-        };
-        // Judged as gorilla's `int64` before anything is cast, so a
-        // hostile length can neither drive an allocation nor truncate on
-        // a 32-bit target.
-        let Ok(declared) = i64::try_from(declared) else {
-            return Err(SILENT_READ_LIMIT.to_string());
-        };
-
-        let mut mask = [0u8; 4];
-        self.read_full(&mut mask)?;
-
-        // A data frame is held to the limit by the message's running
-        // total of declared lengths, before its payload is read, and an
-        // oversized message draws a 1009 close with no reason
-        // (`conn.go:928-946`).
-        if opcode <= 0x2 {
-            let total = i64::try_from(message_len)
-                .ok()
-                .and_then(|so_far| so_far.checked_add(declared));
-            let Some(total) = total else {
-                return Err(SILENT_READ_LIMIT.to_string());
-            };
-            if total > i64::try_from(read_limit).unwrap_or(i64::MAX) {
-                return self.fail(close_code::TOO_BIG, "").map(|_| FrameRead::Eof);
-            }
-        }
-        // Within the read limit, or a control frame's 125 bytes, so this
-        // fits a `usize` on every target.
-        let payload_len = usize::try_from(declared).map_err(|_| SILENT_READ_LIMIT.to_string())?;
-
-        let mut payload = vec![0u8; payload_len];
-        self.read_full(&mut payload)?;
-        for (i, byte) in payload.iter_mut().enumerate() {
-            *byte ^= mask[i & 3];
-        }
-
-        Ok(FrameRead::Frame(Frame {
-            fin,
-            opcode,
-            payload,
-        }))
-    }
-
-    /// Fill the buffer completely, retrying across read timeouts and
-    /// interrupts; an EOF mid-fill is an error since it can only occur
-    /// inside a frame.
-    fn read_full(&mut self, mut buf: &mut [u8]) -> Result<(), String> {
-        while !buf.is_empty() {
-            match self.stream.read(buf) {
-                Ok(0) => return Err("connection ended mid-frame".to_string()),
-                Ok(n) => {
-                    let rest = core::mem::take(&mut buf);
-                    buf = &mut rest[n..];
-                }
-                Err(e) if e.kind() == std::io::ErrorKind::Interrupted => {}
-                Err(e) if is_timeout(&e) => {}
-                Err(e) => return Err(e.to_string()),
-            }
-        }
-        Ok(())
     }
 
     /// Write a frame with the given opcode and unmasked payload.
@@ -395,11 +599,15 @@ impl<S: Read + Write> WsConn<S> {
     }
 }
 
-/// A decoded frame.
+/// A decoded frame.  Data frames (`opcode <= 0x2`) stream directly into
+/// `WsConn::pending_msg` without an intermediate payload buffer, while
+/// control frames (`opcode >= 0x8`, <= 125 bytes) populate
+/// `control_payload`.
 struct Frame {
     fin: bool,
     opcode: u8,
-    payload: Vec<u8>,
+    payload_len: usize,
+    control_payload: Vec<u8>,
 }
 
 #[cfg(test)]
@@ -501,9 +709,11 @@ mod tests {
     }
 
     #[test]
-    fn a_timeout_mid_frame_keeps_reading() {
+    fn a_timeout_mid_frame_yields_idle_and_resumes_without_losing_bytes() {
         // The frame arrives split across segments with timeouts in
-        // between; no byte may be lost.
+        // between: each timeout surfaces `WsIn::Idle` so the caller can
+        // release the connection lock, drain outbound writes, and check
+        // shutdown, while preserving partial state so no byte is lost.
         let frame = masked_text_frame(b"split");
         let (a, rest) = frame.split_at(1);
         let (b, c) = rest.split_at(3);
@@ -516,10 +726,23 @@ mod tests {
                 ScriptedRead::Data(c.to_vec()),
             ]),
         });
+        assert!(matches!(conn.read_message(1 << 12), Ok(WsIn::Idle)));
+        assert!(matches!(conn.read_message(1 << 12), Ok(WsIn::Idle)));
         match conn.read_message(1 << 12) {
             Ok(WsIn::Text(payload)) => assert_eq!(payload, b"split"),
             _ => panic!("expected the split frame to reassemble"),
         }
+    }
+
+    #[test]
+    fn excessive_zero_length_continuations_are_rejected() {
+        let mut input = client_frame(0x01, b"");
+        for _ in 0..=MAX_EMPTY_DATA_FRAGMENTS {
+            input.extend_from_slice(&client_frame(0x00, b""));
+        }
+        let (failed, writes) = answer(&input, 1 << 12);
+        assert!(failed);
+        assert_eq!(writes, vec![protocol_error_close("too many fragments")]);
     }
 
     #[test]

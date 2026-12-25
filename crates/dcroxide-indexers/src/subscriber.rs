@@ -297,7 +297,12 @@ impl IndexSubscriber {
             match guard.process_prepared_notification(&db_tx, ntfn, prepared) {
                 Ok(()) => {
                     drop(guard);
-                    db_tx.commit()?
+                    if let Err(err) = db_tx.commit() {
+                        idx.lock()
+                            .expect("indexer lock poisoned")
+                            .rollback_uncommitted();
+                        return Err(err.into());
+                    }
                 }
                 Err(err) => {
                     drop(guard);

@@ -143,8 +143,12 @@ pub fn int_vectors_to_bytes(ints: &[Vec<FieldInt>]) -> Vec<Vec<Vec<u8>>> {
 /// `AddVectors`).  When peers are honest (DC-mix pads sum to zero)
 /// this creates the unpadded vector of message power sums.
 pub fn add_vectors(vs: &[Vec<FieldInt>]) -> Vec<FieldInt> {
-    let mut sums = Vec::with_capacity(vs.len());
-    for i in 0..vs.len() {
+    let Some(first) = vs.first() else {
+        return Vec::new();
+    };
+    let cols = first.len();
+    let mut sums = Vec::with_capacity(cols);
+    for i in 0..cols {
         let mut sum = FieldInt::ZERO;
         for v in vs {
             sum = sum.add(&v[i]);

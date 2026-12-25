@@ -11,7 +11,9 @@ use dcroxide_certgen::gentool::{
     GenEnv, create_issued_cert, generate_authority, generate_key, load_ca_pair, pem_private_key,
 };
 use dcroxide_node::flags::{OptKind, OptSpec, ScanMode};
-use dcroxide_node::secretfile::{write_owner_only, write_with_mode};
+use dcroxide_node::secretfile::{
+    create_new_owner_only, create_new_with_mode, write_owner_only, write_with_mode,
+};
 
 /// The gencerts option registry (the go-flags struct tags of dcrd's
 /// `config`, plus the help option go-flags registers itself).
@@ -274,23 +276,39 @@ fn main() {
     };
 
     // Go's fileExists treats any stat error other than not-found as
-    // existing.
-    let file_exists = |name: &str| match std::fs::metadata(name) {
+    // existing.  Use symlink_metadata so a dangling symlink also counts
+    // as present rather than slipping through to creation.
+    let file_exists = |name: &str| match std::fs::symlink_metadata(name) {
         Ok(_) => true,
         Err(e) => e.kind() != std::io::ErrorKind::NotFound,
     };
-    if !cfg.force && file_exists(&certname) {
-        fatalf(&format!("certificate file \"{certname}\" already exists\n"));
-    }
-    if !cfg.force && file_exists(&keyname) {
-        fatalf(&format!("key file \"{keyname}\" already exists\n"));
-    }
-
-    if let Err(e) = write_with_mode(Path::new(&certname), &cert.pem, 0o644) {
-        fatalf(&format!("cannot write cert: {e}\n"));
-    }
-    if let Err(e) = write_owner_only(Path::new(&keyname), &key_block) {
-        let _ = std::fs::remove_file(&certname);
-        fatalf(&format!("cannot write key: {e}\n"));
+    if !cfg.force {
+        if file_exists(&certname) {
+            fatalf(&format!("certificate file \"{certname}\" already exists\n"));
+        }
+        if file_exists(&keyname) {
+            fatalf(&format!("key file \"{keyname}\" already exists\n"));
+        }
+        if let Err(e) = create_new_with_mode(Path::new(&certname), &cert.pem, 0o644) {
+            fatalf(&format!("cannot write cert: {e}\n"));
+        }
+        if let Err(e) = create_new_owner_only(Path::new(&keyname), &key_block) {
+            let _ = std::fs::remove_file(&certname);
+            fatalf(&format!("cannot write key: {e}\n"));
+        }
+    } else {
+        // Under -f, write the key first so a key-write or permission-
+        // tightening refusal cannot destroy or unlink a pre-existing
+        // certificate.
+        let key_existed = file_exists(&keyname);
+        if let Err(e) = write_owner_only(Path::new(&keyname), &key_block) {
+            fatalf(&format!("cannot write key: {e}\n"));
+        }
+        if let Err(e) = write_with_mode(Path::new(&certname), &cert.pem, 0o644) {
+            if !key_existed {
+                let _ = std::fs::remove_file(&keyname);
+            }
+            fatalf(&format!("cannot write cert: {e}\n"));
+        }
     }
 }

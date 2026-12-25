@@ -60,9 +60,9 @@ pub fn write_owner_only(path: &Path, contents: &[u8]) -> std::io::Result<()> {
     write_owner_only_hooked(
         path,
         contents,
-        &mut |target: &Path| {
+        &mut |file: &std::fs::File| {
             use std::os::unix::fs::PermissionsExt;
-            std::fs::set_permissions(target, std::fs::Permissions::from_mode(0o600))
+            file.set_permissions(std::fs::Permissions::from_mode(0o600))
         },
         &mut |_: &Path| {},
     )
@@ -76,61 +76,82 @@ pub fn write_owner_only(path: &Path, contents: &[u8]) -> std::io::Result<()> {
     std::fs::write(path, contents)
 }
 
+/// Atomically create a new owner-only (`0600`) file at `path` (using
+/// `O_EXCL` and `O_NOFOLLOW` on Unix) and fill it with `contents`,
+/// failing with [`std::io::ErrorKind::AlreadyExists`] if anything
+/// already exists at `path`.
+#[cfg(unix)]
+pub fn create_new_owner_only(path: &Path, contents: &[u8]) -> std::io::Result<()> {
+    create_new_with_mode(path, contents, 0o600)
+}
+
+/// Atomically create a new file at `path` and fill it with `contents`,
+/// failing if it already exists.
+#[cfg(not(unix))]
+pub fn create_new_owner_only(path: &Path, contents: &[u8]) -> std::io::Result<()> {
+    create_new_with_mode(path, contents, 0o600)
+}
+
 /// The body of [`write_owner_only`] with the two steps that cannot be
-/// provoked from an unprivileged test — the `chmod` of a file this
-/// process does not own, and the state of the file between its creation
-/// and the write of the secret — exposed as seams.
+/// provoked from an unprivileged test — the `fchmod` of a file this
+/// process does not own, and the state of the file between its
+/// creation/truncation and the write of the secret — exposed as seams.
 ///
-/// `tighten` restricts an existing path to `0600`; the caller passes
-/// `std::fs::set_permissions`, and the tests pass a failing stub to
-/// check that a failure there destroys nothing.  `observed` is called
-/// once the file exists with its final mode and has been truncated, but
-/// before any secret byte has been written: that is the only instant at
-/// which another user's `open(2)` could still race the contents, so it
-/// is where the tests read the mode from.
+/// Opens the target with `O_NOFOLLOW` and without `O_TRUNC`, inspects
+/// and (when group/other bits are set) tightens permissions on the open
+/// descriptor via `tighten` (`fchmod`), and only then truncates and
+/// writes the secret.  A tightening failure leaves the existing file
+/// untouched byte-for-byte with no path-based TOCTOU window.
 #[cfg(unix)]
 fn write_owner_only_hooked(
     path: &Path,
     contents: &[u8],
-    tighten: &mut dyn FnMut(&Path) -> std::io::Result<()>,
+    tighten: &mut dyn FnMut(&std::fs::File) -> std::io::Result<()>,
     observed: &mut dyn FnMut(&Path),
 ) -> std::io::Result<()> {
     use std::fs::OpenOptions;
     use std::io::Write;
     use std::os::unix::fs::{OpenOptionsExt, PermissionsExt};
 
-    // Settle the mode of a file that already exists before anything
-    // truncates it.  Nothing above this point may modify the target,
-    // so an error return here leaves the previous secret intact.
-    if let Ok(meta) = std::fs::metadata(path) {
-        let mode = meta.permissions().mode() & 0o777;
-        if meta.is_file() && mode & 0o077 != 0 {
-            tighten(path).map_err(|e| {
-                std::io::Error::new(
-                    e.kind(),
-                    format!(
-                        "{} already exists with mode {mode:04o} and cannot be restricted to \
-                         0600 ({e}); refusing to write a secret other local users could read",
-                        path.display()
-                    ),
-                )
-            })?;
-        }
-    }
-
+    // Open without O_TRUNC and with O_NOFOLLOW so symlinks are rejected
+    // and any pre-existing file stays intact until its mode is settled
+    // on the open descriptor itself (no path-based TOCTOU gap).
     let mut file = OpenOptions::new()
         .write(true)
         .create(true)
-        .truncate(true)
         .mode(0o600)
+        .custom_flags(libc::O_NOFOLLOW)
         .open(path)?;
+
+    let meta = file.metadata()?;
+    if !meta.is_file() {
+        return Err(std::io::Error::new(
+            std::io::ErrorKind::InvalidInput,
+            format!("{} is not a regular file", path.display()),
+        ));
+    }
+    let mode = meta.permissions().mode() & 0o777;
+    if mode & 0o077 != 0 {
+        tighten(&file).map_err(|e| {
+            std::io::Error::new(
+                e.kind(),
+                format!(
+                    "{} already exists with mode {mode:04o} and cannot be restricted to \
+                     0600 ({e}); refusing to write a secret other local users could read",
+                    path.display()
+                ),
+            )
+        })?;
+    }
+
+    file.set_len(0)?;
     observed(path);
     file.write_all(contents)?;
     file.flush()
 }
 
 /// Create `path` with an explicit mode and fill it with `contents`,
-/// truncating any existing file.
+/// truncating any existing file (refusing symlinks on Unix).
 ///
 /// For the files that are meant to be readable — the RPC certificate is
 /// the only one — where dcrd still names a mode rather than letting the
@@ -156,6 +177,7 @@ pub fn write_with_mode(path: &Path, contents: &[u8], mode: u32) -> std::io::Resu
         .create(true)
         .truncate(true)
         .mode(mode)
+        .custom_flags(libc::O_NOFOLLOW)
         .open(path)?;
     file.write_all(contents)?;
     file.flush()
@@ -167,6 +189,38 @@ pub fn write_with_mode(path: &Path, contents: &[u8], mode: u32) -> std::io::Resu
 #[cfg(not(unix))]
 pub fn write_with_mode(path: &Path, contents: &[u8], _mode: u32) -> std::io::Result<()> {
     std::fs::write(path, contents)
+}
+
+/// Atomically create a new file at `path` with `mode` (`O_EXCL` +
+/// `O_NOFOLLOW` on Unix) and fill it with `contents`, failing with
+/// [`std::io::ErrorKind::AlreadyExists`] if anything already exists at
+/// `path`.
+#[cfg(unix)]
+pub fn create_new_with_mode(path: &Path, contents: &[u8], mode: u32) -> std::io::Result<()> {
+    use std::fs::OpenOptions;
+    use std::io::Write;
+    use std::os::unix::fs::OpenOptionsExt;
+
+    let mut file = OpenOptions::new()
+        .write(true)
+        .create_new(true)
+        .mode(mode)
+        .custom_flags(libc::O_NOFOLLOW)
+        .open(path)?;
+    file.write_all(contents)?;
+    file.flush()
+}
+
+/// Atomically create a new file at `path` and fill it with `contents`,
+/// failing if it already exists.
+#[cfg(not(unix))]
+pub fn create_new_with_mode(path: &Path, contents: &[u8], _mode: u32) -> std::io::Result<()> {
+    use std::fs::OpenOptions;
+    use std::io::Write;
+
+    let mut file = OpenOptions::new().write(true).create_new(true).open(path)?;
+    file.write_all(contents)?;
+    file.flush()
 }
 
 /// Create `path` and any missing parents, with every directory this
@@ -208,13 +262,13 @@ mod tests {
     }
 
     /// The real tightening step, as production passes it.
-    fn real_tighten(path: &Path) -> std::io::Result<()> {
-        std::fs::set_permissions(path, std::fs::Permissions::from_mode(0o600))
+    fn real_tighten(file: &std::fs::File) -> std::io::Result<()> {
+        file.set_permissions(std::fs::Permissions::from_mode(0o600))
     }
 
     /// A tightening step that fails the way `fchmod` fails on a file
     /// owned by another user or on a mount that does not support it.
-    fn failing_tighten(_path: &Path) -> std::io::Result<()> {
+    fn failing_tighten(_file: &std::fs::File) -> std::io::Result<()> {
         Err(std::io::Error::from(std::io::ErrorKind::PermissionDenied))
     }
 
@@ -333,5 +387,26 @@ mod tests {
 
         // Recreating an existing tree is a no-op and must not fail.
         create_dir_all_owner_only(&nested).unwrap();
+    }
+
+    #[test]
+    fn symlink_targets_are_refused() {
+        let dir = tempfile::tempdir().unwrap();
+        let target = dir.path().join("real.key");
+        std::fs::write(&target, b"untouched").unwrap();
+        let link = dir.path().join("link.key");
+        std::os::unix::fs::symlink(&target, &link).unwrap();
+
+        assert!(write_owner_only(&link, b"new").is_err());
+        assert!(write_with_mode(&link, b"new", 0o644).is_err());
+        assert!(create_new_owner_only(&link, b"new").is_err());
+        assert_eq!(std::fs::read(&target).unwrap(), b"untouched");
+
+        let dangling = dir.path().join("dangling.key");
+        let missing = dir.path().join("missing.key");
+        std::os::unix::fs::symlink(&missing, &dangling).unwrap();
+        assert!(write_owner_only(&dangling, b"new").is_err());
+        assert!(create_new_owner_only(&dangling, b"new").is_err());
+        assert!(!missing.exists());
     }
 }

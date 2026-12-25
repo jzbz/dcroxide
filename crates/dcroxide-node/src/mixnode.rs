@@ -325,6 +325,11 @@ impl SyncMixPool for NodeSyncMixPool {
             .have_recent_message(hash)
     }
 
+    fn recent_messages(&mut self, hashes: &[Hash]) -> Vec<bool> {
+        let mut pool = self.pool.lock().expect("mix pool mutex poisoned");
+        hashes.iter().map(|h| pool.have_recent_message(h)).collect()
+    }
+
     fn remove_spent_prs(&mut self, txs: &[MsgTx]) {
         self.pool
             .lock()

@@ -218,19 +218,19 @@ impl InboundRateLimiter {
     fn record_attempt(&mut self, rate_limited: bool, now_unix: i64) {
         const BUCKETS: i64 = 60;
 
-        let idx = usize::try_from(now_unix % BUCKETS).expect("pre-epoch clock");
+        let idx = now_unix.rem_euclid(BUCKETS) as usize;
 
         // Advance the sliding window to the current time; a backwards
         // clock (negative expiry) intentionally only moves the head.
         if self.attempts_start != now_unix {
-            let num_expired = now_unix - self.attempts_start;
+            let num_expired = now_unix.saturating_sub(self.attempts_start);
             if num_expired >= BUCKETS {
                 self.attempts = [0; 60];
                 self.total_attempts = 0;
             } else if num_expired > 0 {
-                let tail = self.attempts_start + 1;
+                let tail = self.attempts_start.wrapping_add(1);
                 for i in 0..num_expired {
-                    let old_idx = usize::try_from((tail + i) % BUCKETS).expect("pre-epoch clock");
+                    let old_idx = tail.wrapping_add(i).rem_euclid(BUCKETS) as usize;
                     self.total_attempts = self
                         .total_attempts
                         .wrapping_sub(u64::from(self.attempts[old_idx]));

@@ -564,18 +564,25 @@ impl NodeStore {
     /// behavior for even counts near genesis (dcrd
     /// `CalcPastMedianTime`).
     pub fn calc_past_median_time(&self, id: NodeId) -> i64 {
-        let mut timestamps = Vec::with_capacity(MEDIAN_TIME_BLOCKS);
+        let mut timestamps = [0i64; MEDIAN_TIME_BLOCKS];
+        let mut len = 0usize;
         let mut iter = Some(id);
-        for _ in 0..MEDIAN_TIME_BLOCKS {
+        #[allow(
+            clippy::arithmetic_side_effects,
+            reason = "len counts at most MEDIAN_TIME_BLOCKS = 11 iterations"
+        )]
+        while len < MEDIAN_TIME_BLOCKS {
             let Some(cur) = iter else {
                 break;
             };
             let node = self.node(cur);
-            timestamps.push(node.timestamp);
+            timestamps[len] = node.timestamp;
+            len += 1;
             iter = node.parent;
         }
-        timestamps.sort_unstable();
-        timestamps[timestamps.len() / 2]
+        let slice = &mut timestamps[..len];
+        slice.sort_unstable();
+        slice[len / 2]
     }
 
     /// Whether node `a` is a better candidate than `b` for best chain

@@ -193,8 +193,9 @@ impl TxMiningView {
         let mut seen_count = 0usize;
         let graph = &self.tx_graph;
         let ancestor_stats = &self.ancestor_stats;
-        graph.for_each_ancestor_pre_order(
+        graph.for_each_ancestor_pre_order_ignoring(
             &base_tx_hash,
+            ignore_tx_hash,
             &mut seen_ancestors,
             &mut |ancestor_tx_desc| {
                 if !can_track_ancestors {
@@ -205,10 +206,6 @@ impl TxMiningView {
                 }
 
                 let ancestor_tx_hash = ancestor_tx_desc.tx_hash;
-                if ancestor_tx_hash == *ignore_tx_hash {
-                    // Skip this ancestor but continue walking others.
-                    return false;
-                }
 
                 // Beyond this count the transaction cannot have stats
                 // cached; note dcrd counts the map before insertion.

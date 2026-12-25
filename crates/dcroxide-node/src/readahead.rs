@@ -223,7 +223,11 @@ impl<'t, T: MsgTransport> InlineSource<'t, T> {
 
 /// Read one message on the calling thread, with the bytes the read took
 /// since `read_total` was last brought up to date.
-fn read_inline<T: MsgTransport>(transport: &mut T, read_total: &mut u64) -> ReadItem {
+fn read_inline<T: MsgTransport>(
+    transport: &mut T,
+    read_total: &mut u64,
+    hash_mix: bool,
+) -> ReadItem {
     let result = transport.read_message();
     let total = transport.total_bytes_read();
     let read_delta = total.wrapping_sub(*read_total);
@@ -232,9 +236,14 @@ fn read_inline<T: MsgTransport>(transport: &mut T, read_total: &mut u64) -> Read
         // Hash a mixing message once, before any lock is taken: dcrd
         // does this in `readMessage` and caches the hash on the message,
         // and the stall detector and the server handler both read this
-        // one.
+        // one.  Skip under `--blocksonly` so multi-MB mix frames are not
+        // re-encoded only to be ignored.
         result: result.map(|msg| {
-            let mix_hash = mix_message_hash(&msg);
+            let mix_hash = if hash_mix {
+                mix_message_hash(&msg)
+            } else {
+                None
+            };
             Received::Message { msg, mix_hash }
         }),
         read_delta,
@@ -243,7 +252,7 @@ fn read_inline<T: MsgTransport>(transport: &mut T, read_total: &mut u64) -> Read
 
 impl<T: MsgTransport> MsgSource for InlineSource<'_, T> {
     fn next(&mut self) -> ReadItem {
-        read_inline(self.transport, &mut self.read_total)
+        read_inline(self.transport, &mut self.read_total, true)
     }
 }
 
@@ -294,6 +303,12 @@ pub(crate) struct Shared {
     /// The values of the chain parameters the reader makes each block's
     /// data sanity checks with, if the server gave any.
     data_sanity: Option<DataSanityParams>,
+    /// Whether incoming `mix*` frames should compute `mix_message_hash`
+    /// (false under `--blocksonly`).
+    hash_mix: bool,
+    /// Optional live predicate checked to detect sync-peer rotation
+    /// immediately without waiting for another block to arrive.
+    ahead_guard: Option<Arc<dyn Fn() -> bool + Send + Sync>>,
 }
 
 /// Number of scoped worker threads decoding and hashing raw `block` frames in
@@ -378,10 +393,21 @@ impl Shared {
     /// block and wants the frames behind it read ahead, with the signature
     /// pre-verifier its blocks are handed to, if any, and the values its
     /// blocks' data sanity checks are made with, if any.
+    #[cfg(test)]
     fn new(
         cancel: Cancel,
         preverify: Option<Arc<Preverifier>>,
         data_sanity: Option<DataSanityParams>,
+    ) -> Shared {
+        Self::with_options(cancel, preverify, data_sanity, true, None)
+    }
+
+    fn with_options(
+        cancel: Cancel,
+        preverify: Option<Arc<Preverifier>>,
+        data_sanity: Option<DataSanityParams>,
+        hash_mix: bool,
+        ahead_guard: Option<Arc<dyn Fn() -> bool + Send + Sync>>,
     ) -> Shared {
         Shared {
             state: Mutex::new(State {
@@ -404,7 +430,25 @@ impl Shared {
             cancel,
             preverify,
             data_sanity,
+            hash_mix,
+            ahead_guard,
         }
+    }
+
+    /// Whether the connection has been cancelled or the handler has
+    /// already departed, so worker threads can drop queued work promptly
+    /// instead of stalling peer teardown.
+    fn is_cancelled_or_gone(&self) -> bool {
+        self.cancel.is_cancelled() || self.lock().handler_gone
+    }
+
+    /// Refresh `state.ahead` against `ahead_guard` so a rotated sync
+    /// peer stops reading ahead and pre-verifying immediately.
+    fn refresh_ahead(&self, state: &mut State) -> bool {
+        if state.ahead && self.ahead_guard.as_ref().is_some_and(|guard| !guard()) {
+            state.ahead = false;
+        }
+        state.ahead
     }
 
     /// Lock the state.  Every critical section here leaves the state
@@ -433,12 +477,13 @@ impl Shared {
             if state.handler_gone || state.failed_seq.is_some() {
                 return None;
             }
-            let early = state.ahead && after_block;
+            let ahead = self.refresh_ahead(&mut state);
+            let early = ahead && after_block;
             if early && state.queue.len() < READ_AHEAD_MAX_ITEMS {
                 return Some(true);
             }
             if state.waiting_since.is_some() && state.queue.is_empty() {
-                return Some(state.ahead);
+                return Some(ahead);
             }
             state.reader_parked = true;
             // Parked with reading ahead allowed means the queue is full:
@@ -462,7 +507,10 @@ impl Shared {
     /// reading ahead is wanted, and lets go of it before the pool's.
     fn preverify(&self, block: &HashedBlock) -> Option<Ticket> {
         let preverify = self.preverify.as_ref()?;
-        let ahead = self.lock().ahead;
+        let ahead = {
+            let mut state = self.lock();
+            self.refresh_ahead(&mut state)
+        };
         if !ahead {
             return None;
         }
@@ -985,13 +1033,22 @@ struct RawBlockJob {
     raw: RawBlockFrame,
 }
 
-/// Decode, checksum, hash, and lay out one [`RawBlockJob`].
+/// Decode, checksum, hash, and lay out one [`RawBlockJob`].  Checks
+/// cancellation / handler teardown before each heavy stage so peer
+/// disconnect does not stall across up to `READ_AHEAD_MAX_ITEMS` queued
+/// raw blocks.
 fn run_raw_block_job(job: RawBlockJob, shared: &Shared, stats: &Stats) {
+    if shared.is_cancelled_or_gone() {
+        return;
+    }
     let outcome = match job.raw.decode() {
         Ok((block, frame, decode_nanos)) => {
             stats
                 .decode_nanos
                 .fetch_add(decode_nanos, Ordering::Relaxed);
+            if shared.is_cancelled_or_gone() {
+                return;
+            }
             Ok(hash_decoded_block(
                 block,
                 Some(frame),
@@ -1002,18 +1059,33 @@ fn run_raw_block_job(job: RawBlockJob, shared: &Shared, stats: &Stats) {
         }
         Err(e) => Err(e),
     };
+    if shared.is_cancelled_or_gone() {
+        return;
+    }
     shared.complete_pending(job.seq, outcome, job.read_delta);
 }
 
 fn reader_loop<R: FrameReader>(mut reader: R, shared: &Shared, stats: &Stats) {
     let _exit = ReaderExit(shared);
     std::thread::scope(|scope| {
-        let mut work_tx: Option<mpsc::SyncSender<RawBlockJob>> = None;
+        let mut workers: Option<(
+            mpsc::SyncSender<RawBlockJob>,
+            Vec<std::thread::ScopedJoinHandle<'_, ()>>,
+        )> = None;
 
         let mut read_total = reader.total_bytes_read();
         // The reader starts right behind a block the handler has handled.
         let mut after_block = true;
         while let Some(ahead_now) = shared.may_read(after_block) {
+            if !ahead_now && let Some((tx, handles)) = workers.take() {
+                // Read-ahead turned off (post-IBD or sync-peer rotation):
+                // close the channel and retire the scoped hash workers so
+                // idle connections do not retain 3 extra threads.
+                drop(tx);
+                for handle in handles {
+                    let _ = handle.join();
+                }
+            }
             let result = reader.read_frame(&|| shared.waiting_since(), ahead_now);
             let total = reader.total_bytes_read();
             let read_delta = total.wrapping_sub(read_total);
@@ -1041,16 +1113,21 @@ fn reader_loop<R: FrameReader>(mut reader: R, shared: &Shared, stats: &Stats) {
                     };
                     // Lazily spawn the scoped worker pool on the first deferred
                     // raw block frame so scripted unit tests and idle peers
-                    // spawn zero extra threads.
-                    let tx = work_tx.get_or_insert_with(|| {
+                    // spawn zero extra threads.  Only retain the sender when at
+                    // least one worker actually spawned.
+                    if workers.is_none() {
                         let (tx, rx) = mpsc::sync_channel::<RawBlockJob>(READ_AHEAD_MAX_ITEMS);
                         let rx = Arc::new(Mutex::new(rx));
+                        let mut handles = Vec::with_capacity(BLOCK_HASH_WORKERS);
                         for idx in 0..BLOCK_HASH_WORKERS {
                             let rx = Arc::clone(&rx);
-                            let _ = std::thread::Builder::new()
+                            match std::thread::Builder::new()
                                 .name(format!("peer-hasher-{idx}"))
                                 .spawn_scoped(scope, move || {
                                     loop {
+                                        if shared.is_cancelled_or_gone() {
+                                            break;
+                                        }
                                         let next_job = {
                                             let guard = rx
                                                 .lock()
@@ -1058,16 +1135,38 @@ fn reader_loop<R: FrameReader>(mut reader: R, shared: &Shared, stats: &Stats) {
                                             guard.recv()
                                         };
                                         match next_job {
-                                            Ok(job) => run_raw_block_job(job, shared, stats),
+                                            Ok(job) => {
+                                                if shared.is_cancelled_or_gone() {
+                                                    break;
+                                                }
+                                                run_raw_block_job(job, shared, stats);
+                                            }
                                             Err(_) => break,
                                         }
                                     }
-                                });
+                                }) {
+                                Ok(handle) => handles.push(handle),
+                                Err(e) => {
+                                    crate::logging::warn(
+                                        "PEER",
+                                        &format!("Unable to start peer-hasher-{idx}: {e}"),
+                                    );
+                                }
+                            }
                         }
-                        tx
-                    });
-                    if let Err(mpsc::SendError(job)) = tx.send(job) {
-                        // Fallback if every worker spawn was refused by OS limits.
+                        if !handles.is_empty() {
+                            workers = Some((tx, handles));
+                        }
+                    }
+                    if let Some((tx, _)) = &workers {
+                        if let Err(mpsc::SendError(job)) = tx.send(job) {
+                            // Workers exited early (e.g. teardown/cancel).
+                            if !shared.is_cancelled_or_gone() {
+                                run_raw_block_job(job, shared, stats);
+                            }
+                        }
+                    } else {
+                        // Fallback when every worker spawn was refused by OS limits.
                         run_raw_block_job(job, shared, stats);
                     }
                     after_block = true;
@@ -1086,7 +1185,11 @@ fn reader_loop<R: FrameReader>(mut reader: R, shared: &Shared, stats: &Stats) {
                             Received::Block(hashed)
                         }
                         msg => {
-                            let mix_hash = mix_message_hash(&msg);
+                            let mix_hash = if shared.hash_mix {
+                                mix_message_hash(&msg)
+                            } else {
+                                None
+                            };
                             Received::Message { msg, mix_hash }
                         }
                     };
@@ -1102,7 +1205,12 @@ fn reader_loop<R: FrameReader>(mut reader: R, shared: &Shared, stats: &Stats) {
                 }
             }
         }
-        drop(work_tx);
+        if let Some((tx, handles)) = workers.take() {
+            drop(tx);
+            for handle in handles {
+                let _ = handle.join();
+            }
+        }
     });
 }
 
@@ -1123,6 +1231,12 @@ pub(crate) struct ReadAheadSource {
     /// The values of the chain parameters a reader thread makes each
     /// block's data sanity checks with, if the server gave any.
     data_sanity: Option<DataSanityParams>,
+    /// Whether incoming `mix*` frames should compute `mix_message_hash`
+    /// (false under `--blocksonly`).
+    hash_mix: bool,
+    /// Optional live predicate checked by the reader thread to notice
+    /// sync-peer rotation immediately.
+    ahead_guard: Option<Arc<dyn Fn() -> bool + Send + Sync>>,
 }
 
 /// Who reads the connection.
@@ -1162,7 +1276,22 @@ impl ReadAheadSource {
             label,
             gave_up: false,
             data_sanity,
+            hash_mix: true,
+            ahead_guard: None,
         }
+    }
+
+    /// Control whether incoming `mix*` messages compute
+    /// `mix_message_hash` (set to `false` under `--blocksonly`).
+    pub(crate) fn set_hash_mix(&mut self, hash_mix: bool) {
+        self.hash_mix = hash_mix;
+    }
+
+    /// Install a live predicate that reports whether this connection is
+    /// still allowed to read ahead (cleared immediately when the sync
+    /// manager rotates `sync_peer` away from this peer).
+    pub(crate) fn set_ahead_guard(&mut self, guard: Option<Arc<dyn Fn() -> bool + Send + Sync>>) {
+        self.ahead_guard = guard;
     }
 
     /// Hand the transport to a new reader thread, or keep reading it on
@@ -1189,10 +1318,12 @@ impl ReadAheadSource {
                 return Mode::Inline(transport);
             }
         };
-        let shared = Arc::new(Shared::new(
+        let shared = Arc::new(Shared::with_options(
             self.cancel.clone(),
             crate::preverify::installed().cloned(),
             self.data_sanity,
+            self.hash_mix,
+            self.ahead_guard.clone(),
         ));
         let (hand_over, handed) = mpsc::sync_channel::<WireTransport<Teardown>>(1);
         let reader_shared = Arc::clone(&shared);
@@ -1316,7 +1447,7 @@ impl Drop for ReadAheadSource {
 impl MsgSource for ReadAheadSource {
     fn next(&mut self) -> ReadItem {
         match &mut self.mode {
-            Mode::Inline(transport) => read_inline(transport, &mut self.read_total),
+            Mode::Inline(transport) => read_inline(transport, &mut self.read_total, self.hash_mix),
             Mode::Ahead { shared, .. } => shared.next(),
             Mode::Finished => ReadItem::torn_down(),
         }

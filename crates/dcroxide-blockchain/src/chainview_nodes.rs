@@ -400,6 +400,13 @@ impl crate::stakever::VersionChainView for NodeBranchView<'_> {
         Some(num_found >= num_required)
     }
 
+    fn past_median_time(&self, height: i64) -> Option<i64> {
+        Some(match self.node_id(height) {
+            Some(id) => self.store.calc_past_median_time(id),
+            None => 0,
+        })
+    }
+
     fn cache_hash(&self, height: i64) -> Option<[u8; 32]> {
         Some(self.store.node(self.node_id(height)?).hash.0)
     }

@@ -441,7 +441,8 @@ fn a_disconnect_the_utxo_set_never_saw_is_detached_on_reopen() {
     db.view(|tx| {
         recorded = dcroxide_blockchain::chaindb::db_fetch_utxo_set_state(tx).expect("state");
         let journal =
-            dcroxide_blockchain::chaindb::db_fetch_spend_journal_entry(tx, &tip_hash, tip_height);
+            dcroxide_blockchain::chaindb::db_fetch_spend_journal_entry(tx, &tip_hash, tip_height)
+                .expect("read");
         assert!(
             journal.is_some_and(|row| !row.is_empty()),
             "the tip's journal row"

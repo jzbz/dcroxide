@@ -267,12 +267,35 @@ pub struct SyncPeers {
     /// The periodic sync progress logger the manager's accumulation
     /// actions feed (dcrd's `progressLogger` on the sync manager).
     progress: Arc<Mutex<crate::progresslog::ProgressLogger>>,
+    /// The peer id currently authorized for IBD read-ahead (`0` when no
+    /// sync peer is active or initial chain sync is complete).  Read
+    /// lock-free by read-ahead workers so sync-peer rotation immediately
+    /// disables stale read-ahead on the prior sync peer.
+    active_read_ahead_peer: Arc<std::sync::atomic::AtomicI32>,
 }
 
 impl SyncPeers {
     /// An empty registry.
     pub fn new() -> SyncPeers {
         SyncPeers::default()
+    }
+
+    /// Snapshot the current read-ahead sync peer id from `manager`.
+    pub(crate) fn update_sync_peer(&self, manager: &NodeSyncManager) {
+        let active = if manager.initial_chain_sync_done() {
+            0
+        } else {
+            manager.sync_peer_id()
+        };
+        self.active_read_ahead_peer
+            .store(active, std::sync::atomic::Ordering::Relaxed);
+    }
+
+    /// Live predicate reporting whether `peer_id` is still the active
+    /// IBD read-ahead sync peer.
+    pub(crate) fn read_ahead_guard(&self, peer_id: i32) -> Arc<dyn Fn() -> bool + Send + Sync> {
+        let active = Arc::clone(&self.active_read_ahead_peer);
+        Arc::new(move || active.load(std::sync::atomic::Ordering::Relaxed) == peer_id)
     }
 
     /// Whether no peer is registered.
@@ -961,6 +984,7 @@ impl SyncPeers {
             for (peer, message) in &refused {
                 pending.extend(manager.on_request_not_sent(*peer, message, &refused_by));
             }
+            self.update_sync_peer(&manager);
             stall_epoch = manager.header_sync_stall_epoch();
         }
     }
@@ -985,96 +1009,171 @@ impl SyncPeers {
         actions: Vec<Action>,
         stall_epoch: u64,
     ) -> Vec<(i32, Message)> {
+        enum PostAction {
+            ReportFull {
+                outbound: OutboundQueue,
+                command: &'static str,
+                remote_addr: Option<String>,
+            },
+            MarkKnownInventory {
+                relay: Arc<Mutex<RelayPeerState>>,
+                invs: Vec<InvVect>,
+            },
+            Other(Action),
+        }
+
         let mut refused = Vec::new();
-        let mut registry = self.inner.lock().expect("sync peers mutex poisoned");
-        for action in actions {
-            match action {
-                Action::QueueMessage { peer, message } => {
-                    if let Some(handles) = registry.get(&peer) {
-                        let command = message.command();
-                        // The queue hands a refused message back, so a
-                        // request is never copied in case it is refused;
-                        // a transaction getdata carries up to 50,000
-                        // items, about 1.8 MB.
-                        match handles.outbound.queue_message_or_return(message) {
-                            Ok(()) => {}
-                            // The output loop already stopped, so the
-                            // connection is tearing down and the sync
-                            // manager will be told through the ordinary
-                            // disconnect path.
-                            Err((crate::peerloop::QueueError::Closed, _)) => {}
-                            Err((crate::peerloop::QueueError::Full, message)) => {
-                                // Do NOT disconnect here.  dcrd does, but
-                                // only once 40 MiB is queued for the peer
-                                // (`maxQueuedOutputBytes`, `queueOutMsg`);
-                                // this queue refuses at 4 MiB or 128
-                                // messages, far below that, and the
-                                // *Per-peer outbound queue* row of
-                                // PARITY.md keeps the drop deliberately.
-                                // Severing the connection at this depth
-                                // punishes an honest peer for transient
-                                // congestion — post-sync, relay queues inv
-                                // messages for every peer on each trickle
-                                // and one per block announcement, so a
-                                // peer on a slow link can accumulate the
-                                // whole queue while we are pushing it a
-                                // block it asked for, and the next
-                                // sync request would kill it.  A peer
-                                // whose socket never drains is torn down
-                                // by the output loop's per-message write
-                                // deadline.
-                                //
-                                // The refused request was never written,
-                                // so it arms no stall deadline and the
-                                // peer can never answer it.  It goes
-                                // back to the manager, which re-requests
-                                // the data from another holder or forgets
-                                // the request so the next announcement or
-                                // fetch asks again.
-                                //
-                                // The queue's own warning is latched to one
-                                // line per congestion episode; this one is
-                                // per request, so it stays at debug, or a
-                                // peer holding its queue full would turn
-                                // every inv it sends into a warning.  dcrd
-                                // queues the request and logs nothing.
-                                handles.outbound.report_full(command);
-                                crate::logging::debug(
-                                    "SYNC",
-                                    &format!(
-                                        "Outbound queue for peer {} is full -- dropping the \
-                                         {command} request",
-                                        handles.remote_addr.as_deref().unwrap_or("unknown")
-                                    ),
-                                );
-                                if matches!(
-                                    *message,
-                                    Message::GetData(_)
-                                        | Message::GetHeaders(_)
-                                        | Message::GetInitState(_)
-                                        | Message::GetMiningState
-                                ) {
-                                    refused.push((peer, *message));
+        let mut post_actions = Vec::new();
+        let needs_registry = actions.iter().any(|a| {
+            matches!(
+                a,
+                Action::QueueMessage { .. }
+                    | Action::Disconnect { .. }
+                    | Action::MarkKnownInventory { .. }
+                    | Action::UpdateLastBlockHeight { .. }
+            )
+        });
+
+        if needs_registry {
+            let mut registry = self.inner.lock().expect("sync peers mutex poisoned");
+            for action in actions {
+                match action {
+                    Action::QueueMessage { peer, message } => {
+                        if let Some(handles) = registry.get(&peer) {
+                            let command = message.command();
+                            // The queue hands a refused message back, so a
+                            // request is never copied in case it is refused;
+                            // a transaction getdata carries up to 50,000
+                            // items, about 1.8 MB.
+                            match handles.outbound.queue_message_or_return(message) {
+                                Ok(()) => {}
+                                // The output loop already stopped, so the
+                                // connection is tearing down and the sync
+                                // manager will be told through the ordinary
+                                // disconnect path.
+                                Err((crate::peerloop::QueueError::Closed, _)) => {}
+                                Err((crate::peerloop::QueueError::Full, message)) => {
+                                    // Do NOT disconnect here.  dcrd does, but
+                                    // only once 40 MiB is queued for the peer
+                                    // (`maxQueuedOutputBytes`, `queueOutMsg`);
+                                    // this queue refuses at 4 MiB or 128
+                                    // messages, far below that, and the
+                                    // *Per-peer outbound queue* row of
+                                    // PARITY.md keeps the drop deliberately.
+                                    // Severing the connection at this depth
+                                    // punishes an honest peer for transient
+                                    // congestion — post-sync, relay queues inv
+                                    // messages for every peer on each trickle
+                                    // and one per block announcement, so a
+                                    // peer on a slow link can accumulate the
+                                    // whole queue while we are pushing it a
+                                    // block it asked for, and the next
+                                    // sync request would kill it.  A peer
+                                    // whose socket never drains is torn down
+                                    // by the output loop's per-message write
+                                    // deadline.
+                                    //
+                                    // The refused request was never written,
+                                    // so it arms no stall deadline and the
+                                    // peer can never answer it.  It goes
+                                    // back to the manager, which re-requests
+                                    // the data from another holder or forgets
+                                    // the request so the next announcement or
+                                    // fetch asks again.
+                                    //
+                                    // The queue's own warning is latched to one
+                                    // line per congestion episode; this one is
+                                    // per request, so it stays at debug, or a
+                                    // peer holding its queue full would turn
+                                    // every inv it sends into a warning.  dcrd
+                                    // queues the request and logs nothing.
+                                    post_actions.push(PostAction::ReportFull {
+                                        outbound: handles.outbound.clone(),
+                                        command,
+                                        remote_addr: handles.remote_addr.clone(),
+                                    });
+                                    if matches!(
+                                        *message,
+                                        Message::GetData(_)
+                                            | Message::GetHeaders(_)
+                                            | Message::GetInitState(_)
+                                            | Message::GetMiningState
+                                    ) {
+                                        refused.push((peer, *message));
+                                    }
                                 }
                             }
                         }
                     }
+                    Action::Disconnect { peer } => {
+                        if let Some(SyncPeerHandles {
+                            socket: Some(socket),
+                            ..
+                        }) = registry.get(&peer)
+                        {
+                            socket.disconnect();
+                        }
+                    }
+                    Action::MarkKnownInventory { peer, invs } => {
+                        // Clone the per-peer relay Arc under the registry lock
+                        // and update it after releasing `self.inner` so relay
+                        // locking never nests under the global peer registry.
+                        if let Some(handles) = registry.get(&peer) {
+                            post_actions.push(PostAction::MarkKnownInventory {
+                                relay: Arc::clone(&handles.relay),
+                                invs,
+                            });
+                        }
+                    }
+                    Action::UpdateLastBlockHeight { peer, height } => {
+                        // The registry lock is already held and the peer
+                        // lock must not be taken under it (see
+                        // `SyncPeerHandles::last_block`); dcrd's
+                        // `UpdateLastBlockHeight` ignores anything lower.
+                        if let Some(handles) = registry.get_mut(&peer) {
+                            handles.last_block =
+                                Some(handles.last_block.map_or(height, |h| h.max(height)));
+                        }
+                    }
+                    other => post_actions.push(PostAction::Other(other)),
                 }
-                Action::Disconnect { peer } => {
-                    if let Some(SyncPeerHandles {
-                        socket: Some(socket),
-                        ..
-                    }) = registry.get(&peer)
-                    {
-                        socket.disconnect();
+            }
+        } else {
+            post_actions.extend(actions.into_iter().map(PostAction::Other));
+        }
+
+        // Run logging, progress accounting, per-peer relay updates, and
+        // stall-timer commands with `self.inner` released so I/O and inner
+        // mutexes never block concurrent P2P relay or RPC peer snapshots.
+        for post in post_actions {
+            match post {
+                PostAction::ReportFull {
+                    outbound,
+                    command,
+                    remote_addr,
+                } => {
+                    outbound.report_full(command);
+                    crate::logging::debug(
+                        "SYNC",
+                        &format!(
+                            "Outbound queue for peer {} is full -- dropping the \
+                             {command} request",
+                            remote_addr.as_deref().unwrap_or("unknown")
+                        ),
+                    );
+                }
+                PostAction::MarkKnownInventory { relay, invs } => {
+                    let mut relay = relay.lock().expect("relay state poisoned");
+                    for inv in invs {
+                        relay.known_inventory.put(inv);
                     }
                 }
-                Action::Log { level, message } => match level {
+                PostAction::Other(Action::Log { level, message }) => match level {
                     SyncLogLevel::Info => crate::logging::info("SYNC", &message),
                     SyncLogLevel::Warn => crate::logging::warn("SYNC", &message),
                     SyncLogLevel::Error => crate::logging::error("SYNC", &message),
                 },
-                Action::LogBlockProgress {
+                PostAction::Other(Action::LogBlockProgress {
                     num_txs,
                     num_tickets,
                     num_votes,
@@ -1082,7 +1181,7 @@ impl SyncPeers {
                     height,
                     force,
                     verify_progress,
-                } => {
+                }) => {
                     let line = self
                         .progress
                         .lock()
@@ -1101,11 +1200,11 @@ impl SyncPeers {
                         crate::logging::info("SYNC", &line);
                     }
                 }
-                Action::LogHeaderProgress {
+                PostAction::Other(Action::LogHeaderProgress {
                     count,
                     force,
                     progress,
-                } => {
+                }) => {
                     let line = self
                         .progress
                         .lock()
@@ -1115,38 +1214,25 @@ impl SyncPeers {
                         crate::logging::info("SYNC", &line);
                     }
                 }
-                Action::ResetProgressLogTime => {
+                PostAction::Other(Action::ResetProgressLogTime) => {
                     self.progress
                         .lock()
                         .expect("progress logger poisoned")
                         .set_last_log_time(std::time::Instant::now());
                 }
-                Action::MarkKnownInventory { peer, invs } => {
-                    // The registry lock is already held; feed the
-                    // relay state directly (the daemon half of dcrd's
-                    // `peer.AddKnownInventory` in the headers loop).
-                    if let Some(handles) = registry.get(&peer) {
-                        let mut relay = handles.relay.lock().expect("relay state poisoned");
-                        for inv in invs {
-                            relay.known_inventory.put(inv);
-                        }
-                    }
-                }
-                Action::ResetHeaderSyncStallTimeout => {
+                PostAction::Other(Action::ResetHeaderSyncStallTimeout) => {
                     self.send_stall(StallCommand::Reset(stall_epoch))
                 }
-                Action::StopHeaderSyncStallTimeout => {
+                PostAction::Other(Action::StopHeaderSyncStallTimeout) => {
                     self.send_stall(StallCommand::Stop(stall_epoch))
                 }
-                Action::UpdateLastBlockHeight { peer, height } => {
-                    // The registry lock is already held and the peer
-                    // lock must not be taken under it (see
-                    // `SyncPeerHandles::last_block`); dcrd's
-                    // `UpdateLastBlockHeight` ignores anything lower.
-                    if let Some(handles) = registry.get_mut(&peer) {
-                        handles.last_block =
-                            Some(handles.last_block.map_or(height, |h| h.max(height)));
-                    }
+                PostAction::Other(
+                    Action::QueueMessage { .. }
+                    | Action::Disconnect { .. }
+                    | Action::MarkKnownInventory { .. }
+                    | Action::UpdateLastBlockHeight { .. },
+                ) => {
+                    unreachable!("registry actions handled above");
                 }
             }
         }
@@ -2672,6 +2758,7 @@ impl ServerPeerHandler {
                 pver,
                 last_block,
             ));
+            self.ctx.sync_peers.update_sync_peer(&manager);
             (actions, manager.header_sync_stall_epoch())
         };
         self.ctx
@@ -2703,6 +2790,7 @@ impl ServerPeerHandler {
         let (actions, stall_epoch) = {
             let mut manager = self.ctx.sync_manager.lock().expect("sync manager poisoned");
             let actions = manager.on_peer_disconnected(id);
+            self.ctx.sync_peers.update_sync_peer(&manager);
             (actions, manager.header_sync_stall_epoch())
         };
         self.ctx.sync_peers.deregister(id);
@@ -2776,6 +2864,7 @@ impl ServerPeerHandler {
         let (actions, stall_epoch) = {
             let mut manager = self.ctx.sync_manager.lock().expect("sync manager poisoned");
             let actions = intake(&mut manager, id);
+            self.ctx.sync_peers.update_sync_peer(&manager);
             (actions, manager.header_sync_stall_epoch())
         };
         self.ctx
@@ -2851,6 +2940,18 @@ impl ServerPeerHandler {
     /// connection is read as dcrd reads every connection.
     pub fn read_ahead_wanted(&self) -> bool {
         self.read_ahead_wanted
+    }
+
+    /// Whether mixing messages are accepted by this node (`!blocks_only`).
+    pub fn accepts_mix_messages(&self) -> bool {
+        !self.ctx.blocks_only
+    }
+
+    /// Live predicate reporting whether this peer is still the active
+    /// IBD read-ahead sync peer.
+    pub fn read_ahead_guard(&self) -> Option<Arc<dyn Fn() -> bool + Send + Sync>> {
+        self.sync_peer_id
+            .map(|id| self.ctx.sync_peers.read_ahead_guard(id))
     }
 
     /// The values of the chain parameters the connection's reader thread

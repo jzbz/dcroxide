@@ -246,23 +246,48 @@ pub fn db_fetch_database_info(tx: &Transaction) -> Result<Option<DatabaseInfo>, 
     let Some(bucket) = meta.bucket(BCDB_INFO_BUCKET_NAME) else {
         return Ok(None);
     };
-    let u32_of = |v: Option<Vec<u8>>| -> u32 {
-        v.filter(|b| b.len() == 4)
-            .map(|b| u32::from_le_bytes([b[0], b[1], b[2], b[3]]))
-            .unwrap_or(0)
+    let u32_of = |name: &str, v: Option<Vec<u8>>| -> Result<u32, ChainDbError> {
+        match v {
+            None => Ok(0),
+            Some(b) => {
+                let arr: [u8; 4] = b.as_slice().try_into().map_err(|_| {
+                    ChainDbError::Corrupt(format!(
+                        "corrupt database info {name}: expected 4 bytes, got {}",
+                        b.len()
+                    ))
+                })?;
+                Ok(u32::from_le_bytes(arr))
+            }
+        }
     };
-    let Some(version) = bucket.get(BCDB_INFO_VERSION_KEY_NAME) else {
+    let Some(version) = bucket.try_get(BCDB_INFO_VERSION_KEY_NAME)? else {
         return Ok(None);
     };
-    let version = u32_of(Some(version));
-    let comp_ver = u32_of(bucket.get(BCDB_INFO_COMPRESSION_VER_KEY_NAME));
-    let bidx_ver = u32_of(bucket.get(BCDB_INFO_BLOCK_INDEX_VER_KEY_NAME));
-    let stxo_ver = u32_of(bucket.get(BCDB_INFO_SPEND_JOURNAL_VER_KEY_NAME));
-    let created_unix = bucket
-        .get(BCDB_INFO_CREATED_KEY_NAME)
-        .filter(|b| b.len() == 8)
-        .map(|b| u64::from_le_bytes([b[0], b[1], b[2], b[3], b[4], b[5], b[6], b[7]]))
-        .unwrap_or(0);
+    let version = u32_of("version", Some(version))?;
+    let comp_ver = u32_of(
+        "compression version",
+        bucket.try_get(BCDB_INFO_COMPRESSION_VER_KEY_NAME)?,
+    )?;
+    let bidx_ver = u32_of(
+        "block index version",
+        bucket.try_get(BCDB_INFO_BLOCK_INDEX_VER_KEY_NAME)?,
+    )?;
+    let stxo_ver = u32_of(
+        "spend journal version",
+        bucket.try_get(BCDB_INFO_SPEND_JOURNAL_VER_KEY_NAME)?,
+    )?;
+    let created_unix = match bucket.try_get(BCDB_INFO_CREATED_KEY_NAME)? {
+        None => 0,
+        Some(b) => {
+            let arr: [u8; 8] = b.as_slice().try_into().map_err(|_| {
+                ChainDbError::Corrupt(format!(
+                    "corrupt database info created timestamp: expected 8 bytes, got {}",
+                    b.len()
+                ))
+            })?;
+            u64::from_le_bytes(arr)
+        }
+    };
     Ok(Some(DatabaseInfo {
         version,
         comp_ver,
@@ -280,13 +305,21 @@ pub fn db_put_deployment_ver(tx: &Transaction, version: u32) -> Result<(), Chain
 }
 
 /// Fetch the deployment version, zero when unset (dcrd
-/// `dbFetchDeploymentVer`).
-pub fn db_fetch_deployment_ver(tx: &Transaction) -> u32 {
-    tx.metadata()
-        .get(DEPLOYMENT_VER_KEY_NAME)
-        .filter(|b| b.len() == 4)
-        .map(|b| u32::from_le_bytes([b[0], b[1], b[2], b[3]]))
-        .unwrap_or(0)
+/// `dbFetchDeploymentVer`), propagating store read errors and rejecting
+/// malformed lengths instead of silently coercing them to 0.
+pub fn db_fetch_deployment_ver(tx: &Transaction) -> Result<u32, ChainDbError> {
+    match tx.metadata().try_get(DEPLOYMENT_VER_KEY_NAME)? {
+        None => Ok(0),
+        Some(b) => {
+            let arr: [u8; 4] = b.as_slice().try_into().map_err(|_| {
+                ChainDbError::Corrupt(format!(
+                    "corrupt deployment version: expected 4 bytes, got {}",
+                    b.len()
+                ))
+            })?;
+            Ok(u32::from_le_bytes(arr))
+        }
+    }
 }
 
 /// Store the best chain state row (dcrd `dbPutBestState`).
@@ -314,7 +347,7 @@ pub fn db_put_best_state(
 pub fn db_fetch_best_state(tx: &Transaction) -> Result<BestChainState, ChainDbError> {
     let v = tx
         .metadata()
-        .get(CHAIN_STATE_KEY_NAME)
+        .try_get(CHAIN_STATE_KEY_NAME)?
         .ok_or_else(|| ChainDbError::Corrupt("missing chain state".into()))?;
     Ok(deserialize_best_chain_state(&v)?)
 }
@@ -410,18 +443,21 @@ pub fn db_put_spend_journal_entry(
     Ok(bucket.put(&block_row_key(block_hash, block_height), serialized)?)
 }
 
-/// Fetch the serialized spend journal entry for a block, `None` when
+/// Fetch the serialized spend journal entry for a block, `Ok(None)` when
 /// absent (the row read of dcrd `dbFetchSpendJournalEntry`, which
 /// decodes it against the block's spending inputs; the chain does that
-/// in `Chain::fetch_spend_journal`).
+/// in `Chain::fetch_spend_journal`), propagating store read errors
+/// instead of returning `None` (which would panic on block disconnect).
 pub fn db_fetch_spend_journal_entry(
     tx: &Transaction,
     block_hash: &Hash,
     block_height: u32,
-) -> Option<Vec<u8>> {
-    tx.metadata()
-        .bucket(SPEND_JOURNAL_BUCKET_NAME)?
-        .get(&block_row_key(block_hash, block_height))
+) -> Result<Option<Vec<u8>>, ChainDbError> {
+    let meta = tx.metadata();
+    let Some(bucket) = meta.bucket(SPEND_JOURNAL_BUCKET_NAME) else {
+        return Ok(None);
+    };
+    Ok(bucket.try_get(&block_row_key(block_hash, block_height))?)
 }
 
 /// Remove the spend journal entry for a block (dcrd
@@ -485,7 +521,7 @@ pub fn db_fetch_raw_gcs_filter(
     let bucket = meta
         .bucket(GCS_FILTER_BUCKET_NAME)
         .ok_or_else(|| ChainDbError::Corrupt("missing gcs filter bucket".into()))?;
-    Ok(bucket.get(&block_row_key(block_hash, block_height)))
+    Ok(bucket.try_get(&block_row_key(block_hash, block_height))?)
 }
 
 /// Store the header commitment leaves for a block; nothing is
@@ -520,7 +556,7 @@ pub fn db_fetch_header_commitments(
     let bucket = meta
         .bucket(HEADER_CMTS_BUCKET_NAME)
         .ok_or_else(|| ChainDbError::Corrupt("missing header commitments bucket".into()))?;
-    match bucket.get(&block_row_key(block_hash, block_height)) {
+    match bucket.try_get(&block_row_key(block_hash, block_height))? {
         None => Ok(Vec::new()),
         Some(v) => Ok(deserialize_header_commitments(&v)?),
     }

@@ -165,8 +165,9 @@ pub(crate) fn is_canonical_push(opcode: u8, data: &[u8]) -> bool {
 ///
 /// Only valid for version 0 scripts.
 pub(crate) fn remove_opcode_by_data<'s>(script: &'s [u8], data_to_remove: &[u8]) -> Cow<'s, [u8]> {
-    // Avoid work when possible.
-    if script.is_empty() || data_to_remove.is_empty() {
+    // Avoid work when possible: a canonical push of data containing
+    // `data_to_remove` needs at least one opcode byte before the payload.
+    if script.is_empty() || data_to_remove.is_empty() || script.len() <= data_to_remove.len() {
         return Cow::Borrowed(script);
     }
 

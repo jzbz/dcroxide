@@ -889,6 +889,7 @@ impl CertFacts {
     /// so `Some` does not promise Go parses the certificate.
     /// The four policy extensions are among those read, with Go's rules,
     /// though only [`CertFacts::parse_all`] keeps what they say.
+    #[cfg(test)]
     fn parse(der: &[u8]) -> Option<CertFacts> {
         Self::parse_all(der).map(|(facts, _, _)| facts)
     }
@@ -1659,8 +1660,13 @@ fn go_check_signature_from(
             SignatureCheck::Passed
         }
         // ring's RSA key sizes, which the provider keeps, are narrower than
-        // Go's, and its key parse stricter.
-        Some(_) if rsa => SignatureCheck::Unverifiable,
+        // Go's, and its key parse stricter.  Only treat a failed RSA
+        // signature as unverifiable when the key itself falls outside the
+        // provider's strict DER / 2041..=8192-bit / odd e >= 3 bounds; a
+        // well-formed in-bounds RSA key that failed verify_signature is a
+        // definite cryptographic failure and must not force a second
+        // 100-check webpki pass.
+        Some(_) if rsa && !rsa_key_within_provider_bounds(key) => SignatureCheck::Unverifiable,
         Some(_) => SignatureCheck::Failed,
         // Go refuses an ML-DSA signature algorithm with parameters, or of
         // another set than the key's, as the provider does.
@@ -1695,6 +1701,86 @@ fn go_rsa_exponent_fits(key: &[u8]) -> bool {
             .iter()
             .fold(0u64, |value, &b| (value << 8) | u64::from(b))
             <= 0x7fff_ffff
+}
+
+/// Whether `key` is a strict DER `RSAPublicKey` within the bounds
+/// `dcroxide-tlscrypto`'s RSA verifier accepts (`RING_LIMITS`: minimal
+/// short/1-2-byte lengths, no trailing bytes, odd positive modulus of at
+/// least 256 bytes and at most 8192 bits, odd exponent in `3..=2^31-1`).
+/// When this holds (alongside `go_rsa_exponent_fits`), a failed
+/// `verify_signature` is a real signature mismatch rather than a key
+/// parse or size refusal.
+#[allow(clippy::arithmetic_side_effects)]
+fn rsa_key_within_provider_bounds(der: &[u8]) -> bool {
+    fn strict_element(data: &[u8], tag: u8) -> Option<(&[u8], &[u8])> {
+        let (&identifier, rest) = data.split_first()?;
+        let (&first, rest) = rest.split_first()?;
+        if identifier != tag {
+            return None;
+        }
+        let (len, rest) = match first {
+            0x00..=0x7f => (usize::from(first), rest),
+            0x81 => {
+                let (&len, rest) = rest.split_first()?;
+                (len >= 0x80).then_some((usize::from(len), rest))?
+            }
+            0x82 => {
+                let (&[hi, lo], rest) = rest.split_first_chunk::<2>()?;
+                let len = usize::from(u16::from_be_bytes([hi, lo]));
+                (len >= 0x100).then_some((len, rest))?
+            }
+            _ => return None,
+        };
+        rest.split_at_checked(len)
+    }
+
+    fn strict_positive(bytes: &[u8]) -> Option<&[u8]> {
+        let (&first, rest) = bytes.split_first()?;
+        if first & 0x80 != 0 {
+            return None;
+        }
+        let magnitude = if first == 0 {
+            let &second = rest.first()?;
+            if second & 0x80 == 0 {
+                return None;
+            }
+            rest
+        } else {
+            bytes
+        };
+        (!magnitude.is_empty()).then_some(magnitude)
+    }
+
+    let Some((sequence, after)) = strict_element(der, 0x30) else {
+        return false;
+    };
+    let Some((n, rest)) = strict_element(sequence, 0x02) else {
+        return false;
+    };
+    let Some((e, rest)) = strict_element(rest, 0x02) else {
+        return false;
+    };
+    if !after.is_empty() || !rest.is_empty() {
+        return false;
+    }
+    let (Some(n), Some(e)) = (strict_positive(n), strict_positive(e)) else {
+        return false;
+    };
+    if n.len() < 256 || n.last().is_none_or(|&b| b & 1 == 0) {
+        return false;
+    }
+    let bits = n
+        .len()
+        .saturating_mul(8)
+        .saturating_sub(n[0].leading_zeros() as usize);
+    if bits > GO_MAX_RSA_KEY_BITS {
+        return false;
+    }
+    if e.len() > 4 {
+        return false;
+    }
+    let exp = e.iter().fold(0u64, |acc, &b| (acc << 8) | u64::from(b));
+    (3..=0x7fff_ffff).contains(&exp) && (exp & 1 == 1)
 }
 
 /// Go's `isValid` for a root or intermediate `candidate` placed above a
@@ -1736,12 +1822,109 @@ fn go_is_valid(
     Ok(())
 }
 
+/// Byte-offset span inside a `ClientCa`'s immutable `der` buffer.
+type DerSpan = core::ops::Range<usize>;
+
+/// Pre-parsed byte spans for a `ClientCa`'s [`ChainIdentity`] and
+/// [`ChainLinks`], avoiding re-parsing every CA in the pool from raw DER
+/// twice on every handshake.
+#[derive(Debug)]
+struct CachedCaParsed {
+    subject: DerSpan,
+    spki: DerSpan,
+    san: Option<DerSpan>,
+    issuer: DerSpan,
+    subject_key_id: DerSpan,
+    authority_key_id: DerSpan,
+    tbs: DerSpan,
+    signature_algorithm: DerSpan,
+    signature: Option<DerSpan>,
+    key: Option<(DerSpan, DerSpan)>,
+}
+
+impl CachedCaParsed {
+    fn from_der(der: &[u8], identity: &ChainIdentity<'_>, links: &ChainLinks<'_>) -> Option<Self> {
+        let span = |sub: &[u8]| -> Option<DerSpan> {
+            if sub.is_empty() {
+                return Some(0..0);
+            }
+            let base = der.as_ptr() as usize;
+            let ptr = sub.as_ptr() as usize;
+            let start = ptr.checked_sub(base)?;
+            let end = start.checked_add(sub.len())?;
+            (end <= der.len()).then_some(start..end)
+        };
+        Some(CachedCaParsed {
+            subject: span(identity.subject)?,
+            spki: span(identity.spki)?,
+            san: match identity.san {
+                Some(s) => Some(span(s)?),
+                None => None,
+            },
+            issuer: span(links.issuer)?,
+            subject_key_id: span(links.subject_key_id)?,
+            authority_key_id: span(links.authority_key_id)?,
+            tbs: span(links.tbs)?,
+            signature_algorithm: span(links.signature_algorithm)?,
+            signature: match links.signature {
+                Some(s) => Some(span(s)?),
+                None => None,
+            },
+            key: match links.key {
+                Some((alg, k)) => Some((span(alg)?, span(k)?)),
+                None => None,
+            },
+        })
+    }
+
+    fn identity<'a>(&self, der: &'a [u8]) -> ChainIdentity<'a> {
+        ChainIdentity {
+            subject: &der[self.subject.clone()],
+            spki: &der[self.spki.clone()],
+            san: self.san.as_ref().map(|r| &der[r.clone()]),
+        }
+    }
+
+    fn links<'a>(&self, der: &'a [u8]) -> ChainLinks<'a> {
+        ChainLinks {
+            issuer: &der[self.issuer.clone()],
+            subject: &der[self.subject.clone()],
+            subject_key_id: &der[self.subject_key_id.clone()],
+            authority_key_id: &der[self.authority_key_id.clone()],
+            tbs: &der[self.tbs.clone()],
+            signature_algorithm: &der[self.signature_algorithm.clone()],
+            signature: self.signature.as_ref().map(|r| &der[r.clone()]),
+            key: self
+                .key
+                .as_ref()
+                .map(|(a, k)| (&der[a.clone()], &der[k.clone()])),
+        }
+    }
+}
+
 /// One certificate `--clientcafile` added to the pool.
 #[derive(Debug)]
 struct ClientCa {
     der: Vec<u8>,
     anchor: rustls::pki_types::TrustAnchor<'static>,
     facts: CertFacts,
+    parsed: Option<CachedCaParsed>,
+}
+
+impl ClientCa {
+    fn candidate(&self) -> Option<ChainCandidate<'_>> {
+        let parsed = self.parsed.as_ref()?;
+        Some(ChainCandidate {
+            der: &self.der,
+            facts: self.facts,
+            identity: parsed.identity(&self.der),
+            links: parsed.links(&self.der),
+        })
+    }
+
+    fn identity(&self) -> Option<ChainIdentity<'_>> {
+        self.parsed.as_ref().map(|p| p.identity(&self.der))
+    }
 }
 
 /// The client certificate verifier under `--authtype=clientcert`,
@@ -2565,10 +2748,16 @@ impl ClientCaPool {
         let Some(anchor) = one.roots.pop() else {
             return false;
         };
-        let Some(facts) = CertFacts::parse(&der) else {
+        let Some((facts, _, identity, links)) = CertFacts::parse_full(&der) else {
             return false;
         };
-        self.cas.push(ClientCa { der, anchor, facts });
+        let parsed = CachedCaParsed::from_der(&der, &identity, &links);
+        self.cas.push(ClientCa {
+            der,
+            anchor,
+            facts,
+            parsed,
+        });
         true
     }
 
@@ -2842,11 +3031,8 @@ impl GoClientCertVerifier {
         // error, and webpki's search then gives it, as before.
         let allowed = if leaf_facts.valid_at(now_secs).is_ok() {
             let leaf = ChainCandidate::parse(end_entity.as_ref());
-            let pool: Vec<ChainCandidate<'_>> = self
-                .cas
-                .iter()
-                .filter_map(|ca| ChainCandidate::parse(&ca.der))
-                .collect();
+            let pool: Vec<ChainCandidate<'_>> =
+                self.cas.iter().filter_map(ClientCa::candidate).collect();
             let sent_candidates: Vec<ChainCandidate<'_>> = sent
                 .iter()
                 .filter_map(|cert| ChainCandidate::parse(cert.as_ref()))
@@ -2941,10 +3127,7 @@ impl GoClientCertVerifier {
         let anchors: Vec<rustls::pki_types::TrustAnchor<'_>> =
             usable.iter().map(|ca| ca.anchor.clone()).collect();
         // The pool parsed each of these when it was loaded.
-        let roots: Vec<Option<ChainIdentity<'_>>> = usable
-            .iter()
-            .map(|ca| CertFacts::parse_all(&ca.der).map(|(_, _, identity)| identity))
-            .collect();
+        let roots: Vec<Option<ChainIdentity<'_>>> = usable.iter().map(|ca| ca.identity()).collect();
         let refused_unhandled = std::cell::Cell::new(false);
         let refused_policies = std::cell::Cell::new(0usize);
         let refused_distrusted = std::cell::Cell::new(false);

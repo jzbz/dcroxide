@@ -296,7 +296,7 @@ fn the_new_rules_unmark_stays_in_memory_as_in_dcrd() {
             .expect("db-backed")
             .begin(false)
             .expect("begin read");
-        let v = db_fetch_deployment_ver(&tx);
+        let v = db_fetch_deployment_ver(&tx).expect("deployment version");
         tx.rollback().expect("rollback");
         v
     };

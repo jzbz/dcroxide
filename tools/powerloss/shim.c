@@ -239,7 +239,32 @@ static void emit(char type, const char *path, uint64_t off, const void *data,
     memcpy(buf + n, &len, 4); n += 4;
     memcpy(buf + n, &prevlen, 8); n += 8;
     if (len) { memcpy(buf + n, data, len); n += len; }
-    real_write(log_fd, buf, n);
+    size_t written = 0;
+    while (written < n) {
+        ssize_t w = real_write(log_fd, buf + written, n - written);
+        if (w < 0) {
+            if (errno == EINTR) continue;
+            break;
+        }
+        if (w == 0) break;
+        written += (size_t)w;
+    }
+}
+
+// Read up to `want` bytes from `rfd` at `pos`, retrying on EINTR and
+// short reads so partial reads never discard already-read bytes.
+static size_t pread_all(int rfd, char *dst, size_t want, uint64_t pos) {
+    size_t got = 0;
+    while (got < want) {
+        ssize_t n = pread(rfd, dst + got, want - got, (off_t)(pos + got));
+        if (n < 0) {
+            if (errno == EINTR) continue;
+            break;
+        }
+        if (n == 0) break;
+        got += (size_t)n;
+    }
+    return got;
 }
 
 // Before a change lands, keep what it destroys: the bytes of
@@ -268,8 +293,8 @@ static void save_range(char type, int fd, uint64_t off, uint64_t len) {
     for (uint64_t pos = off; pos < end; pos += chunk) {
         uint32_t keep = (uint32_t)(end - pos < chunk ? end - pos : chunk);
         // pread through the real symbol: this read must not be recorded.
-        ssize_t n = pread(rfd, old, keep, (off_t)pos);
-        if (n < 0 && errno == EBADF && !opened_ro && real_open) {
+        size_t got = pread_all(rfd, old, keep, pos);
+        if (got == 0 && errno == EBADF && !opened_ro && real_open) {
             // O_WRONLY descriptors reject pread with EBADF; open a
             // separate read-only handle on the tracked path to read the
             // bytes about to be overwritten or truncated away.
@@ -277,11 +302,10 @@ static void save_range(char type, int fd, uint64_t off, uint64_t len) {
             if (ro >= 0) {
                 rfd = ro;
                 opened_ro = 1;
-                n = pread(rfd, old, keep, (off_t)pos);
+                got = pread_all(rfd, old, keep, pos);
             }
         }
-        if (n != (ssize_t)keep) keep = 0;
-        emit(type, path, pos, old, keep, prevlen);
+        emit(type, path, pos, old, (uint32_t)got, prevlen);
     }
     if (opened_ro && real_close) real_close(rfd);
     errno = saved_errno;
@@ -298,11 +322,29 @@ static size_t iov_total(const struct iovec *iov, int cnt) {
     return n;
 }
 
+// Effective write offset for non-positional writes: O_APPEND always
+// writes at EOF rather than the current file offset.
+static int current_write_offset(int fd, uint64_t *out) {
+    int flags = fcntl(fd, F_GETFL);
+    if (flags >= 0 && (flags & O_APPEND)) {
+        struct stat st;
+        if (fstat(fd, &st) == 0 && st.st_size >= 0) {
+            *out = (uint64_t)st.st_size;
+            return 1;
+        }
+        return 0;
+    }
+    off_t cur = lseek(fd, 0, SEEK_CUR);
+    if (cur < 0) return 0;
+    *out = (uint64_t)cur;
+    return 1;
+}
+
 // The offset a positional write lands at: -1 means the file offset.
 static uint64_t pos_or_cur(int fd, off64_t off) {
     if (off != -1) return (uint64_t)off;
-    off_t cur = lseek(fd, 0, SEEK_CUR);
-    return cur < 0 ? 0 : (uint64_t)cur;
+    uint64_t cur = 0;
+    return current_write_offset(fd, &cur) ? cur : 0;
 }
 
 // Whether an open is about to create its file. It has to be asked BEFORE
@@ -358,83 +400,83 @@ int openat(int dirfd, const char *path, int flags, ...) {
 
 ssize_t write(int fd, const void *buf, size_t n) {
     init();
+    if (should_fail(fd)) { errno = EIO; return -1; }
     if (!in_shim && is_fd_tracked(fd)) {
         in_shim = 1;
-        off_t cur = lseek(fd, 0, SEEK_CUR);
-        if (cur >= 0) save_before(fd, (uint64_t)cur, n);
+        uint64_t off = 0;
+        if (current_write_offset(fd, &off)) save_before(fd, off, n);
         in_shim = 0;
     }
-    if (should_fail(fd)) { errno = EIO; return -1; }
     return real_write(fd, buf, n);
 }
 
 ssize_t pwrite(int fd, const void *buf, size_t n, off_t off) {
     init();
-    if (!in_shim) { in_shim = 1; save_before(fd, (uint64_t)off, n); in_shim = 0; }
     if (should_fail(fd)) { errno = EIO; return -1; }
+    if (!in_shim) { in_shim = 1; save_before(fd, (uint64_t)off, n); in_shim = 0; }
     return real_pwrite(fd, buf, n, off);
 }
 
 ssize_t pwrite64(int fd, const void *buf, size_t n, off64_t off) {
     init();
-    if (!in_shim) { in_shim = 1; save_before(fd, (uint64_t)off, n); in_shim = 0; }
     if (should_fail(fd)) { errno = EIO; return -1; }
+    if (!in_shim) { in_shim = 1; save_before(fd, (uint64_t)off, n); in_shim = 0; }
     return real_pwrite64 ? real_pwrite64(fd, buf, n, off) : real_pwrite(fd, buf, n, (off_t)off);
 }
 
 ssize_t writev(int fd, const struct iovec *iov, int cnt) {
     init();
+    if (should_fail(fd)) { errno = EIO; return -1; }
     if (!in_shim && is_fd_tracked(fd)) {
         in_shim = 1;
-        off_t cur = lseek(fd, 0, SEEK_CUR);
-        if (cur >= 0) save_before(fd, (uint64_t)cur, iov_total(iov, cnt));
+        uint64_t off = 0;
+        if (current_write_offset(fd, &off)) save_before(fd, off, iov_total(iov, cnt));
         in_shim = 0;
     }
-    if (should_fail(fd)) { errno = EIO; return -1; }
     return real_writev(fd, iov, cnt);
 }
 
 ssize_t pwritev(int fd, const struct iovec *iov, int cnt, off_t off) {
     init();
+    if (should_fail(fd)) { errno = EIO; return -1; }
     if (!in_shim && is_fd_tracked(fd)) {
         in_shim = 1;
         save_before(fd, (uint64_t)off, iov_total(iov, cnt));
         in_shim = 0;
     }
-    if (should_fail(fd)) { errno = EIO; return -1; }
     return real_pwritev(fd, iov, cnt, off);
 }
 
 ssize_t pwritev64(int fd, const struct iovec *iov, int cnt, off64_t off) {
     init();
+    if (should_fail(fd)) { errno = EIO; return -1; }
     if (!in_shim && is_fd_tracked(fd)) {
         in_shim = 1;
         save_before(fd, (uint64_t)off, iov_total(iov, cnt));
         in_shim = 0;
     }
-    if (should_fail(fd)) { errno = EIO; return -1; }
     return real_pwritev64 ? real_pwritev64(fd, iov, cnt, off) : real_pwritev(fd, iov, cnt, (off_t)off);
 }
 
 ssize_t pwritev2(int fd, const struct iovec *iov, int cnt, off_t off, int flags) {
     init();
+    if (should_fail(fd)) { errno = EIO; return -1; }
     if (!in_shim && is_fd_tracked(fd)) {
         in_shim = 1;
         save_before(fd, pos_or_cur(fd, off), iov_total(iov, cnt));
         in_shim = 0;
     }
-    if (should_fail(fd)) { errno = EIO; return -1; }
     return real_pwritev2(fd, iov, cnt, off, flags);
 }
 
 ssize_t pwritev64v2(int fd, const struct iovec *iov, int cnt, off64_t off, int flags) {
     init();
+    if (should_fail(fd)) { errno = EIO; return -1; }
     if (!in_shim && is_fd_tracked(fd)) {
         in_shim = 1;
         save_before(fd, pos_or_cur(fd, off), iov_total(iov, cnt));
         in_shim = 0;
     }
-    if (should_fail(fd)) { errno = EIO; return -1; }
     return real_pwritev64v2 ? real_pwritev64v2(fd, iov, cnt, off, flags)
                             : real_pwritev2(fd, iov, cnt, (off_t)off, flags);
 }

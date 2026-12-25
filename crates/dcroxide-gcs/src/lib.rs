@@ -220,10 +220,16 @@ impl Filter {
         let k1 = u64::from_le_bytes(key[8..16].try_into().expect("8 bytes"));
 
         let (modulus_nm, values) = sorted_values(version, m, k0, k1, data);
+        Ok(Filter::from_sorted_values(version, b, modulus_nm, &values))
+    }
+
+    /// Encode already-sorted, reduced filter values into a serialized
+    /// [`Filter`].
+    fn from_sorted_values(version: u16, b: u8, modulus_nm: u64, values: &[u64]) -> Filter {
         let num_entries = values.len() as u64;
         #[allow(
             clippy::arithmetic_side_effects,
-            reason = "b <= 32 is asserted above, so 1 << b >= 1"
+            reason = "b <= 32 is asserted by every caller, so 1 << b >= 1"
         )]
         let mod_b_mask = (1u64 << b) - 1;
         let mut f = Filter {
@@ -235,7 +241,7 @@ impl Filter {
             data_offset: 0,
         };
         if values.is_empty() {
-            return Ok(f);
+            return f;
         }
 
         // The entry count goes ahead of the bitstream: big-endian uint32
@@ -249,7 +255,7 @@ impl Filter {
         // parsing as `(3*numEntries)>>1`.
         #[allow(
             clippy::arithmetic_side_effects,
-            reason = "num_entries <= i32::MAX (checked above) and b <= 32, so the sum is below 2^37"
+            reason = "num_entries <= i32::MAX (checked by every caller) and b <= 32, so the sum is below 2^37"
         )]
         let size_hint = (num_entries * u64::from(b) + num_entries + ((3 * num_entries) >> 1)) >> 3;
         let n_size = match version {
@@ -290,7 +296,7 @@ impl Filter {
 
         f.filter_n_data = w.finish();
         f.data_offset = n_size;
-        Ok(f)
+        f
     }
 
     fn filter_data(&self) -> &[u8] {
@@ -506,6 +512,41 @@ impl FilterV2 {
         }
         Ok(FilterV2 {
             filter: Filter::new(2, b, m, key, data)?,
+        })
+    }
+
+    /// Build a version 2 filter directly from pre-computed SipHash-2-4
+    /// digests of non-empty entries, avoiding intermediate slice and
+    /// converted-script buffers on the per-block build path.
+    pub(crate) fn from_v2_hashes(
+        b: u8,
+        m: u64,
+        mut raw_hashes: Vec<u64>,
+    ) -> Result<FilterV2, Error> {
+        if b > 32 {
+            return Err(gcs_error(
+                ErrorKind::BTooBig,
+                alloc::format!("B value of {b} is greater than max allowed 32"),
+            ));
+        }
+        if (raw_hashes.len() as u64) > i32::MAX as u64 {
+            return Err(gcs_error(
+                ErrorKind::NTooBig,
+                alloc::format!(
+                    "unable to create filter with {} entries greater than max allowed {}",
+                    raw_hashes.len(),
+                    i32::MAX
+                ),
+            ));
+        }
+        raw_hashes.sort_unstable();
+        raw_hashes.dedup();
+        let modulus_nm = (raw_hashes.len() as u64).wrapping_mul(m);
+        for v in raw_hashes.iter_mut() {
+            *v = reduce(2, *v, modulus_nm);
+        }
+        Ok(FilterV2 {
+            filter: Filter::from_sorted_values(2, b, modulus_nm, &raw_hashes),
         })
     }
 

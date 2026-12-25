@@ -198,9 +198,12 @@ impl redb::StorageBackend for PowerLossBackend {
         let file = self.file.lock().expect("file lock");
         file.sync_data()?;
         let len = file.metadata()?.len();
-        drop(file);
+        // Keep `file` locked while clearing undo and updating durable_len
+        // so a concurrent write/set_len cannot slip between sync_data and
+        // the undo reset.
         self.undo.lock().expect("undo lock").clear();
         *self.durable_len.lock().expect("len lock") = len;
+        drop(file);
         self.syncs.fetch_add(1, Ordering::SeqCst);
         Ok(())
     }

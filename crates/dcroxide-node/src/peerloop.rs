@@ -290,6 +290,18 @@ pub trait ServeHooks {
     fn data_sanity_params(&mut self) -> Option<DataSanityParams> {
         None
     }
+    /// Whether this server processes mixing messages (false under
+    /// `--blocksonly`).  When false, incoming `mix*` frames skip
+    /// `mix_message_hash` re-encoding on the reader thread.
+    fn accepts_mix_messages(&self) -> bool {
+        true
+    }
+    /// Optional live predicate checked by the read-ahead worker to
+    /// notice immediately when the sync manager rotates `sync_peer` away
+    /// from this connection.
+    fn read_ahead_guard(&self) -> Option<Arc<dyn Fn() -> bool + Send + Sync>> {
+        None
+    }
     /// The connection is winding down (dcrd `DonePeer`).  The peer
     /// arrives unlocked, as at [`on_connected`](ServeHooks::on_connected):
     /// it stays registered until the sync manager has let it go.  The
@@ -406,9 +418,15 @@ where
     // Replay any messages a legacy peer sent before its verack first
     // (dcrd's `inHandler` draining `delayedHandshakeMsgs`); their
     // bytes were folded into the handshake accounting already.
+    let hash_mix = hooks.accepts_mix_messages();
     for msg in delayed {
-        // dcrd's `readMessage` hashed these too, during the handshake.
-        let mix_hash = mix_message_hash(&msg);
+        // dcrd's `readMessage` hashed these too, during the handshake;
+        // skip re-encoding multi-MB mix frames under --blocksonly.
+        let mix_hash = if hash_mix {
+            mix_message_hash(&msg)
+        } else {
+            None
+        };
         // Only the protocol-level bookkeeping runs under the peer lock;
         // see the steady-state loop below.
         let action = classify_incoming(&mut peer.lock().expect("peer mutex poisoned"), &msg, env);
@@ -1742,6 +1760,7 @@ where
         label.clone(),
         hooks.data_sanity_params(),
     );
+    source.set_hash_mix(hooks.accepts_mix_messages());
 
     // Request all block announcements via full headers instead of the
     // inv message (dcrd `serverPeer.Run` queueing `NewMsgSendHeaders`
@@ -1755,6 +1774,7 @@ where
         // lifecycle hook (dcrd `AddPeer` signalling the sync manager),
         // unlocked (see [`ServeHooks::on_connected`]).
         hooks.on_connected(&peer, &outbound, remote_version.disable_relay_tx);
+        source.set_ahead_guard(hooks.read_ahead_guard());
 
         // Drive the input loop on this thread until the peer disconnects.
         let reason = run_input_loop(

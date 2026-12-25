@@ -111,7 +111,7 @@ fn db_remove_block_id_index_entry(db_tx: &Transaction, hash: &Hash) -> Result<()
     let hash_index = meta
         .bucket(ID_BY_HASH_INDEX_BUCKET_NAME)
         .ok_or_else(|| bucket_missing(ID_BY_HASH_INDEX_BUCKET_NAME))?;
-    let Some(serialized_id) = hash_index.get(&hash.0) else {
+    let Some(serialized_id) = hash_index.try_get(&hash.0)? else {
         return Ok(());
     };
     hash_index.delete(&hash.0)?;
@@ -136,7 +136,7 @@ fn db_fetch_block_hash_by_serialized_id(
         .bucket(HASH_BY_ID_INDEX_BUCKET_NAME)
         .ok_or_else(|| bucket_missing(HASH_BY_ID_INDEX_BUCKET_NAME))?;
     let hash_bytes = id_index
-        .get(serialized_id)
+        .try_get(serialized_id)?
         .ok_or_else(|| IdxError::Other("no entry in the block ID index".into()))?;
 
     // dcrd's `copy(hash[:], hashBytes)` (`txindex.go:157-167`) truncates
@@ -176,7 +176,7 @@ fn block_id_used(db_tx: &Transaction, id: u32) -> Result<bool, IdxError> {
     let id_index = meta
         .bucket(HASH_BY_ID_INDEX_BUCKET_NAME)
         .ok_or_else(|| bucket_missing(HASH_BY_ID_INDEX_BUCKET_NAME))?;
-    let Some(hash_bytes) = id_index.get(&id.to_le_bytes()) else {
+    let Some(hash_bytes) = id_index.try_get(&id.to_le_bytes())? else {
         return Ok(false);
     };
     if hash_bytes.len() < HASH_SIZE {
@@ -225,7 +225,7 @@ fn db_fetch_tx_index_entry(
     let tx_index = meta
         .bucket(TX_INDEX_KEY)
         .ok_or_else(|| bucket_missing(TX_INDEX_KEY))?;
-    let Some(serialized_data) = tx_index.get(&tx_hash.0) else {
+    let Some(serialized_data) = tx_index.try_get(&tx_hash.0)? else {
         return Ok(None);
     };
     if serialized_data.is_empty() {
@@ -302,7 +302,7 @@ fn db_add_tx_index_entries(
 /// [`db_put_tx_index_entry`].
 fn db_remove_tx_index_entry(tx_index: Option<&Bucket<'_>>, tx_hash: &Hash) -> Result<(), IdxError> {
     let tx_index = tx_index.ok_or_else(|| bucket_missing(TX_INDEX_KEY))?;
-    if tx_index.get(&tx_hash.0).is_none() {
+    if tx_index.try_get(&tx_hash.0)?.is_none() {
         return Err(IdxError::Other(format!(
             "can't remove non-existent transaction {tx_hash} from the transaction index"
         )));
@@ -365,6 +365,9 @@ impl TxIndexQuery {
 /// The transaction by hash index (dcrd `TxIndex`).
 pub struct TxIndex {
     cur_block_id: u32,
+    /// Saved `cur_block_id` prior to the current uncommitted transaction
+    /// so `rollback_uncommitted` restores it if `db_tx.commit()` fails.
+    prev_block_id: Option<u32>,
     db: Arc<Database>,
     chain: Arc<dyn ChainQueryer>,
     subscribers: Vec<SyncWaiter>,
@@ -381,6 +384,7 @@ impl TxIndex {
     ) -> Result<Arc<std::sync::Mutex<TxIndex>>, IdxError> {
         let idx = Arc::new(std::sync::Mutex::new(TxIndex {
             cur_block_id: 0,
+            prev_block_id: None,
             db,
             chain,
             subscribers: Vec::new(),
@@ -502,15 +506,14 @@ impl TxIndex {
         let new_block_id = self.cur_block_id.saturating_add(1);
         db_add_tx_index_entries(db_tx, block, new_block_id)?;
 
-        // Add the new block ID index entry for the block being
-        // connected and update the current internal block ID
-        // accordingly.
+        // Add the new block ID index entry and update the index tip
+        // BEFORE mutating `self.cur_block_id` so an error leaves it intact.
         let block_hash = block.header.block_hash();
         db_put_block_id_index_entry(db_tx, &block_hash, new_block_id)?;
+        db_put_indexer_tip(db_tx, TX_INDEX_KEY, &block_hash, block_height(block) as i32)?;
+        self.prev_block_id = Some(self.cur_block_id);
         self.cur_block_id = new_block_id;
-
-        // Update the current index tip.
-        db_put_indexer_tip(db_tx, TX_INDEX_KEY, &block_hash, block_height(block) as i32)
+        Ok(())
     }
 
     /// Remove the hash-to-transaction mapping for every transaction
@@ -519,19 +522,18 @@ impl TxIndex {
         // Remove all of the transactions in the block from the index.
         db_remove_tx_index_entries(db_tx, block)?;
 
-        // Remove the block ID index entry for the block being
-        // disconnected and decrement the current internal block ID to
-        // account for it.
+        // Remove the block ID index entry and update the index tip
+        // BEFORE mutating `self.cur_block_id` so an error leaves it intact.
         db_remove_block_id_index_entry(db_tx, &block.header.block_hash())?;
-        self.cur_block_id = self.cur_block_id.saturating_sub(1);
-
-        // Update the current index tip.
         db_put_indexer_tip(
             db_tx,
             TX_INDEX_KEY,
             &block.header.prev_block,
             (block_height(block).saturating_sub(1)) as i32,
-        )
+        )?;
+        self.prev_block_id = Some(self.cur_block_id);
+        self.cur_block_id = self.cur_block_id.saturating_sub(1);
+        Ok(())
     }
 
     /// Details for the provided transaction hash from the transaction
@@ -609,6 +611,12 @@ impl Indexer for TxIndex {
                     other.0
                 ),
             )),
+        }
+    }
+
+    fn rollback_uncommitted(&mut self) {
+        if let Some(prev) = self.prev_block_id.take() {
+            self.cur_block_id = prev;
         }
     }
 

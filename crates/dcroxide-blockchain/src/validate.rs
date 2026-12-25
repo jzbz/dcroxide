@@ -3025,8 +3025,6 @@ pub fn calc_ticket_return_amounts(
             contribution_sum.wrapping_add(extract_ticket_commit_amount(&ticket_outs[i].pk_script));
         i += 2;
     }
-    let contribution_sum_big = BigInt::from(contribution_sum);
-
     // Go's `(len(ticketOuts) - 1) / 2` truncates -1 / 2 to 0 for no
     // outputs rather than wrapping to a huge allocation.
     let num_return_amounts = ticket_outs.len().saturating_sub(1) / 2;
@@ -3035,27 +3033,50 @@ pub fn calc_ticket_return_amounts(
     // 64.32 fixed point:
     // return = (total output amount * contribution << 32) / total
     // contributions >> 32.
+    //
+    // For non-negative `commit_amt` and `total_output_amt` and positive
+    // `contribution_sum` (all chain-valid tickets), `floor(floor((c * T * 2^32) / S) / 2^32)`
+    // equals `floor((c * T) / S)`, and `c * T <= (2^63 - 1)^2 < 2^126 < u128::MAX`,
+    // so `u128` computes the exact result with zero heap allocations.
+    // Any signed or non-positive operand falls back lazily to `BigInt`
+    // to preserve dcrd's Euclidean division semantics for public callers.
     let total_output_amt = ticket_purchase_amount.wrapping_add(vote_subsidy);
-    let total_output_amt_big = BigInt::from(total_output_amt);
+    let mut big_operands: Option<(BigInt, BigInt)> = None;
     let mut total_return_amount: i64 = 0;
     #[allow(
         clippy::arithmetic_side_effects,
-        reason = "BigInt arithmetic cannot overflow, and i < num_return_amounts = (len - 1) / 2 \
-                  keeps i * 2 + 1 < ticket_outs.len()"
+        reason = "in the u128 fast path commit_amt and total_output_amt are in 0..=i64::MAX so \
+                  their product is < 2^126 < u128::MAX and contribution_sum > 0; in the fallback \
+                  BigInt arithmetic cannot overflow; i < num_return_amounts = (len - 1) / 2 keeps \
+                  i * 2 + 1 < ticket_outs.len()"
     )]
     for (i, amount) in return_amounts.iter_mut().enumerate() {
         let ticket_out = &ticket_outs[i * 2 + 1];
-        let mut return_amt_big = BigInt::from(extract_ticket_commit_amount(&ticket_out.pk_script));
-        return_amt_big *= &total_output_amt_big;
-        return_amt_big <<= 32u32;
-        // Go's `Div` is Euclidean, not num-bigint's truncating `/`, and
-        // `>>` floors like Go's `Rsh`.  Chain-valid tickets keep both
-        // operands non-negative, where the two division rules agree,
-        // but the function is public, so signed operands follow dcrd
-        // too, as the stake crate's copy of this formula does.
-        return_amt_big = crate::difficulty::go_big_div(&return_amt_big, &contribution_sum_big);
-        return_amt_big >>= 32u32;
-        *amount = crate::difficulty::lossy_i64(&return_amt_big);
+        let commit_amt = extract_ticket_commit_amount(&ticket_out.pk_script);
+        if contribution_sum > 0 && total_output_amt >= 0 && commit_amt >= 0 {
+            let q = (u128::from(commit_amt as u64) * u128::from(total_output_amt as u64))
+                / u128::from(contribution_sum as u64);
+            *amount = (q as u64) as i64;
+        } else {
+            let (contribution_sum_big, total_output_amt_big) =
+                big_operands.get_or_insert_with(|| {
+                    (
+                        BigInt::from(contribution_sum),
+                        BigInt::from(total_output_amt),
+                    )
+                });
+            let mut return_amt_big = BigInt::from(commit_amt);
+            return_amt_big *= &*total_output_amt_big;
+            return_amt_big <<= 32u32;
+            // Go's `Div` is Euclidean, not num-bigint's truncating `/`, and
+            // `>>` floors like Go's `Rsh`.  Chain-valid tickets keep both
+            // operands non-negative, where the two division rules agree,
+            // but the function is public, so signed operands follow dcrd
+            // too, as the stake crate's copy of this formula does.
+            return_amt_big = crate::difficulty::go_big_div(&return_amt_big, contribution_sum_big);
+            return_amt_big >>= 32u32;
+            *amount = crate::difficulty::lossy_i64(&return_amt_big);
+        }
         total_return_amount = total_return_amount.wrapping_add(*amount);
     }
 
@@ -4531,6 +4552,30 @@ pub fn check_stake_base_amounts<'a, SP: dcroxide_standalone::SubsidyParams>(
     lookup_entry: impl Fn(&OutPoint) -> Option<&'a crate::UtxoEntry>,
     subsidy_split_variant: dcroxide_standalone::SubsidySplitVariant,
 ) -> Result<(), RuleError> {
+    check_and_sum_stake_base_amounts(
+        subsidy_cache,
+        height,
+        txs,
+        lookup_entry,
+        subsidy_split_variant,
+    )
+    .map(|_| ())
+}
+
+/// Combined single-pass equivalent of [`check_stake_base_amounts`] and
+/// [`get_stake_base_amounts`]: verifies every vote's individual subsidy
+/// limit while accumulating the block's total stakebase subsidy, looking
+/// up each vote's ticket UTXO and computing the per-vote subsidy once.
+pub(crate) fn check_and_sum_stake_base_amounts<'a, SP: dcroxide_standalone::SubsidyParams>(
+    subsidy_cache: &mut dcroxide_standalone::SubsidyCache<SP>,
+    height: i64,
+    txs: &[MsgTx],
+    lookup_entry: impl Fn(&OutPoint) -> Option<&'a crate::UtxoEntry>,
+    subsidy_split_variant: dcroxide_standalone::SubsidySplitVariant,
+) -> Result<i64, RuleError> {
+    let mut cached_subsidy: Option<i64> = None;
+    let mut total_inputs: i64 = 0;
+    let mut total_outputs: i64 = 0;
     for tx in txs {
         if !dcroxide_stake::is_ssgen(tx) {
             continue;
@@ -4550,20 +4595,21 @@ pub fn check_stake_base_amounts<'a, SP: dcroxide_standalone::SubsidyParams>(
         let origin_tx_atom = utxo_entry.amount();
 
         // Sum up the outputs.
-        let mut total_outputs: i64 = 0;
+        let mut tx_outputs: i64 = 0;
         for out in &tx.tx_out {
-            total_outputs = total_outputs.wrapping_add(out.value);
+            tx_outputs = tx_outputs.wrapping_add(out.value);
         }
-        let difference = total_outputs.wrapping_sub(origin_tx_atom);
+        let difference = tx_outputs.wrapping_sub(origin_tx_atom);
 
         // Subsidy aligns with the height being voted on, not with the
         // height of the current block.
-        #[allow(
-            clippy::arithmetic_side_effects,
-            reason = "height is a u32 header height widened to i64, so - 1 cannot overflow"
-        )]
-        let calc_subsidy =
-            subsidy_cache.calc_stake_vote_subsidy_v3(height - 1, subsidy_split_variant);
+        let calc_subsidy = *cached_subsidy.get_or_insert_with(|| {
+            #[allow(
+                clippy::arithmetic_side_effects,
+                reason = "height is a u32 header height widened to i64, so - 1 cannot overflow"
+            )]
+            subsidy_cache.calc_stake_vote_subsidy_v3(height - 1, subsidy_split_variant)
+        });
         if difference > calc_subsidy {
             return Err(rule_error(
                 RuleErrorKind::SSGenSubsidy,
@@ -4574,9 +4620,12 @@ pub fn check_stake_base_amounts<'a, SP: dcroxide_standalone::SubsidyParams>(
                 ),
             ));
         }
+
+        total_inputs = total_inputs.wrapping_add(origin_tx_atom);
+        total_outputs = total_outputs.wrapping_add(tx_outputs);
     }
 
-    Ok(())
+    Ok(total_outputs.wrapping_sub(total_inputs))
 }
 
 /// The total amount given as subsidy from the collective stakebase
@@ -5522,14 +5571,13 @@ pub(crate) fn check_transactions_and_connect_typed<SP: dcroxide_standalone::Subs
 
         // The votes must not pay out more than the vote subsidies
         // allow.
-        check_stake_base_amounts(
+        let total_atom_out_stake = check_and_sum_stake_base_amounts(
             subsidy_cache,
             node_height,
             txs,
             |op| view.lookup_entry(op),
             subsidy_split_variant,
         )?;
-        let total_atom_out_stake = get_stake_base_amounts(txs, |op| view.lookup_entry(op))?;
         // dcrd 2.2 dropped the pre-stake-validation-height else arm
         // that set the expected stakebase output to the accumulated
         // fees; before that height the expected output is simply zero.
@@ -7254,6 +7302,27 @@ pub fn validate_transaction_scripts<'a>(
     sig_cache: Option<&dcroxide_txscript::SigCache>,
     is_auto_revocations_enabled: bool,
 ) -> Result<(), RuleError> {
+    validate_transaction_scripts_with_hash(
+        tx,
+        None,
+        lookup_entry,
+        script_flags,
+        sig_cache,
+        is_auto_revocations_enabled,
+    )
+}
+
+/// [`validate_transaction_scripts`] with an optional precomputed
+/// transaction hash so signature-hash prefix hashing does not re-hash
+/// `tx` for every input on the mempool and mining-template paths.
+pub fn validate_transaction_scripts_with_hash<'a>(
+    tx: &MsgTx,
+    tx_hash: Option<&Hash>,
+    lookup_entry: impl Fn(&OutPoint) -> Option<&'a crate::UtxoEntry>,
+    script_flags: dcroxide_txscript::ScriptFlags,
+    sig_cache: Option<&dcroxide_txscript::SigCache>,
+    is_auto_revocations_enabled: bool,
+) -> Result<(), RuleError> {
     // Skip revocations if the automatic ticket revocations agenda is
     // active and the transaction version is greater than or equal to
     // 2.  This is allowed since consensus rules enforce that
@@ -7280,18 +7349,18 @@ pub fn validate_transaction_scripts<'a>(
         // Ensure the referenced input utxo is available.
         let prev_out = &tx_in.previous_out_point;
         let Some(entry) = lookup_entry(prev_out) else {
+            let hash = tx_hash.copied().unwrap_or_else(|| tx.tx_hash());
             return Err(rule_error(
                 RuleErrorKind::MissingTxOut,
                 format!(
                     "unable to find unspent output {prev_out} referenced from \
-                     transaction {}:{tx_in_idx}",
-                    tx.tx_hash()
+                     transaction {hash}:{tx_in_idx}"
                 ),
             ));
         };
         items.push(ValidateItem {
             tx,
-            tx_hash: None,
+            tx_hash,
             tx_idx: 0,
             tx_in_idx,
             pk_script: entry.pk_script(),

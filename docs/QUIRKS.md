@@ -449,9 +449,11 @@ Entry format:
   (`process.go:520-524`), and passes the same flags to `maybeAcceptBlocks`
   for every block the new data links, including stored descendants that
   are not assumed-valid ancestors themselves. Each of them is
-  context-checked with `BFFastAdd`, which skips transaction finality, vote
-  and revocation eligibility, and the treasury spend interval and expiry
-  checks, and its hash goes into `recentContextChecks`. The descendant is
+  context-checked with `BFFastAdd`, which skips
+  `checkBlockHeaderContext` (difficulty `bits`, stake difficulty `sbits`,
+  `stake_version`, `pool_size`, `final_state`) as well as transaction
+  finality, vote and revocation eligibility, and the treasury spend
+  interval and expiry checks, and its hash goes into `recentContextChecks`. The descendant is
   never marked validated, so the attach loop calls `checkBlockContext` with
   `BFNone` for it, but that call returns early on the cache hit. The
   full-flag context checks therefore never run for such a block;

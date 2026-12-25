@@ -636,6 +636,11 @@ pub trait SyncTxPool {
     /// Whether the pool already has the transaction, main or orphan
     /// (dcrd `HaveTransaction`).
     fn have_transaction(&mut self, hash: &Hash) -> bool;
+    /// Batch membership check for [`Self::have_transaction`] so an `inv`
+    /// message with up to 50,000 vectors takes the mempool lock once.
+    fn have_transactions(&mut self, hashes: &[Hash]) -> Vec<bool> {
+        hashes.iter().map(|h| self.have_transaction(h)).collect()
+    }
     /// Prune stake transactions below the difficulty or height gates
     /// (dcrd `PruneStakeTx`).
     fn prune_stake_tx(&mut self, required_stake_difficulty: i64, height: i64);
@@ -662,6 +667,11 @@ pub trait SyncMixPool {
     /// Whether the message is currently or was recently in the pool
     /// (dcrd `RecentMessage` presence).
     fn recent_message(&mut self, hash: &Hash) -> bool;
+    /// Batch membership check for [`Self::recent_message`] so an `inv`
+    /// message with up to 50,000 vectors takes the mixpool lock once.
+    fn recent_messages(&mut self, hashes: &[Hash]) -> Vec<bool> {
+        hashes.iter().map(|h| self.recent_message(h)).collect()
+    }
     /// Remove pair requests spent by the given transactions (dcrd
     /// `RemoveSpentPRs`).
     fn remove_spent_prs(&mut self, txs: &[MsgTx]);
@@ -3257,69 +3267,89 @@ impl<C: SyncChain, T: SyncTxPool, M: SyncMixPool> SyncManager<C, T, M> {
         // announced block (when there is one) so the peer can be
         // updated with that information accordingly.
         let mut last_block: Option<InvVect> = None;
-        let mut request_queue: Vec<InvVect> = Vec::new();
-        for iv in &inv.inv_list {
+        let mut tx_candidates: Vec<(usize, Hash)> = Vec::new();
+        let mut mix_candidates: Vec<(usize, Hash)> = Vec::new();
+        if let Some(peer) = self.peers.get_mut(&peer_id) {
+            for iv in &inv.inv_list {
+                if matches!(iv.inv_type, InvType::BLOCK | InvType::TX | InvType::MIX) {
+                    peer.add_known_inventory(*iv);
+                }
+            }
+        }
+        for (idx, iv) in inv.inv_list.iter().enumerate() {
             match iv.inv_type {
                 InvType::BLOCK => {
                     // All block announcements are made via headers, so
                     // there is no need to request anything here; the
-                    // known inventory state is still updated.
-                    if let Some(peer) = self.peers.get_mut(&peer_id) {
-                        peer.add_known_inventory(*iv);
-                    }
-
-                    // Update the last block in the announced inventory.
+                    // known inventory state was updated above.
                     last_block = Some(*iv);
                 }
-                InvType::TX => {
-                    // Add the tx to the cache of known inventory for
-                    // the peer.
-                    if let Some(peer) = self.peers.get_mut(&peer_id) {
-                        peer.add_known_inventory(*iv);
-                    }
-
-                    // Ignore transaction announcements before the chain
-                    // is current or are otherwise not needed.
-                    if !is_current || !self.need_tx(&iv.hash) {
-                        continue;
-                    }
-
-                    // Request the transaction if there is not one
-                    // already pending.
-                    if !self.requested_txns.contains_key(&iv.hash) {
-                        limit_add(
-                            &mut self.requested_txns,
-                            iv.hash,
-                            peer_id,
-                            MAX_REQUESTED_TXNS,
-                        );
-                        request_queue.push(*iv);
-                    }
+                InvType::TX
+                    if is_current
+                        && !self.rejected_txns.contains(&iv.hash.0)
+                        && !self.requested_txns.contains_key(&iv.hash) =>
+                {
+                    tx_candidates.push((idx, iv.hash));
                 }
-                InvType::MIX => {
-                    // Add the mix message to the cache of known
-                    // inventory for the peer.
-                    if let Some(peer) = self.peers.get_mut(&peer_id) {
-                        peer.add_known_inventory(*iv);
-                    }
+                InvType::MIX
+                    if is_current
+                        && !self.rejected_mix_msgs.contains(&iv.hash.0)
+                        && !self.requested_mix_msgs.contains_key(&iv.hash) =>
+                {
+                    mix_candidates.push((idx, iv.hash));
+                }
+                _ => {}
+            }
+        }
 
-                    // Ignore mixing messages before the chain is
-                    // current or if the messages are not needed.
-                    if !is_current || !self.need_mix_msg(&iv.hash) {
-                        continue;
-                    }
+        let mut needed = vec![false; inv.inv_list.len()];
+        if !tx_candidates.is_empty() {
+            let hashes: Vec<Hash> = tx_candidates.iter().map(|(_, h)| *h).collect();
+            let in_pool = self.cfg.tx_mem_pool.have_transactions(&hashes);
+            let recent = self
+                .cfg
+                .recently_confirmed_txns
+                .lock()
+                .expect("recently confirmed filter poisoned");
+            for ((idx, hash), has) in tx_candidates.iter().zip(in_pool) {
+                if !has && !recent.contains(&hash.0) {
+                    needed[*idx] = true;
+                }
+            }
+        }
+        if !mix_candidates.is_empty() {
+            let hashes: Vec<Hash> = mix_candidates.iter().map(|(_, h)| *h).collect();
+            let in_mix = self.cfg.mix_pool.recent_messages(&hashes);
+            for ((idx, _), has) in mix_candidates.iter().zip(in_mix) {
+                if !has {
+                    needed[*idx] = true;
+                }
+            }
+        }
 
-                    // Request the mixing message if it is not already
-                    // pending.
-                    if !self.requested_mix_msgs.contains_key(&iv.hash) {
-                        limit_add(
-                            &mut self.requested_mix_msgs,
-                            iv.hash,
-                            peer_id,
-                            MAX_REQUESTED_MIX_MSGS,
-                        );
-                        request_queue.push(*iv);
-                    }
+        let mut request_queue: Vec<InvVect> = Vec::new();
+        for (iv, want) in inv.inv_list.iter().zip(needed) {
+            if !want {
+                continue;
+            }
+            match iv.inv_type {
+                InvType::TX if !self.requested_txns.contains_key(&iv.hash) => {
+                    limit_add(
+                        &mut self.requested_txns,
+                        iv.hash,
+                        peer_id,
+                        MAX_REQUESTED_TXNS,
+                    );
+                    request_queue.push(*iv);
+                }
+                InvType::MIX if !self.requested_mix_msgs.contains_key(&iv.hash) => {
+                    limit_add(
+                        &mut self.requested_mix_msgs,
+                        iv.hash,
+                        peer_id,
+                        MAX_REQUESTED_MIX_MSGS,
+                    );
+                    request_queue.push(*iv);
                 }
                 _ => {}
             }

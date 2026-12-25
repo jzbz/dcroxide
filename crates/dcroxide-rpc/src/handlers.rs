@@ -144,7 +144,7 @@ pub fn handle_create_raw_transaction<C: RpcChain>(
 
     // Validate expiry, if given.
     if let Some(expiry) = expiry
-        && expiry < 0
+        && (expiry < 0 || expiry > i64::from(u32::MAX))
     {
         return Err(rpc_invalid_error("Expiry out of range"));
     }
@@ -1664,48 +1664,32 @@ pub fn handle_get_vote_info<C: RpcChain>(
     let params = &server.cfg.chain_params;
     let interval = i64::from(params.rule_change_activation_interval);
     let quorum = params.rule_change_activation_quorum;
-    let snapshot = server.cfg.chain.best_snapshot();
-
-    let agendas = server
+    let vote_snap = server
         .cfg
         .chain
-        .get_vote_info(&snapshot.hash, version)
-        .map_err(|failure| {
-            if failure.is_unknown_deployment_version {
-                return rpc_invalid_error(&format!("{version}: unrecognized vote version"));
+        .vote_info_snapshot(version)
+        .map_err(|err| match err {
+            crate::server::VoteInfoError::GetVoteInfo(failure) => {
+                if failure.is_unknown_deployment_version {
+                    rpc_invalid_error(&format!("{version}: unrecognized vote version"))
+                } else {
+                    rpc_internal_err(&failure.message, "Could not obtain vote info")
+                }
             }
-            rpc_internal_err(&failure.message, "Could not obtain vote info")
+            crate::server::VoteInfoError::Internal(context, msg) => rpc_internal_err(&msg, context),
         })?;
+    let snapshot = vote_snap.snapshot;
+    let total_votes = vote_snap.total_votes;
 
     let start_height = server.cfg.chain.calc_want_height(interval, snapshot.height) + 1;
     let end_height = server.cfg.chain.calc_want_height(interval, snapshot.height) + interval;
 
-    // We don't fail, we try to return the totals for this version.
-    let total_votes = server
-        .cfg
-        .chain
-        .count_vote_version(version)
-        .map_err(|e| rpc_internal_err(&e, "Could not count voter versions"))?;
-
-    let mut result_agendas = Vec::with_capacity(agendas.len());
-    for agenda in &agendas {
-        // Obtain status of agenda.
-        let state = server
-            .cfg
-            .chain
-            .next_threshold_state(&snapshot.hash, agenda.vote.id)
-            .map_err(|e| rpc_internal_err(&e, "Could not fetch next threshold state"))?;
-
+    let mut result_agendas = Vec::with_capacity(vote_snap.entries.len());
+    for (agenda, state, counts) in &vote_snap.entries {
         let mut quorum_progress = 0.0f64;
         let mut choice_counts: Vec<u32> = vec![0; agenda.vote.choices.len()];
         let mut choice_progress: Vec<f64> = vec![0.0; agenda.vote.choices.len()];
-        if state == crate::helpers::threshold::State::Started {
-            let counts = server
-                .cfg
-                .chain
-                .get_vote_counts(version, agenda.vote.id)
-                .map_err(|e| rpc_internal_err(&e, "Could not obtain vote count"))?;
-
+        if let Some(counts) = counts {
             // Calculate quorum.
             let mut qmin = quorum;
             let total_non_abstain = counts.total - counts.total_abstain;
@@ -2394,10 +2378,10 @@ pub fn handle_get_tx_out<C: RpcChain>(
         pk_script = tx_out.pk_script.clone();
         is_coinbase = dcroxide_standalone::is_coin_base_tx(mtx, is_treasury_enabled);
     } else {
-        let entry = server
+        let (entry_best, entry) = server
             .cfg
             .chain
-            .fetch_utxo_entry(&tx_hash, vout, tree)
+            .fetch_utxo_entry_with_tip(&tx_hash, vout, tree)
             .map_err(|e| rpc_internal_err(&e, "Failed to retrieve utxo entry"))?;
 
         // To match the behavior of the reference client, return nil
@@ -2413,8 +2397,8 @@ pub fn handle_get_tx_out<C: RpcChain>(
             return Ok(GoValue::Null);
         }
 
-        best_block_hash = best.hash.to_string();
-        confirmations = 1 + best.height - entry.block_height;
+        best_block_hash = entry_best.hash.to_string();
+        confirmations = 1 + entry_best.height - entry.block_height;
         value = entry.amount;
         script_version = entry.script_version;
         pk_script = entry.pk_script;
@@ -2466,11 +2450,10 @@ pub fn handle_get_tx_out_set_info<C: RpcChain>(
     server: &Server<C>,
     _cmd: &GoValue,
 ) -> Result<GoValue, RPCError> {
-    let best = server.cfg.chain.best_snapshot();
-    let stats = server
+    let (best, stats) = server
         .cfg
         .chain
-        .fetch_utxo_stats()
+        .fetch_utxo_stats_with_tip()
         .map_err(|e| rpc_internal_err(&e, ""))?;
 
     Ok(GoValue::Struct(vec![
@@ -3932,7 +3915,8 @@ pub fn handle_set_generate<C: RpcChain>(
             ));
         }
 
-        server.cfg.cpu_miner.set_num_workers(gen_proc_limit as i32);
+        let workers = gen_proc_limit.clamp(i64::from(i32::MIN), i64::from(i32::MAX)) as i32;
+        server.cfg.cpu_miner.set_num_workers(workers);
     }
     Ok(GoValue::Null)
 }

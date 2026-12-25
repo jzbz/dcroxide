@@ -1077,7 +1077,13 @@ impl<B: MixBlockChain> Pool<B> {
     }
 
     fn remove_session_internal(&mut self, sid: [u8; 32], tx_hash: Option<Hash>, success: bool) {
+        // Always purge any caller-supplied tx_hash mapping even if the
+        // session entry was already dropped earlier (e.g. by
+        // remove_confirmed_sessions or expire_messages_now).
         let Some(ses) = self.sessions.remove(&sid) else {
+            if let Some(tx_hash) = tx_hash {
+                self.sessions_by_tx_hash.remove(&tx_hash.0);
+            }
             return;
         };
 
@@ -1165,9 +1171,10 @@ impl<B: MixBlockChain> Pool<B> {
             if !self.sessions_by_tx_hash.is_empty() {
                 let tx_hash = tx.tx_hash();
                 if let Some(sid) = self.sessions_by_tx_hash.get(&tx_hash.0).copied() {
-                    self.remove_strikes_for_mix(tx);
+                    if self.sessions.contains_key(&sid) {
+                        self.remove_strikes_for_mix(tx);
+                    }
                     self.remove_session_internal(sid, Some(tx_hash), true);
-                    continue;
                 }
             }
 
@@ -1577,6 +1584,8 @@ impl<B: MixBlockChain> Pool<B> {
         for orphan_hash in orphan_hashes {
             self.remove_orphan(&orphan_hash, &pr.identity);
         }
+        // Match dcrd `removePR` unconditionally removing each PR outpoint
+        // (pinned by `mixpool_vectors.txt`).
         for utxo in &pr.utxos {
             self.out_points.remove(&op_key(&utxo.out_point));
         }
@@ -1723,10 +1732,16 @@ impl<B: MixBlockChain> Pool<B> {
                     return Err(rule(RuleKind::InvalidUTXOProof));
                 }
 
-                total_value += entry.amount();
+                let amt = entry.amount();
+                if amt <= 0 {
+                    return Err(rule(RuleKind::InvalidUTXOProof));
+                }
+                total_value = total_value
+                    .checked_add(amt)
+                    .ok_or_else(|| rule(RuleKind::InvalidUTXOProof))?;
             }
         }
-        if total_value != 0 && total_value != pr.input_value {
+        if self.utxo_fetcher.is_some() && total_value != pr.input_value {
             return Err(rule(RuleKind::InvalidUTXOProof));
         }
 

@@ -230,6 +230,18 @@ pub trait TemplateChain {
         flags: ScriptFlags,
         is_auto_revocations_enabled: bool,
     ) -> Result<(), String>;
+    /// Validate the transaction scripts with a precomputed transaction
+    /// hash so multi-input sighash computation avoids re-hashing `tx`.
+    fn validate_transaction_scripts_with_hash(
+        &self,
+        tx: &MsgTx,
+        _tx_hash: &Hash,
+        view: &UtxoView,
+        flags: ScriptFlags,
+        is_auto_revocations_enabled: bool,
+    ) -> Result<(), String> {
+        self.validate_transaction_scripts(tx, view, flags, is_auto_revocations_enabled)
+    }
     /// The script verification flags for the next block (dcrd
     /// `Policy.StandardVerifyFlags`).
     fn standard_verify_flags(&self) -> Result<ScriptFlags, String>;
@@ -1335,8 +1347,9 @@ impl<'p, C: TemplateChain, S: TemplateTxSource> BlkTmplGenerator<'p, C, S> {
                         mining_view.reject(&bundled_tx.tx_hash);
                         continue 'next_priority_queue_item;
                     }
-                    if let Err(e) = self.chain.validate_transaction_scripts(
+                    if let Err(e) = self.chain.validate_transaction_scripts_with_hash(
                         &bundled_tx.tx,
+                        &bundled_tx.tx_hash,
                         &block_utxos,
                         script_flags,
                         is_auto_revocations_enabled,

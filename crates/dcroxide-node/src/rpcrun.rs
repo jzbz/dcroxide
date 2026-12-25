@@ -674,6 +674,111 @@ impl RpcChain for NodeRpcChain {
         }))
     }
 
+    fn fetch_utxo_entry_with_tip(
+        &self,
+        tx_hash: &Hash,
+        index: u32,
+        tree: i8,
+    ) -> Result<(RpcBestState, Option<dcroxide_rpc::server::RpcUtxoEntry>), String> {
+        use dcroxide_stake::TxType;
+        let outpoint = dcroxide_wire::OutPoint {
+            hash: *tx_hash,
+            index,
+            tree,
+        };
+        let chain = self.chain.lock().expect("chain mutex poisoned");
+        let best = chain.best_snapshot();
+        let snap = RpcBestState {
+            hash: best.hash,
+            prev_hash: best.prev_hash,
+            height: best.height,
+            bits: best.bits,
+            next_stake_diff: best.next_stake_diff,
+            total_subsidy: best.total_subsidy,
+            block_size: best.block_size,
+            num_txns: best.num_txns,
+        };
+        let entry =
+            chain
+                .fetch_utxo_entry(&outpoint)
+                .map(|entry| dcroxide_rpc::server::RpcUtxoEntry {
+                    amount: entry.amount(),
+                    script_version: entry.script_version(),
+                    pk_script: entry.pk_script().to_vec(),
+                    block_height: entry.block_height(),
+                    is_coinbase: entry.is_coin_base(),
+                    is_spent: entry.is_spent(),
+                    tx_type: match entry.transaction_type() {
+                        1 => TxType::SStx,
+                        2 => TxType::SSGen,
+                        3 => TxType::SSRtx,
+                        4 => TxType::TAdd,
+                        5 => TxType::TSpend,
+                        6 => TxType::TreasuryBase,
+                        _ => TxType::Regular,
+                    },
+                    ticket_minimal_outputs: entry.ticket_minimal_outputs(),
+                });
+        Ok((snap, entry))
+    }
+
+    fn fetch_utxo_stats_with_tip(
+        &self,
+    ) -> Result<(RpcBestState, dcroxide_rpc::server::RpcUtxoStats), String> {
+        // Flush the cache, snapshot best_snapshot(), and open the redb
+        // MVCC read transaction under ONE hold of the chain lock so the
+        // unlocked UTXO walk below observes the exact tip reported by
+        // `best` without holding `chain.lock()` across the walk.
+        let (snap, read_tx) = {
+            let mut chain = self.chain.lock().expect("chain mutex poisoned");
+            chain
+                .flush_utxo_cache_for_stats()
+                .map_err(|e| e.to_string())?;
+            let best = chain.best_snapshot();
+            let snap = RpcBestState {
+                hash: best.hash,
+                prev_hash: best.prev_hash,
+                height: best.height,
+                bits: best.bits,
+                next_stake_diff: best.next_stake_diff,
+                total_subsidy: best.total_subsidy,
+                block_size: best.block_size,
+                num_txns: best.num_txns,
+            };
+            let read_tx = match &chain.db {
+                Some(db) => Some(db.begin(false).map_err(|e| e.to_string())?),
+                None => {
+                    let stats = chain.fetch_utxo_stats().map_err(|e| e.to_string())?;
+                    return Ok((
+                        snap,
+                        dcroxide_rpc::server::RpcUtxoStats {
+                            utxos: stats.utxos,
+                            transactions: stats.transactions,
+                            size: stats.size,
+                            total: stats.total,
+                            serialized_hash: stats.serialized_hash,
+                        },
+                    ));
+                }
+            };
+            (snap, read_tx)
+        };
+        let tx = read_tx.expect("db branch returned above");
+        let stats_res = dcroxide_blockchain::process::Chain::utxo_stats_from_tx(&tx);
+        let _ = tx.rollback();
+        let stats = stats_res.map_err(|e| e.to_string())?;
+        Ok((
+            snap,
+            dcroxide_rpc::server::RpcUtxoStats {
+                utxos: stats.utxos,
+                transactions: stats.transactions,
+                size: stats.size,
+                total: stats.total,
+                serialized_hash: stats.serialized_hash,
+            },
+        ))
+    }
+
     fn fetch_utxo_stats(&self) -> Result<dcroxide_rpc::server::RpcUtxoStats, String> {
         // Split the way dcrd's FetchStats does: force the cache out to
         // the backend under exclusive access, then walk the backend
@@ -890,6 +995,77 @@ impl RpcChain for NodeRpcChain {
             total: counts.total,
             total_abstain: counts.total_abstain,
             vote_choices: counts.vote_choices,
+        })
+    }
+
+    fn vote_info_snapshot(
+        &self,
+        version: u32,
+    ) -> Result<dcroxide_rpc::server::RpcVoteInfoSnapshot, dcroxide_rpc::server::VoteInfoError>
+    {
+        use dcroxide_blockchain::thresholdstate::ThresholdState;
+        use dcroxide_rpc::helpers::threshold::State;
+        use dcroxide_rpc::server::{
+            RpcVoteCounts, RpcVoteInfoSnapshot, VoteInfoError, VoteInfoFailure,
+        };
+
+        let chain = self.chain.lock().expect("chain mutex poisoned");
+        let best = chain.best_snapshot();
+        let snapshot = RpcBestState {
+            hash: best.hash,
+            prev_hash: best.prev_hash,
+            height: best.height,
+            bits: best.bits,
+            next_stake_diff: best.next_stake_diff,
+            total_subsidy: best.total_subsidy,
+            block_size: best.block_size,
+            num_txns: best.num_txns,
+        };
+        let agendas = chain
+            .get_vote_info(&snapshot.hash, version, &self.params)
+            .map(|info| info.agendas)
+            .map_err(|e| {
+                VoteInfoError::GetVoteInfo(VoteInfoFailure {
+                    is_unknown_deployment_version: e.kind
+                        == RuleErrorKind::UnknownDeploymentVersion,
+                    message: e.description,
+                })
+            })?;
+        let total_votes = chain.count_vote_version(version, &self.params);
+        let mut entries = Vec::with_capacity(agendas.len());
+        for agenda in agendas {
+            let tuple = chain
+                .next_threshold_state(&snapshot.hash, agenda.vote.id, &self.params)
+                .map_err(|e| {
+                    VoteInfoError::Internal("Could not fetch next threshold state", e.description)
+                })?;
+            let state = match tuple.state {
+                ThresholdState::Defined => State::Defined,
+                ThresholdState::Started => State::Started,
+                ThresholdState::LockedIn => State::LockedIn,
+                ThresholdState::Failed => State::Failed,
+                ThresholdState::Active => State::Active,
+            };
+            let counts = if state == State::Started {
+                let c = chain
+                    .get_vote_counts(version, agenda.vote.id, &self.params)
+                    .map_err(|e| {
+                        VoteInfoError::Internal("Could not obtain vote count", e.description)
+                    })?;
+                Some(RpcVoteCounts {
+                    total: c.total,
+                    total_abstain: c.total_abstain,
+                    vote_choices: c.vote_choices,
+                })
+            } else {
+                None
+            };
+            entries.push((agenda, state, counts));
+        }
+        Ok(RpcVoteInfoSnapshot {
+            snapshot,
+            total_votes,
+            entries,
         })
     }
 
@@ -2876,9 +3052,9 @@ pub fn load_or_generate_cert_pair(
     // problem, not a confidentiality one, since anyone able to write it
     // can swap the identity the node serves.  Only observable under an
     // unusual umask, so no test here pins it; the mode is the guard.
-    crate::secretfile::write_with_mode(cert_path, &pair.cert, 0o644)
+    crate::secretfile::create_new_with_mode(cert_path, &pair.cert, 0o644)
         .map_err(|e| format!("unable to write the RPC certificate: {e}"))?;
-    if let Err(e) = crate::secretfile::write_owner_only(key_path, &pair.key) {
+    if let Err(e) = crate::secretfile::create_new_owner_only(key_path, &pair.key) {
         let _ = std::fs::remove_file(cert_path);
         return Err(format!("unable to write the RPC key: {e}"));
     }
@@ -3476,7 +3652,12 @@ fn accept_loop(
                 // to make room, so a stalled flood — not the arriving
                 // client — pays for the admission; only past the
                 // reserve is the connection dropped here.
-                let Some(slot) = pre_auth.admit(stream.try_clone().ok(), &peer) else {
+                // Require a cloned eviction handle so PreAuthGate can
+                // always close the oldest stalled connection under load.
+                let Ok(evict_sock) = stream.try_clone() else {
+                    continue;
+                };
+                let Some(slot) = pre_auth.admit(Some(evict_sock), &peer) else {
                     continue;
                 };
                 // The connection's whole handshake is bounded by
@@ -3497,9 +3678,16 @@ fn accept_loop(
                 // bound over the handshake phase, closing the socket at
                 // the deadline (Go's ReadTimeout; the per-receive
                 // budget alone cannot bound the TLS record loop).
+                // Drop the connection if the watchdog cannot be armed
+                // rather than running an unbounded TLS handshake.
                 let now = Instant::now();
                 let deadline = now.checked_add(RPC_AUTH_TIMEOUT).unwrap_or(now);
-                let watchdog = arm_handshake_watchdog(stream.try_clone().ok(), deadline);
+                let Ok(watchdog_sock) = stream.try_clone() else {
+                    continue;
+                };
+                let Ok(watchdog) = try_arm_handshake_watchdog(watchdog_sock, deadline) else {
+                    continue;
+                };
                 // A third handle: the request-cancellation watchdog
                 // peeks at it to notice a client that hangs up while its
                 // handler is queued behind another.
@@ -3743,34 +3931,46 @@ struct HandshakeWatchdog {
 }
 
 /// Arm a watchdog that shuts the socket down at the deadline unless
-/// disarmed first.  With no socket handle (a failed `try_clone`) the
-/// watchdog is inert and the per-receive budget alone bounds the
-/// plaintext path.
-fn arm_handshake_watchdog(sock: Option<TcpStream>, deadline: Instant) -> HandshakeWatchdog {
+/// disarmed first.  Returns an error if the watchdog thread cannot be
+/// spawned so callers (especially TLS listeners) can drop the
+/// connection instead of running without a wall-clock bound.
+fn try_arm_handshake_watchdog(
+    sock: TcpStream,
+    deadline: Instant,
+) -> std::io::Result<HandshakeWatchdog> {
     let state = Arc::new((Mutex::new(false), std::sync::Condvar::new()));
-    if let Some(sock) = sock {
-        let thread_state = Arc::clone(&state);
-        // A failed spawn (thread exhaustion under an accept flood)
-        // degrades to an inert watchdog rather than panicking the
-        // accept loop; the per-receive budget still bounds the
-        // plaintext path.
-        let _ = thread::Builder::new().spawn(move || {
-            let (done, bell) = &*thread_state;
-            let mut done = done.lock().unwrap_or_else(|poisoned| poisoned.into_inner());
-            while !*done {
-                let remaining = deadline.saturating_duration_since(Instant::now());
-                if remaining.is_zero() {
-                    let _ = sock.shutdown(Shutdown::Both);
-                    return;
-                }
-                let (guard, _) = bell
-                    .wait_timeout(done, remaining)
-                    .unwrap_or_else(|poisoned| poisoned.into_inner());
-                done = guard;
+    let thread_state = Arc::clone(&state);
+    thread::Builder::new().spawn(move || {
+        let (done, bell) = &*thread_state;
+        let mut done = done.lock().unwrap_or_else(|poisoned| poisoned.into_inner());
+        while !*done {
+            let remaining = deadline.saturating_duration_since(Instant::now());
+            if remaining.is_zero() {
+                let _ = sock.shutdown(Shutdown::Both);
+                return;
             }
-        });
+            let (guard, _) = bell
+                .wait_timeout(done, remaining)
+                .unwrap_or_else(|poisoned| poisoned.into_inner());
+            done = guard;
+        }
+    })?;
+    Ok(HandshakeWatchdog { state })
+}
+
+/// Arm a watchdog that shuts the socket down at the deadline unless
+/// disarmed first.  Test helper that degrades to an inert handle when
+/// no socket is provided or thread spawn fails.
+#[cfg(test)]
+fn arm_handshake_watchdog(sock: Option<TcpStream>, deadline: Instant) -> HandshakeWatchdog {
+    if let Some(sock) = sock
+        && let Ok(wd) = try_arm_handshake_watchdog(sock, deadline)
+    {
+        return wd;
     }
-    HandshakeWatchdog { state }
+    HandshakeWatchdog {
+        state: Arc::new((Mutex::new(false), std::sync::Condvar::new())),
+    }
 }
 
 impl HandshakeWatchdog {
@@ -3878,6 +4078,44 @@ fn read_exact_by_deadline<S: Read + SocketTimeout>(
         }
     }
     true
+}
+
+/// Maximum per-step allocation increment when reading an HTTP body of
+/// declared `Content-Length`, so a client declaring a 16 MiB body and
+/// stalling cannot force an immediate 16 MiB zero-filled allocation.
+const HTTP_BODY_READ_CHUNK: usize = 64 * 1024;
+
+/// Read exactly `target_len` bytes into a freshly grown `Vec<u8>` under
+/// the absolute `deadline`, growing only as payload bytes actually
+/// arrive.
+fn read_vec_by_deadline<S: Read + SocketTimeout>(
+    stream: &mut S,
+    target_len: usize,
+    deadline: Instant,
+) -> Option<Vec<u8>> {
+    let mut body = Vec::with_capacity(target_len.min(HTTP_BODY_READ_CHUNK));
+    let mut scratch = [0u8; 16 * 1024];
+    while body.len() < target_len {
+        let remaining = deadline.saturating_duration_since(Instant::now());
+        if remaining.is_zero() {
+            return None;
+        }
+        stream.set_socket_read_timeout(Some(remaining.min(RPC_READ_POLL_INTERVAL)));
+        let want = target_len.saturating_sub(body.len()).min(scratch.len());
+        match stream.read(&mut scratch[..want]) {
+            Ok(0) => return None,
+            Ok(n) => body.extend_from_slice(&scratch[..n]),
+            Err(ref e) if e.kind() == std::io::ErrorKind::Interrupted => continue,
+            Err(ref e)
+                if e.kind() == std::io::ErrorKind::WouldBlock
+                    || e.kind() == std::io::ErrorKind::TimedOut =>
+            {
+                continue;
+            }
+            Err(_) => return None,
+        }
+    }
+    Some(body)
 }
 
 /// Read and discard up to `remaining` declared body bytes under the
@@ -6292,12 +6530,13 @@ fn serve_rpc_connection<S: Read + Write + SocketTimeout + Send>(
     // reading the answer.
     let body = match body_framing(&head) {
         BodyFraming::Length => {
-            // Read the authenticated body under the same absolute
-            // deadline.
-            let mut body = vec![0u8; head.content_length.min(RPC_READ_LIMIT_AUTHENTICATED)];
-            if !read_exact_by_deadline(&mut stream, &mut body, deadline) {
+            // Read the authenticated body incrementally under the same
+            // absolute deadline so declaring a large Content-Length and
+            // stalling cannot pre-allocate up to 16 MiB.
+            let target_len = head.content_length.min(RPC_READ_LIMIT_AUTHENTICATED);
+            let Some(body) = read_vec_by_deadline(&mut stream, target_len, deadline) else {
                 return;
-            }
+            };
             let rest = head.content_length.saturating_sub(body.len());
             if rest > 0 && !head.close && rest <= POST_RESPONSE_DRAIN_LIMIT {
                 watchdog.disarm();

@@ -57,16 +57,18 @@
 //!
 //! The last two are guesses; a ticket's change and a treasury spend's
 //! payouts are missed.  Each candidate input gets one guess and costs the
-//! lane one `SigHashAll` witness hash and at most three signature
-//! verifications (`n <= 3`), whatever the block holds.  Under `SigHashAll`
-//! the signature hash takes the transaction's prefix from its hash, which
-//! the reader computed, and hashes afresh only the transaction's witness
-//! serialization; any other hash type serializes and hashes the whole
-//! prefix again for each input, which a block the chain would refuse for
-//! its size before running any script could make cost the square of its
-//! inputs.  Arbitrary P2SH scripts and multisig thresholds above `n = 3`
-//! remain excluded so one input cannot make the lane verify up to twenty
-//! signatures ahead of connect-time sig-op checks.
+//! lane at most three signature verifications (`n <= 3`), whatever the
+//! block holds.  Under `SigHashAll` the signature hash takes the
+//! transaction's prefix from its hash, which the reader computed, and
+//! hashes afresh the transaction's witness serialization (linear in the
+//! transaction's input count, so `candidates` skips transactions with
+//! excessive inputs and caps total candidates per block at
+//! `MAX_SIG_OPS_PER_BLOCK`); any other hash type serializes and hashes
+//! the whole prefix again for each input, which a block the chain would
+//! refuse for its size before running any script could make cost the
+//! square of its inputs.  Arbitrary P2SH scripts and multisig thresholds
+//! above `n = 3` remain excluded so one input cannot make the lane verify
+//! up to twenty signatures ahead of connect-time sig-op checks.
 //!
 //! # Where it runs
 //!
@@ -437,12 +439,24 @@ struct Candidate {
     tag: Option<u8>,
 }
 
+/// Maximum candidate inputs pre-verified per block (bounded by the
+/// consensus block signature-operation limit).
+const MAX_PREVERIFY_CANDIDATES: usize = crate::validate::MAX_SIG_OPS_PER_BLOCK as usize;
+
+/// Maximum input count of a single transaction eligible for speculative
+/// pre-verification, bounding O(N^2) `SigHashAll` witness hashing ahead
+/// of connect-time checks.
+const MAX_PREVERIFY_TX_INPUTS: usize = 1024;
+
 /// The inputs of `block` that get a guess, the stake tree's first, in
 /// the order the connect checks run them.
 fn candidates(block: &MsgBlock) -> Vec<Candidate> {
     let mut found = Vec::new();
-    for (stake, txs) in [(true, &block.stransactions), (false, &block.transactions)] {
+    'trees: for (stake, txs) in [(true, &block.stransactions), (false, &block.transactions)] {
         for (tx_idx, tx) in txs.iter().enumerate() {
+            if tx.tx_in.len() > MAX_PREVERIFY_TX_INPUTS {
+                continue;
+            }
             for (tx_in_idx, tx_in) in tx.tx_in.iter().enumerate() {
                 let prev = &tx_in.previous_out_point;
                 if prev.index == u32::MAX || !has_guessable_template(&tx_in.signature_script) {
@@ -461,6 +475,9 @@ fn candidates(block: &MsgBlock) -> Vec<Candidate> {
                     tx_in_idx,
                     tag,
                 });
+                if found.len() >= MAX_PREVERIFY_CANDIDATES {
+                    break 'trees;
+                }
             }
         }
     }
@@ -928,6 +945,12 @@ impl Preverifier {
     pub fn submit(&self, block: &HashedBlock) -> Option<Ticket> {
         let height = i64::from(block.block().header.height);
         if height <= self.floor() {
+            return None;
+        }
+        // Skip blocks that already failed context-free data sanity or
+        // exceed the block sig-op limit under every agenda state so
+        // pre-verification does not spend CPU on doomed blocks.
+        if block.data_sanity_failed() || !block.sig_ops_within_limit() {
             return None;
         }
         self.submit_hashed(block.block(), block.tx_hashes())

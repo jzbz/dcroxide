@@ -282,7 +282,7 @@ fn row_helpers_key_by_height_then_hash() {
 
     db.view(|tx| {
         for (i, &(height, hash)) in blocks.iter().enumerate() {
-            let journal = db_fetch_spend_journal_entry(tx, &hash, height);
+            let journal = db_fetch_spend_journal_entry(tx, &hash, height).expect("read");
             assert_eq!(journal, Some(vec![i as u8]));
             let got = db_fetch_raw_gcs_filter(tx, &hash, height).expect("read");
             assert_eq!(got.as_deref(), Some(filter.bytes()));
@@ -293,7 +293,10 @@ fn row_helpers_key_by_height_then_hash() {
 
             // Under any other height the block has no rows.
             let other = height.wrapping_add(1);
-            assert_eq!(db_fetch_spend_journal_entry(tx, &hash, other), None);
+            assert_eq!(
+                db_fetch_spend_journal_entry(tx, &hash, other).expect("read"),
+                None
+            );
             assert_eq!(
                 db_fetch_raw_gcs_filter(tx, &hash, other).expect("read"),
                 None

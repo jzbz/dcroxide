@@ -828,6 +828,20 @@ impl ServeHooks for InboundHooks {
         }
     }
 
+    fn accepts_mix_messages(&self) -> bool {
+        match self {
+            InboundHooks::Server(handler) => handler.accepts_mix_messages(),
+            InboundHooks::NoOp => true,
+        }
+    }
+
+    fn read_ahead_guard(&self) -> Option<Arc<dyn Fn() -> bool + Send + Sync>> {
+        match self {
+            InboundHooks::Server(handler) => handler.read_ahead_guard(),
+            InboundHooks::NoOp => None,
+        }
+    }
+
     fn on_disconnected(&mut self, peer: &Mutex<Peer>) {
         if let InboundHooks::Server(handler) = self {
             handler.on_disconnected(peer);

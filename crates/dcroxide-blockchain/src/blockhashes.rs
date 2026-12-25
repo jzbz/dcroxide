@@ -507,6 +507,30 @@ impl HashedBlock {
         self.data_sanity.as_deref()
     }
 
+    /// Whether the block's cached context-free data sanity verdict
+    /// already failed.
+    #[cfg(any(test, feature = "std"))]
+    pub(crate) fn data_sanity_failed(&self) -> bool {
+        self.data_sanity
+            .as_deref()
+            .is_some_and(|v| v.result.is_err())
+    }
+
+    /// Whether at least one of the block's two cached signature-operation
+    /// counts (treasury inactive / active) fits within
+    /// [`crate::validate::MAX_SIG_OPS_PER_BLOCK`].
+    #[cfg(any(test, feature = "std"))]
+    pub(crate) fn sig_ops_within_limit(&self) -> bool {
+        let limit = crate::validate::MAX_SIG_OPS_PER_BLOCK;
+        self.sig_ops
+            .treasury_inactive
+            .is_some_and(|c| i64::from(c) <= limit)
+            || self
+                .sig_ops
+                .treasury_active
+                .is_some_and(|c| i64::from(c) <= limit)
+    }
+
     /// Keep the bytes the block was decoded from, `buf[block_at..]`, as
     /// its record for the block files, laid out in that buffer for
     /// `network` ([`BlockRecord::lay_out`], which needs

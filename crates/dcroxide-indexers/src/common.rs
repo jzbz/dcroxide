@@ -189,6 +189,11 @@ pub trait Indexer: Send {
         Ok(())
     }
 
+    /// Roll back any in-memory state mutated during
+    /// [`Self::process_notification`] / [`Self::process_prepared_notification`]
+    /// if the enclosing `db_tx.commit()` fails.
+    fn rollback_uncommitted(&mut self) {}
+
     /// Subscribe for the next index sync update.
     fn wait_for_sync(&mut self) -> SyncWaiter;
 
@@ -262,7 +267,7 @@ pub(crate) fn db_fetch_indexer_tip(
             ),
         )
     })?;
-    let serialized = indexes_bucket.get(idx_key).unwrap_or_default();
+    let serialized = indexes_bucket.try_get(idx_key)?.unwrap_or_default();
     if serialized.is_empty() {
         return Err(make_db_err(
             dcroxide_database::ErrorKind::ValueNotFound,
@@ -368,12 +373,12 @@ pub(crate) fn db_fetch_indexer_version(
 /// `existsIndex`).
 pub(crate) fn exists_index(db: &Database, idx_key: &[u8]) -> Result<bool, IdxError> {
     let db_tx = db.begin(false)?;
-    let exists = db_tx
-        .metadata()
-        .bucket(INDEX_TIPS_BUCKET_NAME)
-        .is_some_and(|bucket| bucket.get(idx_key).is_some());
-    db_tx.rollback()?;
-    Ok(exists)
+    let exists = match db_tx.metadata().bucket(INDEX_TIPS_BUCKET_NAME) {
+        Some(bucket) => bucket.try_get(idx_key).map(|v| v.is_some()),
+        None => Ok(false),
+    };
+    let _ = db_tx.rollback();
+    Ok(exists?)
 }
 
 /// Deletions per database update, matching the `maxDeletions` constant
@@ -414,7 +419,7 @@ pub(crate) fn incremental_flat_drop(
             let Some(bucket) = meta.bucket(idx_key) else {
                 return Ok(());
             };
-            let mut cursor = bucket.cursor_window(resume.as_deref(), max_deletions as usize);
+            let mut cursor = bucket.try_cursor_window(resume.as_deref(), max_deletions as usize)?;
             let mut ok = cursor.first();
             while ok {
                 // Captured before the delete: a nested-bucket row that
@@ -596,11 +601,14 @@ pub(crate) fn finish_drop(
 ) -> Result<(), IdxError> {
     let db = indexer.db();
     let db_tx = db.begin(false)?;
-    let drop = db_tx
-        .metadata()
-        .bucket(INDEX_TIPS_BUCKET_NAME)
-        .is_some_and(|bucket| bucket.get(&index_drop_key(indexer.key())).is_some());
-    db_tx.rollback()?;
+    let drop = match db_tx.metadata().bucket(INDEX_TIPS_BUCKET_NAME) {
+        Some(bucket) => bucket
+            .try_get(&index_drop_key(indexer.key()))
+            .map(|v| v.is_some()),
+        None => Ok(false),
+    };
+    let _ = db_tx.rollback();
+    let drop = drop?;
 
     // Nothing to do if the index does not need dropping.
     if !drop {
@@ -632,7 +640,7 @@ pub(crate) fn create_index(indexer: &dyn Indexer, genesis_hash: &Hash) -> Result
 
         // Nothing to do if the index tip already exists.
         let idx_key = indexer.key();
-        if indexes_bucket.get(idx_key).is_some() {
+        if indexes_bucket.try_get(idx_key)?.is_some() {
             return Ok(());
         }
 

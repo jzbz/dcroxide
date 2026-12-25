@@ -296,7 +296,7 @@ impl Node {
         let height = block.header.height;
         db.view(|tx| {
             assert_eq!(
-                db_fetch_spend_journal_entry(tx, &hash, height),
+                db_fetch_spend_journal_entry(tx, &hash, height).expect("read"),
                 None,
                 "the spend journal entry of {hash} was not removed"
             );
