@@ -6206,10 +6206,12 @@ impl Chain {
 
         // Skip the more expensive validation checks when the block is
         // an ancestor of the assumed valid block or a bulk import.
-        // Defer setting `BlockStatus::VALIDATED` until `maybe_accept_blocks`
-        // actually accepts `node`, so a non-marking error (e.g.
-        // `BadMerkleRoot` or a transient read fault) cannot leave
-        // `VALIDATED` set ahead of `reorganize_chain`.
+        // Defer setting `BlockStatus::VALIDATED` until after
+        // `maybe_accept_block_data_with_hashes` and `maybe_accept_blocks`
+        // succeed for `node` (or until `maybe_accept_block_data_with_hashes`
+        // succeeds when `node` is still unlinked behind a missing parent),
+        // so a non-marking error (e.g. `BadMerkleRoot` or a transient read
+        // fault) cannot leave `VALIDATED` set ahead of `reorganize_chain`.
         let fast_add = self.bulk_import_mode || self.is_assume_valid_ancestor(node);
 
         // Accept the block data and determine the blocks now eligible
@@ -6237,9 +6239,13 @@ impl Chain {
         // chain candidate and attempt to reorganize to it regardless
         // of any acceptance failure, exactly like dcrd.
         let mut final_errs = Vec::new();
+        let node_was_linked = linked.contains(&node);
         let (accepted, accept_err) =
             self.maybe_accept_blocks(linked, fast_add, adjusted_time_unix, params);
-        if fast_add && accepted.contains(&node) && !self.store.node(node).status.known_invalid() {
+        if fast_add
+            && (!node_was_linked || accepted.contains(&node))
+            && !self.store.node(node).status.known_invalid()
+        {
             self.index
                 .set_status_flags(&mut self.store, node, BlockStatus::VALIDATED);
         }
