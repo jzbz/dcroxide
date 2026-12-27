@@ -56,12 +56,11 @@ pub struct UtxoEntry {
     pub(crate) pk_script: PkScript,
     /// The serialized minimal outputs of the ticket purchase, kept when
     /// this entry is a ticket submission output (dcrd
-    /// `ticketMinimalOutputs.data`).  A boxed slice rather than a
-    /// vector: the eight bytes it saves keep the entry at the size it
-    /// had before the script moved in place (72 bytes on 64-bit
-    /// targets), and with it the nodes of the view's and the cache's
-    /// maps.
-    pub(crate) ticket_min_outs: Option<Box<[u8]>>,
+    /// `ticketMinimalOutputs.data`).  Double-boxed so the `Option` is an
+    /// 8-byte thin pointer (with niche) instead of a 16-byte fat pointer,
+    /// shrinking `UtxoEntry` from 72 B to a single 64-byte cache line for
+    /// the >95% of entries that are not ticket submissions.
+    pub(crate) ticket_min_outs: Option<Box<Box<[u8]>>>,
     pub(crate) block_height: u32,
     pub(crate) block_index: u32,
     pub(crate) script_version: u16,
@@ -138,7 +137,7 @@ impl UtxoEntry {
         UtxoEntry {
             amount,
             pk_script,
-            ticket_min_outs,
+            ticket_min_outs: ticket_min_outs.map(Box::new),
             block_height,
             block_index,
             script_version,
@@ -223,15 +222,14 @@ impl UtxoEntry {
     /// The serialized minimal outputs of the ticket purchase when this
     /// entry is a ticket submission output.
     pub fn ticket_minimal_outputs_data(&self) -> Option<&[u8]> {
-        self.ticket_min_outs.as_deref()
+        self.ticket_min_outs.as_deref().map(Box::as_ref)
     }
 
     /// The decoded minimal outputs of the ticket purchase when this
     /// entry is a ticket submission output; `None` for every other
     /// output type (dcrd `TicketMinimalOutputs`).
     pub fn ticket_minimal_outputs(&self) -> Option<Vec<dcroxide_stake::MinimalOutput>> {
-        self.ticket_min_outs
-            .as_ref()
+        self.ticket_minimal_outputs_data()
             .map(|data| crate::chainio::deserialize_to_minimal_outputs(data).0)
     }
 }
@@ -240,14 +238,14 @@ impl UtxoEntry {
 mod tests {
     use super::*;
 
-    /// Holding the script in place does not grow the entry: the maps
-    /// of the view and the cache keep nodes of the same size, and the
-    /// cache's `Option` still costs nothing.
+    /// Holding the script in place and double-boxing the rare
+    /// `ticket_min_outs` keeps `UtxoEntry` (and `Option<UtxoEntry>`) in a
+    /// single 64-byte cache line on 64-bit targets.
     #[cfg(target_pointer_width = "64")]
     #[test]
     fn an_entry_keeps_its_size() {
-        assert_eq!(core::mem::size_of::<UtxoEntry>(), 72);
-        assert_eq!(core::mem::size_of::<Option<UtxoEntry>>(), 72);
+        assert_eq!(core::mem::size_of::<UtxoEntry>(), 64);
+        assert_eq!(core::mem::size_of::<Option<UtxoEntry>>(), 64);
     }
 
     /// The vector forms [`UtxoEntry::new`] takes land as the same

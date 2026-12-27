@@ -22,9 +22,9 @@ count-header-hashes = []
 [dependencies]
 dcroxide-chainhash = { path = "../dcroxide-chainhash" }
 dcroxide-crypto = { path = "../dcroxide-crypto" }
-blake3 = { version = "1", default-features = false, features = ["pure"] }
 
 [dev-dependencies]
+blake3 = { version = "1", default-features = false, features = ["pure"] }
 dcroxide-testutil = { path = "../dcroxide-testutil" }
 proptest = "1"
 serde_json = "1"

@@ -183,7 +183,15 @@ fn render_as_dcrd(terminal_columns: usize) -> String {
         HELP_VECTOR_HOME,
         terminal_columns,
     );
-    String::from_utf8(rendered).expect("the vector home renders as UTF-8")
+    let rendered = String::from_utf8(rendered).expect("the vector home renders as UTF-8");
+    // dcroxide intentionally raises `--utxocachemaxsize` from dcrd's 150 MiB to
+    // 450 MiB; assert the actual default and normalize back for go-flags layout
+    // comparison.
+    assert!(
+        rendered.contains("(default: 450)"),
+        "rendered help must advertise dcroxide's 450 MiB default"
+    );
+    rendered.replace("(default: 450)", "(default: 150)")
 }
 
 /// The rendered help matches go-flags' output for dcrd's option

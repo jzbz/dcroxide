@@ -784,8 +784,9 @@ impl Immutable {
                 // The key is smaller: n and its right subtree go to the
                 // right part, and its left subtree is split further.
                 let n = Arc::make_mut(right_end.insert(n));
+                let orig_right = n.size - 1 - n.left_size;
                 n.size = right_part;
-                right_part -= 1 + subtree_size(&n.right);
+                right_part -= 1 + orig_right;
                 n.left_size = right_part;
                 rest = n.left.take();
                 right_end = &mut n.left;
@@ -964,24 +965,124 @@ impl Immutable {
         }
     }
 
+    /// Minimum height (root priority) present in this treap, in `O(1)`.
+    #[inline]
+    pub fn min_height(&self) -> Option<u32> {
+        self.root.as_deref().map(|n| n.priority)
+    }
+
+    /// Look up multiple keys by rank simultaneously, interleaving up to 8
+    /// independent treap descents in lockstep so the CPU's out-of-order
+    /// memory pipeline overlaps cache misses across all queries.
+    ///
+    /// # Panics
+    ///
+    /// Panics if `idxs.len() != out.len()` or any index is `>= self.len()`.
+    #[allow(
+        clippy::arithmetic_side_effects,
+        reason = "each index is checked < self.len(); rank updates subtract left_size + 1 only when rank > left_size"
+    )]
+    pub fn get_keys_by_indices(&self, idxs: &[usize], out: &mut [Key]) {
+        assert_eq!(idxs.len(), out.len());
+        let Some(root) = self.root.as_deref() else {
+            assert!(idxs.is_empty(), "treap index out of bounds on empty treap");
+            return;
+        };
+
+        let mut base = 0usize;
+        while base < idxs.len() {
+            let m = 8.min(idxs.len() - base);
+            let mut cur: [Option<&TreapNode>; 8] = [None; 8];
+            let mut rem: [u32; 8] = [0; 8];
+            let mut active = m;
+            for k in 0..m {
+                let idx = idxs[base + k];
+                assert!(
+                    idx < self.count,
+                    "treap index {idx} out of bounds ({})",
+                    self.count
+                );
+                cur[k] = Some(root);
+                rem[k] = idx as u32;
+            }
+            while active > 0 {
+                for k in 0..m {
+                    let Some(n) = cur[k] else { continue };
+                    let ls = n.left_size;
+                    if rem[k] < ls {
+                        cur[k] = n.left.as_deref();
+                    } else if rem[k] == ls {
+                        out[base + k] = n.key;
+                        cur[k] = None;
+                        active -= 1;
+                    } else {
+                        rem[k] -= ls + 1;
+                        cur[k] = n.right.as_deref();
+                    }
+                }
+            }
+            base += m;
+        }
+    }
+
     /// Call the function with every key/value pair whose height is
     /// less than the given height, in key order, exploiting the heap
     /// property (dcrd `ForEachByHeight`).
-    pub fn for_each_by_height(
-        &self,
+    pub fn for_each_by_height<'a>(
+        &'a self,
         height_less_than: u32,
         mut f: impl FnMut(&Key, &Value) -> bool,
     ) {
-        let mut parents: Vec<&TreapNode> = Vec::new();
-        let mut node = self.root.as_deref();
+        let Some(root) = self.root.as_deref() else {
+            return;
+        };
+        if root.priority >= height_less_than {
+            return;
+        }
+        let mut stack = [root; 64];
+        let mut top = 0usize;
+        let mut overflow: Vec<&TreapNode> = Vec::new();
+
+        let push = |n: &'a TreapNode,
+                    stack: &mut [&'a TreapNode; 64],
+                    top: &mut usize,
+                    overflow: &mut Vec<&'a TreapNode>| {
+            if *top < 64 {
+                stack[*top] = n;
+                #[allow(clippy::arithmetic_side_effects, reason = "*top < 64")]
+                {
+                    *top += 1;
+                }
+            } else {
+                overflow.push(n);
+            }
+        };
+        let pop = |stack: &[&'a TreapNode; 64],
+                   top: &mut usize,
+                   overflow: &mut Vec<&'a TreapNode>|
+         -> Option<&'a TreapNode> {
+            if let Some(n) = overflow.pop() {
+                return Some(n);
+            }
+            if *top > 0 {
+                #[allow(clippy::arithmetic_side_effects, reason = "*top > 0")]
+                {
+                    *top -= 1;
+                }
+                return Some(stack[*top]);
+            }
+            None
+        };
+
+        let mut node = Some(root);
         while let Some(n) = node {
             if n.priority >= height_less_than {
                 break;
             }
-            parents.push(n);
+            push(n, &mut stack, &mut top, &mut overflow);
             node = n.left.as_deref();
         }
-        while let Some(pnode) = parents.pop() {
+        while let Some(pnode) = pop(&stack, &mut top, &mut overflow) {
             if !f(&pnode.key, &pnode.value) {
                 return;
             }
@@ -990,7 +1091,7 @@ impl Immutable {
                 if n.priority >= height_less_than {
                     break;
                 }
-                parents.push(n);
+                push(n, &mut stack, &mut top, &mut overflow);
                 node = n.left.as_deref();
             }
         }

@@ -546,6 +546,10 @@ impl UtxoView {
     pub(crate) fn take_scratch(&mut self) -> ViewScratch {
         let mut scratch = core::mem::take(&mut self.scratch);
         self.entries.clear();
+        #[cfg(feature = "std")]
+        if self.entries.capacity() > 2048 {
+            self.entries = UtxoKeyMap::with_capacity_and_hasher(512, self.entries.hasher().clone());
+        }
         scratch.entries = core::mem::take(&mut self.entries);
         scratch
     }
@@ -914,7 +918,7 @@ impl UtxoView {
                 let mut data =
                     alloc::vec![0u8; crate::chainio::serialize_size_for_minimal_outputs(tx)];
                 crate::chainio::put_tx_to_minimal_outputs(&mut data, tx);
-                Some(data.into_boxed_slice())
+                Some(alloc::boxed::Box::new(data.into_boxed_slice()))
             } else {
                 None
             };
@@ -5074,7 +5078,7 @@ mod tests {
                     view.entries
                         .get_mut(&key(&coinbase_out))
                         .expect("output")
-                        .ticket_min_outs = Some(Box::default());
+                        .ticket_min_outs = Some(alloc::boxed::Box::new(Box::default()));
                 }),
                 alloc::format!(
                     "{coinbase_output}: ticket minimal outputs presence mismatch (entry present \

@@ -4,7 +4,9 @@
 
 use alloc::format;
 
-use dcroxide_chainhash::{Hash, hash_b};
+#[cfg(test)]
+use dcroxide_chainhash::hash_b;
+use dcroxide_chainhash::{Hash, hash_b_68, hash_h};
 use dcroxide_crypto::blake256::Blake256;
 use dcroxide_wire::MsgTx;
 
@@ -143,6 +145,226 @@ pub(crate) fn calc_signature_hash(
 /// hash of the transaction as it stands is the caller's part
 /// ([`crate::Engine::set_tx_hash`]).  With `None` every part is
 /// serialized and hashed, as dcrd does.
+/// Write a canonical varint into a byte slice, returning bytes written.
+#[inline]
+fn put_var_int_slice(buf: &mut [u8], val: u64) -> usize {
+    if val < 0xfd {
+        buf[0] = val as u8;
+        1
+    } else if val <= u64::from(u16::MAX) {
+        buf[0] = 0xfd;
+        buf[1..3].copy_from_slice(&(val as u16).to_le_bytes());
+        3
+    } else if val <= u64::from(u32::MAX) {
+        buf[0] = 0xfe;
+        buf[1..5].copy_from_slice(&(val as u32).to_le_bytes());
+        5
+    } else {
+        buf[0] = 0xff;
+        buf[1..9].copy_from_slice(&val.to_le_bytes());
+        9
+    }
+}
+
+/// Serialize and hash the prefix commitment into a 1 KiB stack buffer when it
+/// fits, falling back to streaming `Blake256` for oversized transactions.
+#[allow(
+    clippy::arithmetic_side_effects,
+    reason = "stack buffer writes guard off + need <= 1024 before every copy"
+)]
+fn hash_prefix_commitment(
+    tx: &MsgTx,
+    tx_ins: &[dcroxide_wire::TxIn],
+    tx_outs: &[dcroxide_wire::TxOut],
+    hash_type: SigHashType,
+    sign_tx_in_idx: usize,
+    idx: usize,
+) -> Hash {
+    const STACK_CAP: usize = 1024;
+    let version = u32::from(tx.version) | (SIG_HASH_SERIALIZE_PREFIX << 16);
+    let zero_seq = hash_type.0 & SIG_HASH_MASK == SIG_HASH_NONE.0
+        || hash_type.0 & SIG_HASH_MASK == SIG_HASH_SINGLE.0;
+    let is_single = hash_type.0 & SIG_HASH_MASK == SIG_HASH_SINGLE.0;
+
+    // Try 1 KiB stack buffer fast path first.
+    'stack_try: {
+        let mut buf = [0u8; STACK_CAP];
+        let mut off = 4usize;
+        buf[0..4].copy_from_slice(&version.to_le_bytes());
+        let vi_in = dcroxide_wire::var_int_serialize_size(tx_ins.len() as u64);
+        if off + vi_in > STACK_CAP {
+            break 'stack_try;
+        }
+        off += put_var_int_slice(&mut buf[off..], tx_ins.len() as u64);
+        if tx_ins.len().saturating_mul(41) > STACK_CAP - off {
+            break 'stack_try;
+        }
+        for (tx_in_idx, tx_in) in tx_ins.iter().enumerate() {
+            let prev_out = &tx_in.previous_out_point;
+            let sequence = if zero_seq && tx_in_idx != sign_tx_in_idx {
+                0
+            } else {
+                tx_in.sequence
+            };
+            buf[off..off + 32].copy_from_slice(&prev_out.hash.0);
+            buf[off + 32..off + 36].copy_from_slice(&prev_out.index.to_le_bytes());
+            buf[off + 36] = prev_out.tree as u8;
+            buf[off + 37..off + 41].copy_from_slice(&sequence.to_le_bytes());
+            off += 41;
+        }
+        let vi_out = dcroxide_wire::var_int_serialize_size(tx_outs.len() as u64);
+        if off + vi_out > STACK_CAP {
+            break 'stack_try;
+        }
+        off += put_var_int_slice(&mut buf[off..], tx_outs.len() as u64);
+        for (tx_out_idx, tx_out) in tx_outs.iter().enumerate() {
+            let (value, pk_script): (i64, &[u8]) = if is_single && tx_out_idx != idx {
+                (-1, &[])
+            } else {
+                (tx_out.value, &tx_out.pk_script)
+            };
+            let vi_s = dcroxide_wire::var_int_serialize_size(pk_script.len() as u64);
+            let need = 10 + vi_s + pk_script.len();
+            if need > STACK_CAP - off {
+                break 'stack_try;
+            }
+            buf[off..off + 8].copy_from_slice(&(value as u64).to_le_bytes());
+            buf[off + 8..off + 10].copy_from_slice(&tx_out.version.to_le_bytes());
+            off += 10;
+            off += put_var_int_slice(&mut buf[off..], pk_script.len() as u64);
+            buf[off..off + pk_script.len()].copy_from_slice(pk_script);
+            off += pk_script.len();
+        }
+        if 8 > STACK_CAP - off {
+            break 'stack_try;
+        }
+        buf[off..off + 4].copy_from_slice(&tx.lock_time.to_le_bytes());
+        buf[off + 4..off + 8].copy_from_slice(&tx.expiry.to_le_bytes());
+        off += 8;
+        return hash_h(&buf[..off]);
+    }
+
+    let mut prefix_hasher = Blake256::new();
+    prefix_hasher.update(&version.to_le_bytes());
+    hash_var_int(&mut prefix_hasher, tx_ins.len() as u64);
+    for (tx_in_idx, tx_in) in tx_ins.iter().enumerate() {
+        let prev_out = &tx_in.previous_out_point;
+        let sequence = if zero_seq && tx_in_idx != sign_tx_in_idx {
+            0
+        } else {
+            tx_in.sequence
+        };
+        let mut entry = [0u8; 41];
+        entry[0..32].copy_from_slice(&prev_out.hash.0);
+        entry[32..36].copy_from_slice(&prev_out.index.to_le_bytes());
+        entry[36] = prev_out.tree as u8;
+        entry[37..41].copy_from_slice(&sequence.to_le_bytes());
+        prefix_hasher.update(&entry);
+    }
+
+    hash_var_int(&mut prefix_hasher, tx_outs.len() as u64);
+    for (tx_out_idx, tx_out) in tx_outs.iter().enumerate() {
+        let (value, pk_script): (i64, &[u8]) = if is_single && tx_out_idx != idx {
+            (-1, &[])
+        } else {
+            (tx_out.value, &tx_out.pk_script)
+        };
+        let mut header = [0u8; 10];
+        header[0..8].copy_from_slice(&(value as u64).to_le_bytes());
+        header[8..10].copy_from_slice(&tx_out.version.to_le_bytes());
+        prefix_hasher.update(&header);
+        hash_var_int(&mut prefix_hasher, pk_script.len() as u64);
+        prefix_hasher.update(pk_script);
+    }
+
+    let mut footer = [0u8; 8];
+    footer[0..4].copy_from_slice(&tx.lock_time.to_le_bytes());
+    footer[4..8].copy_from_slice(&tx.expiry.to_le_bytes());
+    prefix_hasher.update(&footer);
+    Hash(prefix_hasher.finalize())
+}
+
+/// Compute the witness commitment hash using a 1 KiB stack buffer fast path
+/// and 64-byte chunked zero-run streaming fallback for large transactions.
+#[allow(
+    clippy::arithmetic_side_effects,
+    reason = "stack path is bounded by witness_size <= 1024; streaming counts are <= tx_ins_len"
+)]
+fn hash_witness_commitment(
+    tx_version: u16,
+    tx_ins_len: usize,
+    sign_tx_in_idx: usize,
+    sign_script: &[u8],
+) -> Hash {
+    const STACK_CAP: usize = 1024;
+    const ZEROS: [u8; 64] = [0u8; 64];
+
+    let version = u32::from(tx_version) | (SIG_HASH_SERIALIZE_WITNESS << 16);
+    let witness_size = sig_hash_witness_serialize_size(tx_ins_len, sign_script);
+
+    if witness_size <= STACK_CAP {
+        let mut buf = [0u8; STACK_CAP];
+        buf[0..4].copy_from_slice(&version.to_le_bytes());
+        let mut off = 4 + put_var_int_slice(&mut buf[4..], tx_ins_len as u64);
+        if sign_tx_in_idx < tx_ins_len {
+            // `sign_tx_in_idx` zero bytes for non-signed inputs before it are
+            // already 0 in `buf`.
+            off += sign_tx_in_idx;
+            off += put_var_int_slice(&mut buf[off..], sign_script.len() as u64);
+            buf[off..off + sign_script.len()].copy_from_slice(sign_script);
+        }
+        return hash_h(&buf[..witness_size]);
+    }
+
+    let mut witness_hasher = Blake256::new();
+    witness_hasher.update(&version.to_le_bytes());
+    let mut written: usize = 4 + hash_var_int(&mut witness_hasher, tx_ins_len as u64);
+
+    let feed_zeros = |h: &mut Blake256, mut count: usize| {
+        while count > 0 {
+            let step = count.min(ZEROS.len());
+            h.update(&ZEROS[..step]);
+            count -= step;
+        }
+    };
+
+    if sign_tx_in_idx < tx_ins_len {
+        feed_zeros(&mut witness_hasher, sign_tx_in_idx);
+        written += sign_tx_in_idx;
+        written += hash_var_int(&mut witness_hasher, sign_script.len() as u64);
+        witness_hasher.update(sign_script);
+        written += sign_script.len();
+        let after = tx_ins_len - 1 - sign_tx_in_idx;
+        feed_zeros(&mut witness_hasher, after);
+        written += after;
+    } else {
+        feed_zeros(&mut witness_hasher, tx_ins_len);
+        written += tx_ins_len;
+    }
+    debug_assert!(written <= witness_size);
+    feed_zeros(&mut witness_hasher, witness_size.saturating_sub(written));
+    Hash(witness_hasher.finalize())
+}
+
+/// Fast-path `SigHashAll` signature hash using a caller-provided `tx_hash`
+/// (prefix hash) and a clean signing script (no `OP_CODESEPARATOR` or data
+/// removal needed).
+#[inline]
+pub fn calc_signature_hash_all_with_prefix(
+    sign_script: &[u8],
+    tx: &MsgTx,
+    idx: usize,
+    tx_hash: &Hash,
+) -> [u8; 32] {
+    let witness_hash = hash_witness_commitment(tx.version, tx.tx_in.len(), idx, sign_script);
+    let mut sig_hash_buf = [0u8; 68];
+    sig_hash_buf[0..4].copy_from_slice(&u32::from(SIG_HASH_ALL.0).to_le_bytes());
+    sig_hash_buf[4..36].copy_from_slice(&tx_hash.0);
+    sig_hash_buf[36..68].copy_from_slice(&witness_hash.0);
+    hash_b_68(&sig_hash_buf)
+}
+
+/// Core sighash computation, parameterized by an optional precomputed prefix hash.
 pub(crate) fn calc_signature_hash_with_prefix(
     sign_script: &[u8],
     hash_type: SigHashType,
@@ -150,9 +372,6 @@ pub(crate) fn calc_signature_hash_with_prefix(
     idx: usize,
     cached_prefix: Option<&Hash>,
 ) -> Result<[u8; 32], ScriptError> {
-    // The SigHashSingle signature type signs only the corresponding input
-    // and output, so it is improper to use it on input indices that don't
-    // have a corresponding output.
     if hash_type.0 & SIG_HASH_MASK == SIG_HASH_SINGLE.0 && idx >= tx.tx_out.len() {
         return Err(script_error(
             ErrorKind::InvalidSigHashSingleIndex,
@@ -163,9 +382,6 @@ pub(crate) fn calc_signature_hash_with_prefix(
         ));
     }
 
-    // Choose the inputs that will be committed to based on the signature
-    // hash type. SigHashAnyOneCanPay commits only to the input being
-    // signed; otherwise all inputs are committed to.
     #[allow(
         clippy::arithmetic_side_effects,
         reason = "idx < tx.tx_in.len() is the documented precondition under \
@@ -179,9 +395,6 @@ pub(crate) fn calc_signature_hash_with_prefix(
         (&tx.tx_in[..], idx)
     };
 
-    // The prefix hash is the transaction hash when the caller supplied it
-    // and the signature commits to the whole prefix (dcrd
-    // `sighash.go:296-305`).  Otherwise it is computed below.
     let prefix_hash = match cached_prefix {
         Some(cached)
             if hash_type.0 & SIG_HASH_MASK == SIG_HASH_ALL.0
@@ -190,11 +403,6 @@ pub(crate) fn calc_signature_hash_with_prefix(
             *cached
         }
         _ => {
-            // Choose the outputs to commit to based on the signature hash
-            // type: SigHashNone commits to none, SigHashSingle to the
-            // outputs up to and including the corresponding one (with
-            // prior outputs cleared), and everything else (including
-            // undefined hash types) to all outputs.
             #[allow(
                 clippy::arithmetic_side_effects,
                 reason = "idx < tx.tx_out.len() is checked above for SigHashSingle, so \
@@ -205,111 +413,18 @@ pub(crate) fn calc_signature_hash_with_prefix(
                 x if x == SIG_HASH_SINGLE.0 => &tx.tx_out[..idx + 1],
                 _ => &tx.tx_out[..],
             };
-
-            // The prefix hash commits to the non-witness data:
-            // 1) txversion|(SigHashSerializePrefix<<16) (LE u32)
-            // 2) number of inputs (varint), then per input: prevout hash,
-            //    index (LE u32), tree (byte), sequence (LE u32, zeroed for
-            //    non-signed inputs under SigHashNone/SigHashSingle)
-            // 3) number of outputs (varint), then per output: amount (LE
-            //    u64), script version (LE u16), pkscript (varint length +
-            //    bytes); under SigHashSingle non-corresponding outputs
-            //    commit to value -1 and a nil script
-            // 4) lock time and expiry (LE u32 each).
-            let mut prefix_hasher = Blake256::new();
-            let version = u32::from(tx.version) | (SIG_HASH_SERIALIZE_PREFIX << 16);
-            prefix_hasher.update(&version.to_le_bytes());
-
-            hash_var_int(&mut prefix_hasher, tx_ins.len() as u64);
-            for (tx_in_idx, tx_in) in tx_ins.iter().enumerate() {
-                let prev_out = &tx_in.previous_out_point;
-                let mut sequence = tx_in.sequence;
-                if (hash_type.0 & SIG_HASH_MASK == SIG_HASH_NONE.0
-                    || hash_type.0 & SIG_HASH_MASK == SIG_HASH_SINGLE.0)
-                    && tx_in_idx != sign_tx_in_idx
-                {
-                    sequence = 0;
-                }
-                let mut entry = [0u8; 41];
-                entry[0..32].copy_from_slice(&prev_out.hash.0);
-                entry[32..36].copy_from_slice(&prev_out.index.to_le_bytes());
-                entry[36] = prev_out.tree as u8;
-                entry[37..41].copy_from_slice(&sequence.to_le_bytes());
-                prefix_hasher.update(&entry);
-            }
-
-            hash_var_int(&mut prefix_hasher, tx_outs.len() as u64);
-            for (tx_out_idx, tx_out) in tx_outs.iter().enumerate() {
-                let mut value = tx_out.value;
-                let mut pk_script: &[u8] = &tx_out.pk_script;
-                if hash_type.0 & SIG_HASH_MASK == SIG_HASH_SINGLE.0 && tx_out_idx != idx {
-                    value = -1;
-                    pk_script = &[];
-                }
-                let mut header = [0u8; 10];
-                header[0..8].copy_from_slice(&(value as u64).to_le_bytes());
-                header[8..10].copy_from_slice(&tx_out.version.to_le_bytes());
-                prefix_hasher.update(&header);
-                hash_var_int(&mut prefix_hasher, pk_script.len() as u64);
-                prefix_hasher.update(pk_script);
-            }
-
-            let mut footer = [0u8; 8];
-            footer[0..4].copy_from_slice(&tx.lock_time.to_le_bytes());
-            footer[4..8].copy_from_slice(&tx.expiry.to_le_bytes());
-            prefix_hasher.update(&footer);
-            Hash(prefix_hasher.finalize())
+            hash_prefix_commitment(tx, tx_ins, tx_outs, hash_type, sign_tx_in_idx, idx)
         }
     };
 
-    // The witness hash commits to the input witness data:
-    // 1) txversion|(SigHashSerializeWitness<<16) (LE u32)
-    // 2) number of inputs (varint), then per input the signing script for
-    //    the input being signed and a nil script for all others.
-    //
-    // dcrd allocates the buffer at its computed size and hashes all of
-    // it.  The size assumes the signing script is written, so when no
-    // input sits at the signed index -- a transaction with no inputs, or
-    // an index past the last one -- the unwritten tail stays zero and is
-    // hashed too.  Consensus never gets there (the engine requires a
-    // valid input index), but the public wrappers do.
-    let witness_size = sig_hash_witness_serialize_size(tx_ins.len(), sign_script);
-    let mut witness_hasher = Blake256::new();
-    let version = u32::from(tx.version) | (SIG_HASH_SERIALIZE_WITNESS << 16);
-    witness_hasher.update(&version.to_le_bytes());
-    let mut written: usize = 4;
+    let witness_hash =
+        hash_witness_commitment(tx.version, tx_ins.len(), sign_tx_in_idx, sign_script);
 
-    written = written.saturating_add(hash_var_int(&mut witness_hasher, tx_ins.len() as u64));
-    for tx_in_idx in 0..tx_ins.len() {
-        let commit_script: &[u8] = if tx_in_idx == sign_tx_in_idx {
-            sign_script
-        } else {
-            &[]
-        };
-        written = written.saturating_add(hash_var_int(
-            &mut witness_hasher,
-            commit_script.len() as u64,
-        ));
-        witness_hasher.update(commit_script);
-        written = written.saturating_add(commit_script.len());
-    }
-    debug_assert!(written <= witness_size);
-    let mut remaining = witness_size.saturating_sub(written);
-    const ZEROS: [u8; 64] = [0u8; 64];
-    while remaining > 0 {
-        let step = remaining.min(ZEROS.len());
-        witness_hasher.update(&ZEROS[..step]);
-        remaining = remaining.saturating_sub(step);
-    }
-    let witness_hash = Hash(witness_hasher.finalize());
-
-    // The final signature hash is blake256 over the hash type (LE u32),
-    // the prefix hash, and the witness hash.
     let mut sig_hash_buf = [0u8; 68];
     sig_hash_buf[0..4].copy_from_slice(&u32::from(hash_type.0).to_le_bytes());
     sig_hash_buf[4..36].copy_from_slice(&prefix_hash.0);
     sig_hash_buf[36..68].copy_from_slice(&witness_hash.0);
-    Ok(hash_b(&sig_hash_buf))
+    Ok(hash_b_68(&sig_hash_buf))
 }
 
 /// Compute the signature hash for the specified input of the target

@@ -340,6 +340,7 @@ pub(crate) fn divsteps_62_var_for_tests(eta: i64, f0: u64, g0: u64) -> Option<i6
 
 /// `modinv64_update_de_62` (modinv64_impl.h:411-494): (t/2^62) * [d, e]
 /// mod modulus; d, e in (-2*modulus, modulus) on input and output.
+#[inline(always)]
 #[allow(
     clippy::arithmetic_side_effects,
     reason = "libsecp's bounds (:404-409, :422-423): |u|+|v|, |q|+|r| <= 2^62 \
@@ -430,8 +431,13 @@ fn update_de_62(d: &mut Signed62, e: &mut Signed62, t: &Trans2x2, modinfo: &ModI
     // Compute limb 4 of t*[d,e]+modulus*[md,me], and store it as output limb 3.
     cd += mul(u, d4) + mul(v, e4);
     ce += mul(q, d4) + mul(r, e4);
-    cd += mul(mv[4], md);
-    ce += mul(mv[4], me);
+    if mv[4] == 256 {
+        cd += i128::from(md) << 8;
+        ce += i128::from(me) << 8;
+    } else {
+        cd += mul(mv[4], md);
+        ce += mul(mv[4], me);
+    }
     d.v[3] = ((cd as u64) & M62) as i64;
     cd >>= 62;
     e.v[3] = ((ce as u64) & M62) as i64;
@@ -509,6 +515,7 @@ pub(crate) fn modinv64_var_counted(x: &Signed62, modinfo: &ModInfo) -> Option<(S
 /// The driver with an explicit outer-iteration cap (production passes
 /// [`MAX_OUTER`]; a test passes a smaller cap to exercise the `None` path,
 /// which no representable input reaches with the real cap).
+#[inline(always)]
 #[allow(
     clippy::arithmetic_side_effects,
     reason = "len in 1..=5 and the iteration counter <= cap; the top \

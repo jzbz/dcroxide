@@ -165,12 +165,20 @@ impl BlockHeader {
     }
 
     /// Compute [`Self::block_hash`] for a slice of headers in order using
-    /// 8-way multi-buffer BLAKE-256.
+    /// 8-way (and 4-way tail) multi-buffer BLAKE-256.
     pub fn block_hashes_batch(headers: &[BlockHeader]) -> Vec<Hash> {
         let mut out = Vec::with_capacity(headers.len());
-        let (chunks, rem) = headers.as_chunks::<8>();
-        for chunk in chunks {
+        let (chunks8, rem8) = headers.as_chunks::<8>();
+        for chunk in chunks8 {
             out.extend_from_slice(&Self::block_hashes_x8(chunk));
+        }
+        let (chunks4, rem) = rem8.as_chunks::<4>();
+        for chunk in chunks4 {
+            #[cfg(any(test, feature = "count-header-hashes"))]
+            HEADER_HASHES.set(HEADER_HASHES.get().wrapping_add(4));
+            let raw: [[u8; MAX_BLOCK_HEADER_PAYLOAD]; 4] =
+                core::array::from_fn(|lane| chunk[lane].serialize());
+            out.extend_from_slice(&dcroxide_chainhash::hash_array_x4(&raw));
         }
         for h in rem {
             out.push(h.block_hash());
@@ -194,7 +202,43 @@ impl BlockHeader {
     /// (dcrd `blake3.Sum256` over the header bytes), for a solver that
     /// serializes once and patches the nonce fields in place.
     pub fn pow_hash_v2_of(serialized: &[u8; MAX_BLOCK_HEADER_PAYLOAD]) -> Hash {
-        Hash(*blake3::hash(serialized).as_bytes())
+        Hash(dcroxide_crypto::blake3_header::blake3_header_180(
+            serialized,
+        ))
+    }
+
+    /// Compute [`Self::pow_hash_v2`] simultaneously for eight headers using
+    /// horizontal 8-lane SIMD BLAKE3.
+    pub fn pow_hashes_v2_x8(headers: &[BlockHeader; 8]) -> [Hash; 8] {
+        let raw: [[u8; MAX_BLOCK_HEADER_PAYLOAD]; 8] =
+            core::array::from_fn(|lane| headers[lane].serialize());
+        dcroxide_crypto::blake3_header::blake3_headers_180_x8(&raw).map(Hash)
+    }
+
+    /// Compute [`Self::pow_hash_v2`] simultaneously for four headers using
+    /// horizontal 4-lane SIMD BLAKE3.
+    pub fn pow_hashes_v2_x4(headers: &[BlockHeader; 4]) -> [Hash; 4] {
+        let raw: [[u8; MAX_BLOCK_HEADER_PAYLOAD]; 4] =
+            core::array::from_fn(|lane| headers[lane].serialize());
+        dcroxide_crypto::blake3_header::blake3_headers_180_x4(&raw).map(Hash)
+    }
+
+    /// Compute [`Self::pow_hash_v2`] for a slice of headers in order using
+    /// 8-lane (and 4-lane tail) horizontal SIMD BLAKE3.
+    pub fn pow_hashes_v2_batch(headers: &[BlockHeader]) -> Vec<Hash> {
+        let mut out = Vec::with_capacity(headers.len());
+        let (chunks8, rem8) = headers.as_chunks::<8>();
+        for chunk in chunks8 {
+            out.extend_from_slice(&Self::pow_hashes_v2_x8(chunk));
+        }
+        let (chunks4, rem) = rem8.as_chunks::<4>();
+        for chunk in chunks4 {
+            out.extend_from_slice(&Self::pow_hashes_v2_x4(chunk));
+        }
+        for h in rem {
+            out.push(h.pow_hash_v2());
+        }
+        out
     }
 }
 

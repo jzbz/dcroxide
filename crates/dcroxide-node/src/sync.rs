@@ -110,6 +110,13 @@ pub struct NodeSyncChain {
     /// What that floor was last worked out from: the best header, the
     /// assumed valid node and the bulk import mode.
     floor_from: Option<FloorFrom>,
+    /// Last `write_sig_cache` state pushed to `preverifier` (disabled deep
+    /// in IBD to avoid `SigCache` lock contention when `PreverifiedBlock`
+    /// already skips re-verification at connect time).
+    preverify_write_sig_cache: bool,
+    /// Whether `Database::set_block_write_buffering` is currently enabled
+    /// for sequential IBD flat-file appends.
+    block_write_buffering: bool,
 }
 
 /// What [`Chain::script_skip_floor`] depends on that can change.
@@ -128,6 +135,8 @@ impl NodeSyncChain {
             ntfn_handler: None,
             preverifier: None,
             floor_from: None,
+            preverify_write_sig_cache: true,
+            block_write_buffering: false,
         }
     }
 
@@ -145,6 +154,7 @@ impl NodeSyncChain {
         &mut self,
         preverifier: Arc<dcroxide_blockchain::preverify::Preverifier>,
     ) {
+        preverifier.set_network(self.params.net);
         self.preverifier = Some(preverifier);
         self.floor_from = None;
     }
@@ -294,6 +304,9 @@ impl SyncChain for NodeSyncChain {
             // height whose blocks the chain checks no script of.  It is
             // worked out again only when what it depends on has moved,
             // which during the sync is seldom.
+            let (_, best_hdr_height) = chain.best_header();
+            let best_blk_height = chain.best_snapshot().height;
+            let lag = best_hdr_height.saturating_sub(best_blk_height);
             if let Some(preverifier) = &self.preverifier {
                 let from = (
                     chain.index.best_header(),
@@ -303,6 +316,18 @@ impl SyncChain for NodeSyncChain {
                 if self.floor_from != Some(from) {
                     self.floor_from = Some(from);
                     preverifier.set_floor(chain.script_skip_floor());
+                }
+                let want_write_cache = lag <= 200;
+                if self.preverify_write_sig_cache != want_write_cache {
+                    self.preverify_write_sig_cache = want_write_cache;
+                    preverifier.set_write_sig_cache(want_write_cache);
+                }
+            }
+            if let Some(db) = chain.db.as_ref() {
+                let want_buffering = lag > 16 && !chain.is_current_at(adjusted_time_unix());
+                if self.block_write_buffering != want_buffering {
+                    self.block_write_buffering = want_buffering;
+                    let _ = db.set_block_write_buffering(want_buffering);
                 }
             }
             result
@@ -777,8 +802,8 @@ mod tests {
         assert_eq!(main_net.maximum_block_sizes, vec![393_216]);
         assert_eq!(
             dcroxide_netsync::manager::MAX_BUDGET_WINDOW_BYTES,
-            8 * 393_216,
-            "eight maximum-size main network blocks"
+            64 * 393_216,
+            "64 maximum-size main network blocks (24 MiB)"
         );
         for (name, params) in networks() {
             assert!(
@@ -791,8 +816,8 @@ mod tests {
             assert_eq!(
                 default_block_window(&params),
                 BlockWindow::Budget {
-                    max_bytes: 3_145_728,
-                    max_blocks: 128,
+                    max_bytes: 25_165_824,
+                    max_blocks: 256,
                 },
                 "{name}"
             );
@@ -805,8 +830,8 @@ mod tests {
         assert_eq!(
             default_block_window(&small),
             BlockWindow::Budget {
-                max_bytes: 800_000,
-                max_blocks: 128,
+                max_bytes: 6_400_000,
+                max_blocks: 256,
             }
         );
     }
@@ -836,7 +861,7 @@ mod tests {
             assert_eq!(
                 parse_block_window(raw, &params),
                 Some(BlockWindow::Budget {
-                    max_bytes: 3_145_728,
+                    max_bytes: 25_165_824,
                     max_blocks,
                 }),
                 "{raw:?}"
@@ -915,7 +940,7 @@ mod tests {
             apply(Some(" 256 ")),
             (
                 BlockWindow::Budget {
-                    max_bytes: 3_145_728,
+                    max_bytes: 25_165_824,
                     max_blocks: 256,
                 },
                 Some((

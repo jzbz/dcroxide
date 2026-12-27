@@ -65,6 +65,7 @@ pub use blockhashes::{BlockTxHashes, HashedBlock};
 pub use compress::CURRENT_COMPRESSION_VERSION;
 pub use error::Error;
 pub use pkscript::PkScript;
+pub use process::retire_hashed_block;
 pub use ruleerror::{RuleError, RuleErrorKind, render_multi_error};
 pub use utxoentry::{
     UTXO_STATE_FRESH, UTXO_STATE_MODIFIED, UTXO_STATE_SPENT, UtxoEntry, encode_utxo_flags,

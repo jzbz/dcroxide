@@ -223,6 +223,7 @@ impl Scalar {
 
     /// `scalar_get_bits_var` (scalar_4x64_impl.h:50-62): `count` bits at
     /// `offset`, possibly across a limb boundary.
+    #[cfg(test)]
     #[inline(always)]
     #[must_use]
     #[allow(
@@ -571,6 +572,54 @@ impl Scalar {
         let r = Self::from_signed62(&s)?;
         debug_assert_eq!(r.is_zero(), self.is_zero());
         Some(r)
+    }
+
+    /// Montgomery batch inversion mod `N`: writes `xs[i]^-1` (or `0` for `0`)
+    /// into `out[i]` using a single [`Self::try_inverse_var`] and `3*(m-1)`
+    /// scalar multiplications. Returns `None` only if the single inversion
+    /// declines past its cap.
+    ///
+    /// # Panics
+    ///
+    /// If `xs.len() != out.len()`.
+    #[allow(
+        clippy::arithmetic_side_effects,
+        reason = "i walks backwards while i > 0 and stays within xs.len()"
+    )]
+    #[must_use]
+    pub fn batch_inv_var(xs: &[Self], out: &mut [Self]) -> Option<()> {
+        assert_eq!(xs.len(), out.len());
+        let len = xs.len();
+        let mut last = usize::MAX;
+        for i in 0..len {
+            xs[i].verify();
+            if xs[i].is_zero() {
+                out[i] = Self::ZERO;
+            } else {
+                out[i] = if last == usize::MAX {
+                    xs[i]
+                } else {
+                    Scalar::mul(&out[last], &xs[i])
+                };
+                last = i;
+            }
+        }
+        if last == usize::MAX {
+            return Some(());
+        }
+        let mut inv = out[last].try_inverse_var()?;
+        let mut i = last;
+        while i > 0 {
+            i -= 1;
+            if !xs[i].is_zero() {
+                let prev = out[i];
+                out[last] = Scalar::mul(&prev, &inv);
+                inv = Scalar::mul(&inv, &xs[last]);
+                last = i;
+            }
+        }
+        out[last] = inv;
+        Some(())
     }
 
     /// `scalar_add` with its overflow flag (tests).

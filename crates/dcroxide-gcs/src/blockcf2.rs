@@ -8,7 +8,7 @@ use dcroxide_chainhash::Hash;
 use dcroxide_stake as stake;
 use dcroxide_wire::{MsgBlock, MsgTx, OutPoint, TX_TREE_REGULAR, TX_TREE_STAKE};
 
-use crate::{Error, FilterV2, KEY_SIZE, siphash};
+use crate::{Error, FilterV2, KEY_SIZE, siphash, siphash_x4};
 
 /// The Golomb coding bin size for version 2 block filters (dcrd `B`).
 pub const B: u8 = 19;
@@ -106,14 +106,22 @@ fn is_ticket_commit_p2sh(script: &[u8]) -> bool {
     script[COMMIT_AMOUNT_END_IDX - 1] & 0x80 != 0
 }
 
-/// Streaming SipHash-2-4 collector for [`build`]: hashes each kept
-/// script and stack-encoded ticket commitment payment script directly
-/// into one `Vec<u64>`, eliminating the intermediate slice list and
-/// commitment script/range buffers.
+/// Maximum script length staged into the 4-lane stack batch buffer inside
+/// [`FilterHashCollector`]. Nearly all filter-bearing Decred scripts are
+/// 23–35 bytes (P2SH/P2PKH/P2PK).
+const BATCH_SCRIPT_MAX_LEN: usize = 64;
+
+/// Streaming 4-lane SIMD SipHash-2-4 collector for [`build`]: buffers up to
+/// 4 short scripts (`<= 64 B`) on the stack and flushes them together through
+/// [`siphash_x4`], eliminating intermediate slice lists and commitment
+/// script allocations.
 struct FilterHashCollector {
     k0: u64,
     k1: u64,
     values: Vec<u64>,
+    bufs: [[u8; BATCH_SCRIPT_MAX_LEN]; 4],
+    lens: [u8; 4],
+    pending: usize,
 }
 
 impl FilterHashCollector {
@@ -124,7 +132,49 @@ impl FilterHashCollector {
             k0,
             k1,
             values: Vec::with_capacity(capacity),
+            bufs: [[0u8; BATCH_SCRIPT_MAX_LEN]; 4],
+            lens: [0; 4],
+            pending: 0,
         }
+    }
+
+    #[inline]
+    fn flush_full(&mut self) {
+        let inputs = [
+            &self.bufs[0][..usize::from(self.lens[0])],
+            &self.bufs[1][..usize::from(self.lens[1])],
+            &self.bufs[2][..usize::from(self.lens[2])],
+            &self.bufs[3][..usize::from(self.lens[3])],
+        ];
+        self.values
+            .extend_from_slice(&siphash_x4(self.k0, self.k1, inputs));
+        self.pending = 0;
+    }
+
+    #[inline]
+    fn push_script(&mut self, script: &[u8]) {
+        if script.len() <= BATCH_SCRIPT_MAX_LEN {
+            let idx = self.pending;
+            self.bufs[idx][..script.len()].copy_from_slice(script);
+            self.lens[idx] = script.len() as u8;
+            #[allow(clippy::arithmetic_side_effects, reason = "pending < 4")]
+            {
+                self.pending += 1;
+            }
+            if self.pending == 4 {
+                self.flush_full();
+            }
+        } else {
+            self.values.push(siphash(self.k0, self.k1, script));
+        }
+    }
+
+    fn finish(mut self) -> Vec<u64> {
+        for i in 0..self.pending {
+            let s = &self.bufs[i][..usize::from(self.lens[i])];
+            self.values.push(siphash(self.k0, self.k1, s));
+        }
+        self.values
     }
 
     /// Hash a regular output script if non-empty (matching
@@ -133,7 +183,7 @@ impl FilterHashCollector {
         if script.is_empty() {
             return;
         }
-        self.values.push(siphash(self.k0, self.k1, script));
+        self.push_script(script);
     }
 
     /// Hash a stake output script with its leading tag byte stripped if
@@ -143,11 +193,11 @@ impl FilterHashCollector {
         if script.len() <= 1 {
             return;
         }
-        self.values.push(siphash(self.k0, self.k1, &script[1..]));
+        self.push_script(&script[1..]);
     }
 
     /// Convert a ticket commitment script into its P2PKH or P2SH payment
-    /// script on the stack and hash it directly.
+    /// script directly inside the 4-lane stack batch buffer.
     fn add_commitment_payment_script(&mut self, commitment_script: &[u8]) {
         const OP_DUP: u8 = 0x76;
         const OP_HASH160: u8 = 0xa9;
@@ -157,14 +207,15 @@ impl FilterHashCollector {
         const OP_CHECKSIG: u8 = 0xac;
 
         let commitment_hash = extract_ticket_commit_hash(commitment_script);
-        let mut buf = [0u8; 25];
-        let slice = if is_ticket_commit_p2sh(commitment_script) {
+        let idx = self.pending;
+        let buf = &mut self.bufs[idx];
+        if is_ticket_commit_p2sh(commitment_script) {
             // OP_HASH160 <20-byte hash> OP_EQUAL
             buf[0] = OP_HASH160;
             buf[1] = OP_DATA_20;
             buf[2..22].copy_from_slice(commitment_hash);
             buf[22] = OP_EQUAL;
-            &buf[..23]
+            self.lens[idx] = 23;
         } else {
             // OP_DUP OP_HASH160 <20-byte hash> OP_EQUALVERIFY OP_CHECKSIG
             buf[0] = OP_DUP;
@@ -173,9 +224,15 @@ impl FilterHashCollector {
             buf[3..23].copy_from_slice(commitment_hash);
             buf[23] = OP_EQUALVERIFY;
             buf[24] = OP_CHECKSIG;
-            &buf[..25]
-        };
-        self.values.push(siphash(self.k0, self.k1, slice));
+            self.lens[idx] = 25;
+        }
+        #[allow(clippy::arithmetic_side_effects, reason = "pending < 4")]
+        {
+            self.pending += 1;
+        }
+        if self.pending == 4 {
+            self.flush_full();
+        }
     }
 }
 
@@ -450,12 +507,13 @@ fn build(
         }
     }
 
+    let values = data.finish();
     debug_assert!(
-        data.values.len() <= room,
+        values.len() <= room,
         "the filter's entries outgrew the room made for them"
     );
 
-    FilterV2::from_v2_hashes(B, M, data.values).map_err(RegularError::Gcs)
+    FilterV2::from_v2_hashes(B, M, values).map_err(RegularError::Gcs)
 }
 
 /// An upper bound on the entries a block's filter holds: the number of

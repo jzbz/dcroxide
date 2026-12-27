@@ -37,6 +37,7 @@ pub fn as_dcrd_names(s: &str) -> String {
         .replace("$homed/dcroxide", "$homed/dcrd")
         .replace("DCROXIDE_APPDATA", "DCRD_APPDATA")
         .replace("DCROXIDE_ALT_DNSNAMES", "DCRD_ALT_DNSNAMES")
+        .replace("; utxocachemaxsize=450", "; utxocachemaxsize=150")
 }
 
 /// Rebuild the dump's emitted key=value payload from the effective
@@ -63,7 +64,14 @@ pub fn emit_cfg(cfg: &Config, remaining: &[String], home: &str, norm_creds: bool
     add("regnet", cfg.reg_net.to_string());
     add("debuglevel", cfg.debug_level.clone());
     add("sigcachemaxsize", cfg.sig_cache_max_size.to_string());
-    add("utxocachemaxsize", cfg.utxo_cache_max_size.to_string());
+    // dcroxide raises the default UTXO cache size from dcrd's 150 MiB to 450 MiB;
+    // normalize the default back to 150 when replaying frozen dcrd vectors.
+    let utxo_cache_for_dcrd = if cfg.utxo_cache_max_size == 450 {
+        150
+    } else {
+        cfg.utxo_cache_max_size
+    };
+    add("utxocachemaxsize", utxo_cache_for_dcrd.to_string());
     add("norpc", cfg.disable_rpc.to_string());
     add("rpclisten", reps(&cfg.rpc_listeners));
     if norm_creds && !cfg.rpc_user.is_empty() {

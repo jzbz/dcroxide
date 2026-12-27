@@ -166,6 +166,14 @@ impl Point {
         debug_assert!(!g.infinity);
         Ok(Some(Affine::from_ge_unchecked(g)))
     }
+
+    /// Parity of the affine y-coordinate (`y.is_odd()`) without computing or
+    /// normalizing affine `x`: `Ok(None)` at infinity, `Ok(Some(odd))`
+    /// otherwise, and `Err(Fallback)` only if modinv64 declines past its cap.
+    #[inline]
+    pub fn affine_y_is_odd_var(&self) -> Result<Option<bool>, Fallback> {
+        Ge::affine_y_is_odd_var(&self.0).ok_or(Fallback)
+    }
 }
 
 /// The arithmetic declined and the caller must compute the answer another
@@ -174,6 +182,9 @@ impl Point {
 /// time, never a verdict.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub struct Fallback;
+
+/// Maximum number of arbitrary points accepted by [`ecmult_batch_var`].
+pub const MAX_BATCH_POINTS: usize = crate::ecmult::MAX_BATCH_POINTS;
 
 /// ng*G + na*A, by libsecp256k1's Straus loop over the static window-12
 /// tables of G and 2^128*G.  `None` only if the wNAF builder declines a
@@ -184,4 +195,24 @@ pub struct Fallback;
 pub fn ecmult_var(a: &Affine, na: &Scalar, ng: &Scalar) -> Option<Point> {
     a.check();
     crate::ecmult::ecmult_var(&a.0, na, ng).map(Point)
+}
+
+/// Batch multi-scalar multiplication `ng*G + sum_k(scalars[k] * points[k])`
+/// for up to [`MAX_BATCH_POINTS`] affine points, sharing a single 129-step
+/// Straus doubling loop and a single Montgomery batch field inversion.
+///
+/// Returns `None` if `points.len() != scalars.len()`, `points.len() >
+/// MAX_BATCH_POINTS`, or any underlying wNAF/inversion step declines.
+#[inline]
+#[must_use]
+pub fn ecmult_batch_var(points: &[Affine], scalars: &[Scalar], ng: &Scalar) -> Option<Point> {
+    if points.len() != scalars.len() || points.len() > MAX_BATCH_POINTS {
+        return None;
+    }
+    let mut ges = [Ge::INFINITY; MAX_BATCH_POINTS];
+    for (dst, src) in ges.iter_mut().zip(points.iter()) {
+        src.check();
+        *dst = src.0;
+    }
+    crate::ecmult::ecmult_batch_var(&ges[..points.len()], scalars, ng).map(Point)
 }

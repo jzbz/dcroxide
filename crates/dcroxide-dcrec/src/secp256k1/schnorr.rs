@@ -134,7 +134,13 @@ impl Signature {
     /// `Signature.Verify`). Returns `false` for any hash that is not
     /// exactly 32 bytes, matching dcrd.
     pub fn verify(&self, hash: &[u8], pub_key: &PublicKey) -> bool {
-        self.verify_detailed(hash, pub_key).is_ok()
+        if hash.len() != 32 {
+            return false;
+        }
+        let Some(e_bytes) = challenge_bytes(&self.r, hash) else {
+            return false;
+        };
+        super::backend::schnorr_verify_fast(&self.r, &self.s, &e_bytes, pub_key)
     }
 
     /// Verification with the specific dcrd failure reason (mirrors dcrd's
@@ -147,7 +153,7 @@ impl Signature {
         }
 
         // Step 5-6: e = BLAKE-256(r || m), rejected if >= n.
-        let e = challenge(&self.r, hash).ok_or(Error::SchnorrHashValue)?;
+        let e_bytes = challenge_bytes(&self.r, hash).ok_or(Error::SchnorrHashValue)?;
 
         // Step 7: R = s*G + e*Q.  Every input is public, so like dcrd
         // (`ScalarBaseMultNonConst`, `ScalarMultNonConst`, `AddNonConst`)
@@ -157,8 +163,7 @@ impl Signature {
         // them, as dcrd's `ToAffine` does.  A zero s, which parsing allows,
         // leaves only e*Q.  Signing keeps the constant-time
         // `mul_secret_by_generator`, since its nonce is secret.
-        let Some((x, y_is_odd)) =
-            super::backend::schnorr_mul_g_add(&self.s, &e.to_repr().into(), pub_key)
+        let Some((x, y_is_odd)) = super::backend::schnorr_mul_g_add(&self.s, &e_bytes, pub_key)
         else {
             // Step 8: fail if R is the point at infinity.
             return Err(Error::SigRNotOnCurve);
@@ -177,14 +182,29 @@ impl Signature {
     }
 }
 
-/// `BLAKE-256(r || m)` as a scalar; `None` if the digest is >= the group
-/// order (the EC-Schnorr-DCRv0 rejection case).
-fn challenge(r: &[u8; 32], hash: &[u8]) -> Option<Scalar> {
+/// Deterministic batch verification for EC-Schnorr-DCRv0 signatures.
+/// Returns `true` only if every `(signature, hash, pub_key)` in `items` is
+/// valid; on `false` callers may fall back to per-signature [`Signature::verify`].
+pub fn verify_batch(items: &[(&Signature, &[u8; 32], &PublicKey)]) -> bool {
+    super::backend::schnorr_verify_batch(items)
+}
+
+/// `BLAKE-256(r || m)` as 32 big-endian bytes; `None` if the digest is >= the
+/// group order (the EC-Schnorr-DCRv0 rejection case).
+fn challenge_bytes(r: &[u8; 32], hash: &[u8]) -> Option<[u8; 32]> {
     let mut input = [0u8; 64];
     input[..32].copy_from_slice(r);
     input[32..].copy_from_slice(hash);
-    let commitment = dcroxide_crypto::blake256::sum256(&input);
-    // from_repr rejects values >= n, which is exactly dcrd's overflow check.
+    let commitment = dcroxide_crypto::blake256::sum256_64(&input);
+    if commitment >= GROUP_ORDER_BYTES {
+        return None;
+    }
+    Some(commitment)
+}
+
+/// `BLAKE-256(r || m)` as a `k256::Scalar` (used by constant-time signing).
+fn challenge(r: &[u8; 32], hash: &[u8]) -> Option<Scalar> {
+    let commitment = challenge_bytes(r, hash)?;
     Option::from(Scalar::from_repr(commitment.into()))
 }
 
@@ -738,5 +758,38 @@ mod tests {
             dcroxide_crypto::blake256::sum256(b"EC-Schnorr-DCRv0"),
             RFC6979_EXTRA_DATA_V0
         );
+    }
+
+    #[test]
+    fn verify_batch_matches_individual_verify() {
+        let mut sigs = Vec::new();
+        let mut hashes = Vec::new();
+        let mut pks = Vec::new();
+        for i in 1u8..=20 {
+            let mut kb = [0u8; 32];
+            kb[31] = i;
+            let sk = PrivateKey::from_bytes(&kb).expect("sk");
+            let pk = sk.public_key();
+            let h = dcroxide_crypto::blake256::sum256(&[i, i.wrapping_mul(3), 0xaa]);
+            let sig = sign(&sk, &h).expect("sign");
+            assert!(sig.verify(&h, &pk));
+            sigs.push(sig);
+            hashes.push(h);
+            pks.push(pk);
+        }
+        let items: Vec<_> = (0..sigs.len())
+            .map(|i| (&sigs[i], &hashes[i], &pks[i]))
+            .collect();
+        assert!(verify_batch(&items));
+        assert!(verify_batch(&items[..4]));
+        assert!(verify_batch(&items[..1]));
+        assert!(verify_batch(&[]));
+
+        // Corrupt one hash -> batch must reject.
+        let mut bad_hash = hashes[7];
+        bad_hash[0] ^= 0x01;
+        let mut bad_items = items.clone();
+        bad_items[7].1 = &bad_hash;
+        assert!(!verify_batch(&bad_items));
     }
 }

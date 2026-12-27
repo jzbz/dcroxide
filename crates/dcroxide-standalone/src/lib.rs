@@ -44,7 +44,7 @@ pub use error::{ErrorKind, RuleError};
 pub use inclusionproof::{generate_inclusion_proof, verify_inclusion_proof};
 pub use merkle::{
     calc_combined_tx_tree_merkle_root, calc_merkle_root, calc_merkle_root_in_place,
-    calc_tx_tree_merkle_root,
+    calc_merkle_root_in_place_slice, calc_tx_tree_merkle_root, combine_merkle_roots,
 };
 pub use pow::{
     big_to_compact, big_to_string, calc_asert_diff, calc_work, check_proof_of_work,

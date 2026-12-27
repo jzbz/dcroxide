@@ -9,8 +9,18 @@ use crate::error::{MessageText, WireError};
 
 /// Read a variable-length integer, rejecting non-canonical encodings exactly
 /// like dcrd's `ReadVarInt`.
+#[inline]
 pub fn read_var_int(r: &mut Cursor<'_>) -> Result<u64, WireError> {
     let discriminant = r.read_u8()?;
+    if discriminant < 0xfd {
+        return Ok(u64::from(discriminant));
+    }
+    read_var_int_slow(r, discriminant)
+}
+
+#[cold]
+#[inline(never)]
+fn read_var_int_slow(r: &mut Cursor<'_>, discriminant: u8) -> Result<u64, WireError> {
     match discriminant {
         0xff => {
             let rv = r.read_u64()?;
@@ -30,7 +40,7 @@ pub fn read_var_int(r: &mut Cursor<'_>) -> Result<u64, WireError> {
             }
             Ok(rv)
         }
-        0xfd => {
+        _ => {
             let rv = u64::from(r.read_u16()?);
             let min = 0xfd;
             if rv < min {
@@ -38,7 +48,6 @@ pub fn read_var_int(r: &mut Cursor<'_>) -> Result<u64, WireError> {
             }
             Ok(rv)
         }
-        _ => Ok(u64::from(discriminant)),
     }
 }
 

@@ -685,9 +685,8 @@ impl FeRaw {
         let mut v = [P0 | (M52 << 52), u64::MAX, u64::MAX, u64::MAX];
         let mut neg: u64 = 0;
 
-        // 512 bits total across u and v; each iteration strips at least one
-        // factor of 2 after subtracting two odd integers.
-        for _ in 0..520 {
+        // Stage 1: 4-limb (256-bit) until both top limbs are zero.
+        loop {
             while u[0] == 0 {
                 u = [u[1], u[2], u[3], 0];
             }
@@ -701,20 +700,11 @@ impl FeRaw {
                 neg ^= u64::from(tz) & ((v[0] ^ (v[0] >> 1)) >> 1);
             }
 
-            if (u[1] | u[2] | u[3] | v[1] | v[2] | v[3]) == 0 {
-                let mut u0 = u[0];
-                let mut v0 = v[0];
-                while u0 != v0 {
-                    if u0 < v0 {
-                        core::mem::swap(&mut u0, &mut v0);
-                        neg ^= (u0 & v0) >> 1;
-                    }
-                    u0 -= v0;
-                    let tz0 = u0.trailing_zeros();
-                    u0 >>= tz0;
-                    neg ^= u64::from(tz0) & ((v0 ^ (v0 >> 1)) >> 1);
-                }
-                return v0 == 1 && (neg & 1) == 0;
+            if (u[3] | v[3]) == 0 {
+                break;
+            }
+            if u[0] == 1 && (u[1] | u[2] | u[3]) == 0 {
+                return (neg & 1) == 0;
             }
 
             let cmp = if u[3] != v[3] {
@@ -745,7 +735,87 @@ impl FeRaw {
             let d3 = u[3].wrapping_sub(v[3]).wrapping_sub(u64::from(b2));
             u = [d0, d1, d2, d3];
         }
-        false
+
+        // Stage 2: 3-limb (192-bit) until limb 2 of both is zero.
+        let mut u3 = [u[0], u[1], u[2]];
+        let mut v3 = [v[0], v[1], v[2]];
+        while (u3[2] | v3[2]) != 0 {
+            if u3[0] == 1 && (u3[1] | u3[2]) == 0 {
+                return (neg & 1) == 0;
+            }
+            let cmp = if u3[2] != v3[2] {
+                u3[2].cmp(&v3[2])
+            } else if u3[1] != v3[1] {
+                u3[1].cmp(&v3[1])
+            } else {
+                u3[0].cmp(&v3[0])
+            };
+            match cmp {
+                core::cmp::Ordering::Equal => return false,
+                core::cmp::Ordering::Less => {
+                    core::mem::swap(&mut u3, &mut v3);
+                    neg ^= (u3[0] & v3[0]) >> 1;
+                }
+                core::cmp::Ordering::Greater => {}
+            }
+            let (d0, b0) = u3[0].overflowing_sub(v3[0]);
+            let (t1, b1a) = u3[1].overflowing_sub(v3[1]);
+            let (d1, b1b) = t1.overflowing_sub(u64::from(b0));
+            let b1 = b1a | b1b;
+            let d2 = u3[2].wrapping_sub(v3[2]).wrapping_sub(u64::from(b1));
+            u3 = [d0, d1, d2];
+
+            while u3[0] == 0 {
+                u3 = [u3[1], u3[2], 0];
+            }
+            let tz = u3[0].trailing_zeros();
+            if tz > 0 {
+                let hi = 64 - tz;
+                u3[0] = (u3[0] >> tz) | (u3[1] << hi);
+                u3[1] = (u3[1] >> tz) | (u3[2] << hi);
+                u3[2] >>= tz;
+                neg ^= u64::from(tz) & ((v3[0] ^ (v3[0] >> 1)) >> 1);
+            }
+        }
+
+        // Stage 3: native u128 until both fit in u64.
+        let mut u128_v = u128::from(u3[0]) | (u128::from(u3[1]) << 64);
+        let mut v128_v = u128::from(v3[0]) | (u128::from(v3[1]) << 64);
+        while ((u128_v | v128_v) >> 64) != 0 {
+            if u128_v == 1 {
+                return (neg & 1) == 0;
+            }
+            if u128_v == v128_v {
+                return false;
+            }
+            if u128_v < v128_v {
+                core::mem::swap(&mut u128_v, &mut v128_v);
+                neg ^= ((u128_v as u64) & (v128_v as u64)) >> 1;
+            }
+            u128_v -= v128_v;
+            let tz = u128_v.trailing_zeros();
+            u128_v >>= tz;
+            let v0 = v128_v as u64;
+            neg ^= u64::from(tz) & ((v0 ^ (v0 >> 1)) >> 1);
+        }
+
+        // Stage 4: native u64.
+        let mut u0 = u128_v as u64;
+        let mut v0 = v128_v as u64;
+        while u0 != v0 {
+            if u0 == 1 {
+                return (neg & 1) == 0;
+            }
+            if u0 < v0 {
+                core::mem::swap(&mut u0, &mut v0);
+                neg ^= (u0 & v0) >> 1;
+            }
+            u0 -= v0;
+            let tz0 = u0.trailing_zeros();
+            u0 >>= tz0;
+            neg ^= u64::from(tz0) & ((v0 ^ (v0 >> 1)) >> 1);
+        }
+        v0 == 1 && (neg & 1) == 0
     }
 }
 

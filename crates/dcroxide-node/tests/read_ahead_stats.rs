@@ -118,7 +118,7 @@ struct Handled {
 
 /// The read-ahead's bound, the most frames read and not yet taken
 /// (`READ_AHEAD_MAX_ITEMS`, private to the crate).
-const DEPTH: u32 = 16;
+const DEPTH: u32 = 64;
 
 /// The nonce of the block from which reading ahead is no longer wanted:
 /// the large block, which follows the first block, the slow one and the

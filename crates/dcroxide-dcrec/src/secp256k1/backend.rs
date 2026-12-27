@@ -410,6 +410,240 @@ fn cross_check_recovery(vt: &Recovery, k: &Recovery) {
 /// Builds with debug assertions also compute k256's R every time and stop
 /// unless both agree on infinity, on x and on the parity; that check only
 /// reads.
+/// Fast boolean verification for EC-Schnorr-DCRv0 checking projective
+/// `R.x == r` before inverting `Z` and avoiding affine `x` computation.
+pub(crate) fn schnorr_verify_fast(r: &[u8; 32], s: &[u8; 32], e: &[u8; 32], q: &PublicKey) -> bool {
+    if !forced_fallback() {
+        let v = vartime_schnorr_verify_fast(r, s, e, q).filter(|_| !forced_decline());
+        debug_assert!(
+            v.is_some(),
+            "the vartime crate declined fast Schnorr verification"
+        );
+        if let Some(ok) = v {
+            #[cfg(debug_assertions)]
+            {
+                let k_ok = matches!(k256_schnorr(s, e, q), Some((x, false)) if x == *r);
+                assert_eq!(ok, k_ok, "fast Schnorr verdict differs from k256");
+            }
+            return ok;
+        }
+    }
+    matches!(k256_schnorr(s, e, q), Some((x, false)) if x == *r)
+}
+
+#[allow(
+    clippy::arithmetic_side_effects,
+    reason = "the vartime crate's Scalar operators are arithmetic mod N"
+)]
+fn vartime_schnorr_verify_fast(
+    r: &[u8; 32],
+    s: &[u8; 32],
+    e: &[u8; 32],
+    q: &PublicKey,
+) -> Option<bool> {
+    let s = vartime::Scalar::from_be_bytes(s)?;
+    let e = vartime::Scalar::from_be_bytes(e)?;
+    #[cfg(test)]
+    let e = if skewed_sum() { e + vt_one() } else { e };
+    let pt = mul_g_add(&s, &e, q)?;
+    if pt.is_infinity() {
+        return Some(false);
+    }
+    if !pt.x_equals_var(r) {
+        return Some(false);
+    }
+    match pt.affine_y_is_odd_var() {
+        Ok(Some(is_odd)) => Some(!is_odd),
+        Ok(None) => Some(false),
+        Err(vartime::Fallback) => None,
+    }
+}
+
+/// Deterministic batch verification for EC-Schnorr-DCRv0 in chunks of up to
+/// `MAX_BATCH_POINTS / 2` (16) signatures using [`vartime::ecmult_batch_var`].
+#[allow(
+    clippy::arithmetic_side_effects,
+    reason = "m <= MAX_SCH_BATCH = 16; chunk bounds are clamped by slice length"
+)]
+pub(crate) fn schnorr_verify_batch(
+    items: &[(&super::schnorr::Signature, &[u8; 32], &PublicKey)],
+) -> bool {
+    const MAX_SCH_BATCH: usize = vartime::MAX_BATCH_POINTS / 2;
+    if items.is_empty() {
+        return true;
+    }
+    if forced_fallback() || forced_decline() {
+        return items
+            .iter()
+            .all(|(sig, hash, pk)| sig.verify(hash.as_slice(), pk));
+    }
+
+    let mut off = 0usize;
+    while off < items.len() {
+        let m = MAX_SCH_BATCH.min(items.len() - off);
+        if m == 1 {
+            let (sig, hash, pk) = items[off];
+            if !sig.verify(hash.as_slice(), pk) {
+                return false;
+            }
+            off += 1;
+            continue;
+        }
+        let chunk = &items[off..off + m];
+        let mut points = [chunk[0].2.point.0; vartime::MAX_BATCH_POINTS];
+        let mut scalars = [vartime::Scalar::ZERO; vartime::MAX_BATCH_POINTS];
+        let mut es = [vartime::Scalar::ZERO; MAX_SCH_BATCH];
+        let mut ss = [vartime::Scalar::ZERO; MAX_SCH_BATCH];
+        let mut seed_hasher = dcroxide_crypto::blake256::Blake256::new();
+        seed_hasher.update(b"dcroxide/schnorr-batch-v0");
+
+        for (i, (sig, hash, pk)) in chunk.iter().enumerate() {
+            let mut commit_in = [0u8; 64];
+            commit_in[..32].copy_from_slice(sig.r_bytes());
+            commit_in[32..].copy_from_slice(*hash);
+            let commitment = dcroxide_crypto::blake256::sum256_64(&commit_in);
+            let Some(e_sc) = vartime::Scalar::from_be_bytes(&commitment) else {
+                return false;
+            };
+            let Some(s_sc) = vartime::Scalar::from_be_bytes(sig.s_bytes()) else {
+                return false;
+            };
+            // Lift -R_i (odd y), since EC-Schnorr-DCRv0 requires even R_i.y.
+            let Some(neg_r) = vartime::Affine::decompress_var(sig.r_bytes(), true) else {
+                return false;
+            };
+            es[i] = e_sc;
+            ss[i] = s_sc;
+            points[i] = pk.point.0;
+            points[m + i] = neg_r;
+
+            seed_hasher.update(sig.r_bytes());
+            seed_hasher.update(sig.s_bytes());
+            seed_hasher.update(*hash);
+            seed_hasher.update(&pk.serialize_compressed());
+        }
+
+        let seed = seed_hasher.finalize();
+        let mut s_g = ss[0];
+        scalars[0] = es[0];
+        let mut one_be = [0u8; 32];
+        one_be[31] = 1;
+        scalars[m] = vartime::Scalar::from_be_bytes(&one_be).expect("1 < N");
+
+        let mut expand_in = [0u8; 36];
+        expand_in[..32].copy_from_slice(&seed);
+        for i in 1..m {
+            expand_in[32..36].copy_from_slice(&(i as u32).to_le_bytes());
+            let dig = dcroxide_crypto::blake256::sum256_36(&expand_in);
+            let mut a_be = [0u8; 32];
+            a_be[16..32].copy_from_slice(&dig[..16]);
+            if a_be[16..32] == [0u8; 16] {
+                a_be[31] = 1;
+            }
+            let Some(a_sc) = vartime::Scalar::from_be_bytes(&a_be) else {
+                return false;
+            };
+            s_g = s_g + a_sc * ss[i];
+            scalars[i] = a_sc * es[i];
+            scalars[m + i] = a_sc;
+        }
+
+        let Some(acc) = vartime::ecmult_batch_var(&points[..2 * m], &scalars[..2 * m], &s_g) else {
+            return false;
+        };
+        if !acc.is_infinity() {
+            return false;
+        }
+        off += m;
+    }
+    true
+}
+
+/// Batch ECDSA verification amortizing modular scalar inversions `s_i^-1 mod N`
+/// via Montgomery's trick (`Scalar::batch_inv_var`) across up to 16 signatures.
+#[allow(
+    clippy::arithmetic_side_effects,
+    reason = "chunk size m <= 16 and Scalar operators are mod N"
+)]
+pub(crate) fn ecdsa_verify_batch_invs(
+    items: &[(&super::ecdsa::Signature, &[u8; 32], &PublicKey)],
+    out: &mut [bool],
+) {
+    const MAX_BATCH: usize = 16;
+    assert_eq!(items.len(), out.len());
+    if forced_fallback() || forced_decline() {
+        for (slot, (sig, hash, pk)) in out.iter_mut().zip(items.iter()) {
+            *slot = sig.verify(hash, pk);
+        }
+        return;
+    }
+
+    let mut off = 0usize;
+    while off < items.len() {
+        let m = MAX_BATCH.min(items.len() - off);
+        let chunk = &items[off..off + m];
+        let out_chunk = &mut out[off..off + m];
+
+        let mut s_arr = [vartime::Scalar::ZERO; MAX_BATCH];
+        let mut r_arr = [vartime::Scalar::ZERO; MAX_BATCH];
+        let mut valid_inputs = [false; MAX_BATCH];
+        for (i, (sig, _, _)) in chunk.iter().enumerate() {
+            let rb = sig.r_bytes();
+            let sb = sig.s_bytes();
+            if *rb == [0u8; 32] || *sb == [0u8; 32] {
+                continue;
+            }
+            if let (Some(r_sc), Some(s_sc)) = (
+                vartime::Scalar::from_be_bytes(rb),
+                vartime::Scalar::from_be_bytes(sb),
+            ) {
+                r_arr[i] = r_sc;
+                s_arr[i] = s_sc;
+                valid_inputs[i] = true;
+            }
+        }
+
+        let mut w_arr = [vartime::Scalar::ZERO; MAX_BATCH];
+        if vartime::Scalar::batch_inv_var(&s_arr[..m], &mut w_arr[..m]).is_none() {
+            for (slot, (sig, hash, pk)) in out_chunk.iter_mut().zip(chunk.iter()) {
+                *slot = sig.verify(hash, pk);
+            }
+            off += m;
+            continue;
+        }
+
+        for i in 0..m {
+            let (sig, hash, pk) = chunk[i];
+            if !valid_inputs[i] {
+                out_chunk[i] = false;
+                continue;
+            }
+            let e = vartime::Scalar::reduce_be_bytes(hash);
+            let w = w_arr[i];
+            let u1 = e * w;
+            let u2 = r_arr[i] * w;
+            let Some(pt) = mul_g_add(&u1, &u2, pk) else {
+                out_chunk[i] = sig.verify(hash, pk);
+                continue;
+            };
+            if pt.is_infinity() {
+                out_chunk[i] = false;
+                continue;
+            }
+            let rb = sig.r_bytes();
+            if pt.x_equals_var(rb) {
+                out_chunk[i] = true;
+            } else if *rb >= super::PRIME_MINUS_ORDER_BYTES {
+                out_chunk[i] = false;
+            } else {
+                let r_plus_n = super::add_group_order(rb);
+                out_chunk[i] = pt.x_equals_var(&r_plus_n);
+            }
+        }
+        off += m;
+    }
+}
+
 pub(crate) fn schnorr_mul_g_add(
     s: &[u8; 32],
     e: &[u8; 32],

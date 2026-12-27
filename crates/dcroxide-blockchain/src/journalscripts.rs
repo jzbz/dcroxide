@@ -71,10 +71,41 @@ impl JournalStarts {
 
     /// The journal entries of transaction `tx_idx` of the tree, by where
     /// its connect began and the next one's did.
-    fn range(&self, tx_idx: usize) -> Option<core::ops::Range<usize>> {
+    pub(crate) fn range(&self, tx_idx: usize) -> Option<core::ops::Range<usize>> {
         let start = *self.0.get(tx_idx)?;
         let end = *self.0.get(tx_idx.checked_add(1)?)?;
         (start <= end).then_some(start..end)
+    }
+
+    /// Direct O(1) lookup of the `SpentTxOut` corresponding to `(tx_idx, tx_in_idx)`
+    /// inside `journal`, supporting both normal 1:1 transactions and 2-input
+    /// stake votes (`SSGen`, where input 0 is the unjournaled stakebase and
+    /// input 1 is the single journaled ticket entry).
+    #[inline]
+    pub(crate) fn stxo_for_input<'a>(
+        &self,
+        journal: &'a [SpentTxOut],
+        tx: &dcroxide_wire::MsgTx,
+        tx_idx: usize,
+        tx_in_idx: usize,
+    ) -> Option<&'a SpentTxOut> {
+        let entries = self.range(tx_idx)?;
+        if entries.len() == tx.tx_in.len() {
+            if tx_in_idx < entries.len() {
+                return journal.get(entries.start.checked_add(tx_in_idx)?);
+            }
+            return None;
+        }
+        // Stake vote (`SSGen`): input 0 is stakebase (null outpoint), input 1
+        // is the single journaled ticket input.
+        if tx_in_idx == 1
+            && tx.tx_in.len() == 2
+            && tx.tx_in[0].previous_out_point.index == u32::MAX
+            && entries.len() == 1
+        {
+            return journal.get(entries.start);
+        }
+        None
     }
 }
 

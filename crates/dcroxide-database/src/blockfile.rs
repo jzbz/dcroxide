@@ -257,11 +257,15 @@ impl BlockRecord {
 /// appending.  Each file owed a sync is listed with the generation of
 /// its latest write ([`DirtyFile`]), and a sync discharges a file only
 /// when no write has reached it since the plan was taken.
+/// User-space sequential append buffer capacity for [`BlockStore`] when
+/// bulk write buffering is enabled during IBD (4 MiB).
+const WRITE_BUF_CAP: usize = 4 * 1024 * 1024;
+
 pub(crate) struct BlockStore {
     db_path: PathBuf,
     network: u32,
     max_block_file_size: u32,
-    /// Current write position.
+    /// Current write position (includes any bytes queued in `write_buf`).
     pub(crate) write_file_num: u32,
     pub(crate) write_offset: u32,
     /// Open read handles keyed by file number, shared with the readers
@@ -269,6 +273,12 @@ pub(crate) struct BlockStore {
     open_files: HashMap<u32, Arc<File>>,
     /// The current write handle, shared with a sync in progress.
     write_file: Option<Arc<File>>,
+    /// Optional 4 MiB user-space sequential append buffer (enabled during IBD
+    /// to coalesce block record writes into large `pwrite` calls).
+    write_buf_enabled: bool,
+    write_buf: Vec<u8>,
+    /// On-disk byte offset in `write_file_num` where `write_buf[0]` belongs.
+    write_buf_start: u32,
     /// Files written to since a sync last discharged them, in the order
     /// first written, each with the generation of its latest write.
     dirty_files: Vec<DirtyFile>,
@@ -365,6 +375,9 @@ impl BlockStore {
             write_offset,
             open_files: HashMap::new(),
             write_file: None,
+            write_buf_enabled: false,
+            write_buf: Vec::new(),
+            write_buf_start: write_offset,
             dirty_files: Vec::new(),
             writes: 0,
             log,
@@ -445,6 +458,64 @@ impl BlockStore {
         Ok(loc)
     }
 
+    /// Toggle user-space sequential write buffering (used during IBD to
+    /// coalesce small block writes into 4 MiB sequential `pwrite` calls).
+    /// Disabling flushes any queued bytes to the OS page cache and releases
+    /// the buffer memory.
+    pub(crate) fn set_write_buffer_enabled(&mut self, enabled: bool) -> Result<(), Error> {
+        if !enabled {
+            self.flush_write_buf()?;
+            self.write_buf = Vec::new();
+        }
+        self.write_buf_enabled = enabled;
+        Ok(())
+    }
+
+    /// Ensure `self.write_file` is open for `self.write_file_num`.
+    fn ensure_write_file(&mut self) -> Result<(), Error> {
+        if self.write_file.is_none() {
+            let path = block_file_path(&self.db_path, self.write_file_num);
+            let file = OpenOptions::new()
+                .create(true)
+                .truncate(false)
+                .write(true)
+                .open(&path)
+                .map_err(|e| io_err(&e, "failed to open write file"))?;
+            self.write_file = Some(Arc::new(file));
+        }
+        Ok(())
+    }
+
+    /// Flush any bytes queued in `self.write_buf` to the current block file.
+    pub(crate) fn flush_write_buf(&mut self) -> Result<(), Error> {
+        if self.write_buf.is_empty() {
+            return Ok(());
+        }
+        self.ensure_write_file()?;
+        let file: &File = self.write_file.as_deref().expect("write file open");
+        let start = self.write_buf_start;
+        let (written, failure) = write_at(file, &self.write_buf, u64::from(start));
+        let written_u32 = written as u32;
+        self.write_buf_start = start.wrapping_add(written_u32);
+        match failure {
+            None => {
+                self.write_buf.clear();
+                Ok(())
+            }
+            Some(e) => {
+                self.write_buf.clear();
+                self.write_offset = self.write_buf_start;
+                Err(db_error(
+                    ErrorKind::DriverSpecific,
+                    format!(
+                        "failed to write block to file {} at offset {}: {e}",
+                        self.write_file_num, self.write_buf_start
+                    ),
+                ))
+            }
+        }
+    }
+
     /// The body of [`Self::write_block`] and [`Self::write_block_record`]:
     /// `laid_out`, when there is one, is the whole record of `raw_block`
     /// for this store's network.
@@ -460,20 +531,11 @@ impl BlockStore {
         // exceed the max allowed size for the current block file.
         let final_offset = self.write_offset.checked_add(full_len);
         if final_offset.is_none() || final_offset.expect("checked") > self.max_block_file_size {
+            self.flush_write_buf()?;
             self.write_file = None;
             self.write_file_num = self.write_file_num.wrapping_add(1);
             self.write_offset = 0;
-        }
-
-        if self.write_file.is_none() {
-            let path = block_file_path(&self.db_path, self.write_file_num);
-            let file = OpenOptions::new()
-                .create(true)
-                .truncate(false)
-                .write(true)
-                .open(&path)
-                .map_err(|e| io_err(&e, "failed to open write file"))?;
-            self.write_file = Some(Arc::new(file));
+            self.write_buf_start = 0;
         }
 
         // Record: network || length || block || checksum-of-preceding.
@@ -501,7 +563,34 @@ impl BlockStore {
             }
         };
         let orig_offset = self.write_offset;
-        self.write_record(record, block_len)?;
+        if self.write_buf_enabled {
+            let cap = WRITE_BUF_CAP.min(self.max_block_file_size as usize);
+            if record.len() <= cap {
+                if !self.write_buf.is_empty()
+                    && self.write_buf.len().saturating_add(record.len()) > cap
+                {
+                    self.flush_write_buf()?;
+                }
+                if self.write_buf.is_empty() {
+                    self.write_buf_start = self.write_offset;
+                    if self.write_buf.capacity() < cap {
+                        self.write_buf
+                            .reserve(cap.saturating_sub(self.write_buf.len()));
+                    }
+                }
+                self.write_buf.extend_from_slice(record);
+                self.write_offset = orig_offset.wrapping_add(full_len);
+            } else {
+                self.flush_write_buf()?;
+                self.ensure_write_file()?;
+                self.write_record(record, block_len)?;
+                self.write_buf_start = self.write_offset;
+            }
+        } else {
+            self.ensure_write_file()?;
+            self.write_record(record, block_len)?;
+            self.write_buf_start = self.write_offset;
+        }
 
         let loc = BlockLocation {
             block_file_num: self.write_file_num,
@@ -523,7 +612,7 @@ impl BlockStore {
     /// lock.
     #[cfg(test)]
     pub(crate) fn sync(&mut self) -> Result<(), Error> {
-        let plan = self.sync_plan();
+        let plan = self.sync_plan()?;
         let (synced, result) = plan.run();
         self.finish_sync(&synced);
         result
@@ -532,20 +621,10 @@ impl BlockStore {
     /// What a sync owes: every file written to since a sync last
     /// discharged it, in the order first written, each with the
     /// generation of its latest write, and the write handle for the
-    /// current one.  Taken under the store lock; [`SyncPlan::run`] then
-    /// does the fsyncs without it, and [`Self::finish_sync`] discharges
-    /// them.
-    ///
-    /// Blocks may be written between the plan and its discharge: a flush
-    /// handed to the commit thread takes its plan on the thread that
-    /// captured it, which goes on writing blocks while the commit thread
-    /// runs the plan.  The plan covers every byte written before it was
-    /// taken, since an fsync covers everything written to the file before
-    /// it is called.  A file written again after the plan was taken keeps
-    /// its place on the list at the discharge, its generation having
-    /// moved on, so the bytes written after the plan, which the plan's
-    /// fsync may not have covered, stay owed to the next sync.
-    pub(crate) fn sync_plan(&self) -> SyncPlan {
+    /// current one.  Flushes any user-space write buffer first so every
+    /// byte written before the plan is taken is visible to `fsync`.
+    pub(crate) fn sync_plan(&mut self) -> Result<SyncPlan, Error> {
+        self.flush_write_buf()?;
         let files = self
             .dirty_files
             .iter()
@@ -558,11 +637,11 @@ impl BlockStore {
                 (dirty, block_file_path(&self.db_path, dirty.num), handle)
             })
             .collect();
-        SyncPlan {
+        Ok(SyncPlan {
             files,
             #[cfg(test)]
             hook: self.sync_hook.clone(),
-        }
+        })
     }
 
     /// Discharge the files a [`SyncPlan::run`] synced, each only when no
@@ -587,6 +666,9 @@ impl BlockStore {
     /// released, so block reads neither wait on each other nor on a
     /// flush's fsync, as dcrd's do not.
     pub(crate) fn reader(&mut self, file_num: u32) -> Result<BlockReader, Error> {
+        if file_num == self.write_file_num && !self.write_buf.is_empty() {
+            self.flush_write_buf()?;
+        }
         let file = match self.open_files.get(&file_num) {
             Some(file) => Arc::clone(file),
             None => {
@@ -624,6 +706,27 @@ impl BlockStore {
             return Ok(());
         }
 
+        // Fast path: rollback lies completely within the unflushed tail
+        // buffer of the current file — truncate in RAM with zero disk I/O.
+        if !self.write_buf.is_empty()
+            && file_num == self.write_file_num
+            && offset >= self.write_buf_start
+        {
+            let keep = offset.wrapping_sub(self.write_buf_start) as usize;
+            self.write_buf.truncate(keep);
+            self.write_offset = offset;
+            return Ok(());
+        }
+
+        // Discard any buffered tail that sits past the rollback target.
+        if !self.write_buf.is_empty() {
+            self.write_buf.clear();
+            self.write_offset = self.write_buf_start;
+            if self.write_file_num == file_num && self.write_offset == offset {
+                return Ok(());
+            }
+        }
+
         log_line(
             self.log.as_ref(),
             LogLevel::Debug,
@@ -634,6 +737,7 @@ impl BlockStore {
         // the old block file and offset.
         self.write_file_num = file_num;
         self.write_offset = offset;
+        self.write_buf_start = offset;
         if let Err(e) = &result {
             log_line(self.log.as_ref(), LogLevel::Warn, &format!("ROLLBACK: {e}"));
         }
@@ -717,6 +821,12 @@ impl BlockStore {
         // nothing further.
         self.dirty_files.retain(|dirty| dirty.num != file_num);
         Ok(())
+    }
+}
+
+impl Drop for BlockStore {
+    fn drop(&mut self) {
+        let _ = self.flush_write_buf();
     }
 }
 
@@ -1040,14 +1150,14 @@ mod tests {
         // Written after the plan's fsync and before its discharge: the
         // bytes the fsync may have missed.
         store.write_block(&[1; 8]).expect("write block");
-        let plan = store.sync_plan();
+        let plan = store.sync_plan().expect("sync plan");
         let (synced, result) = plan.run();
         result.expect("sync");
         store.write_block(&[2; 8]).expect("write block");
         store.finish_sync(&synced);
         assert_eq!(store.dirty_nums(), vec![0], "the second write is owed");
         let generation = store.dirty_files[0].generation;
-        let plan = store.sync_plan();
+        let plan = store.sync_plan().expect("sync plan");
         let (synced, result) = plan.run();
         result.expect("sync");
         assert_eq!(synced, [DirtyFile { num: 0, generation }]);
@@ -1059,7 +1169,7 @@ mod tests {
         // and file 0, written since, stays too.
         store.rollback_to(0, 0).expect("rollback");
         store.write_block(&[3; 8]).expect("write block");
-        let plan = store.sync_plan();
+        let plan = store.sync_plan().expect("sync plan");
         store.write_block(&[4; 8]).expect("write block");
         store.write_block(&[5; 8]).expect("write block");
         assert_eq!(store.write_file_num, 1);
@@ -1070,7 +1180,7 @@ mod tests {
 
         // Taken after those writes, a plan covers both and leaves nothing
         // owed; a write to file 1 after it keeps file 1 alone.
-        let plan = store.sync_plan();
+        let plan = store.sync_plan().expect("sync plan");
         store.write_block(&[6; 8]).expect("write block");
         let (synced, result) = plan.run();
         result.expect("sync");
@@ -1096,7 +1206,7 @@ mod tests {
             _ => Ok(()),
         });
         store.sync_hook = Some(failing);
-        let plan = store.sync_plan();
+        let plan = store.sync_plan().expect("sync plan");
         store.sync_hook = None;
         let (synced, result) = plan.run();
         assert!(result.is_err(), "file 1's fsync failed");
@@ -1113,13 +1223,54 @@ mod tests {
         store.write_block(&[7; 8]).expect("write block");
         store.write_block(&[8; 8]).expect("write block");
         assert_eq!(store.dirty_nums(), vec![0, 1]);
-        let plan = store.sync_plan();
+        let plan = store.sync_plan().expect("sync plan");
         store.rollback_to(1, 0).expect("rollback");
         store.write_block(&[9; 8]).expect("write block");
         let (synced, result) = plan.run();
         result.expect("sync");
         store.finish_sync(&synced);
         assert_eq!(store.dirty_nums(), vec![1], "file 1, written since");
+    }
+
+    #[test]
+    fn buffered_writes_coalesce_roll_read_and_rollback_cleanly() {
+        const NET: u32 = 0x1234_5678;
+        let dir = tempfile::tempdir().expect("temp dir");
+        let mut store = BlockStore::open(dir.path(), NET, 1 << 20, None).expect("open");
+        store.set_write_buffer_enabled(true).expect("enable buf");
+
+        let b1 = block_bytes(120, 1);
+        let b2 = block_bytes(180, 2);
+        let b3 = block_bytes(240, 3);
+        let (writes, (l1, l2, l3)) = count_hook("write", || {
+            let l1 = store.write_block(&b1).expect("b1");
+            let l2 = store.write_block(&b2).expect("b2");
+            let l3 = store.write_block(&b3).expect("b3");
+            (l1, l2, l3)
+        });
+        assert_eq!(writes, 0, "small blocks stay coalesced in the 4 MiB buffer");
+
+        // Rollback within the buffered tail requires no disk truncation.
+        store
+            .rollback_to(l3.block_file_num, l3.file_offset)
+            .expect("in-buf rollback");
+        assert_eq!(store.write_offset, l3.file_offset);
+
+        // Reading from the active file flushes the buffer transparently.
+        let (writes, reader) = count_hook("write", || store.reader(0).expect("reader"));
+        assert_eq!(
+            writes, 1,
+            "single coalesced write for both surviving blocks"
+        );
+        assert_eq!(reader.read_block(l1).expect("read b1"), b1);
+        assert_eq!(reader.read_block(l2).expect("read b2"), b2);
+
+        // Re-append b3 and flush via disable.
+        let l3b = store.write_block(&b3).expect("b3 again");
+        assert_eq!(l3b, l3);
+        store.set_write_buffer_enabled(false).expect("disable buf");
+        let reader = store.reader(0).expect("reader2");
+        assert_eq!(reader.read_block(l3b).expect("read b3"), b3);
     }
 
     /// Rolling back must not discard the pending fsync for files that

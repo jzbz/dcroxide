@@ -116,7 +116,32 @@ pub fn calc_sequence_lock<V: VoteChainView>(
     )]
     let prev_height = (node_height > 0).then(|| node_height - 1);
     let is_treasury_enabled = is_treasury_agenda_active(view, prev_height, params)?;
+    calc_sequence_lock_indexed(
+        view,
+        node_height,
+        tx,
+        None,
+        is_treasury_enabled,
+        |_idx, op| lookup_block_height(op),
+        is_active,
+        params,
+    )
+}
 
+/// Fast internal version of [`calc_sequence_lock`] taking the already-resolved
+/// `is_treasury_enabled` flag, optional pre-classified `tx_type`, and an
+/// input-index-aware height lookup (allowing O(1) spend-journal indexing).
+#[allow(clippy::too_many_arguments)]
+pub(crate) fn calc_sequence_lock_indexed<V: VoteChainView>(
+    view: &V,
+    node_height: i64,
+    tx: &MsgTx,
+    tx_type: Option<dcroxide_stake::TxType>,
+    is_treasury_enabled: bool,
+    lookup_block_height: impl Fn(usize, &OutPoint) -> Option<i64>,
+    is_active: bool,
+    _params: &Params,
+) -> Result<SequenceLock, RuleError> {
     // A value of -1 for each lock type allows a transaction to be
     // included in a block at any given height or time.
     let mut sequence_lock = SequenceLock {
@@ -129,10 +154,14 @@ pub fn calc_sequence_lock<V: VoteChainView>(
     // return now with a sequence lock that indicates the tx can
     // possibly be included in a block at any given height or time.
     let enforce = is_active && tx.version >= 2;
-    if !enforce
-        || dcroxide_standalone::is_coin_base_tx(tx, is_treasury_enabled)
-        || dcroxide_stake::is_ssgen(tx)
-    {
+    if !enforce {
+        return Ok(sequence_lock);
+    }
+    let is_vote = match tx_type {
+        Some(tt) => tt == dcroxide_stake::TxType::SSGen,
+        None => dcroxide_stake::is_ssgen(tx),
+    };
+    if is_vote || dcroxide_standalone::is_coin_base_tx(tx, is_treasury_enabled) {
         return Ok(sequence_lock);
     }
 
@@ -144,7 +173,7 @@ pub fn calc_sequence_lock<V: VoteChainView>(
             continue;
         }
 
-        let Some(input_height) = lookup_block_height(&tx_in.previous_out_point) else {
+        let Some(input_height) = lookup_block_height(tx_in_index, &tx_in.previous_out_point) else {
             return Err(rule_error(
                 RuleErrorKind::MissingTxOut,
                 // dcrd formats the outpoint with `%v`, i.e. its

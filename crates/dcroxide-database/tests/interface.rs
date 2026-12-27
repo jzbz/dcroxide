@@ -638,5 +638,5 @@ fn a_closed_transaction_releases_its_read_snapshot() {
 fn the_default_write_cache_ceiling_is_300_mib() {
     let dir = TempDir::new().expect("tempdir");
     let opts = Options::new(dir.path().join("db"), NET);
-    assert_eq!(opts.cache_max_size, 300 * 1024 * 1024);
+    assert_eq!(opts.cache_max_size, 512 * 1024 * 1024);
 }

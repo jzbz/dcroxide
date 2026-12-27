@@ -15,15 +15,20 @@ use alloc::vec::Vec;
 use dcroxide_chainhash::Hash;
 use dcroxide_wire::MsgTx;
 
+use crate::consensus::{check_pub_key_encoding, check_signature_encoding};
 use crate::error::{ErrorKind, ScriptError, script_error};
 use crate::opcode_table::*;
 use crate::opcodes::{OpcodeInfo, disasm_opcode};
 use crate::script::{
-    check_script_parses, contains_stake_op_codes, final_opcode_data, is_any_kind_of_script_hash,
-    is_push_only_script,
+    check_script_parses, contains_stake_op_codes, is_any_kind_of_script_hash,
+    is_script_hash_script, is_stake_opcode, is_standard_p2pkh_v0, is_standard_schnorr_p2pkh_v0,
+    is_standard_stake_tagged_v0,
+};
+use crate::sighash::{
+    SIG_HASH_ALL, calc_signature_hash_all_with_prefix, calc_signature_hash_with_prefix,
 };
 use crate::stack::Stack;
-use crate::tokenizer::parse_opcode;
+use crate::tokenizer::{ScriptTokenizer, parse_opcode};
 use crate::{MAX_OPS_PER_SCRIPT, MAX_SCRIPT_ELEMENT_SIZE, MAX_SCRIPT_SIZE, MAX_STACK_SIZE};
 
 /// A bitmask defining additional operations or tests done when executing a
@@ -113,13 +118,18 @@ pub struct Engine<'a> {
     /// attached one (dcrd `Engine.sigCache`); `None` verifies every
     /// signature directly, byte-identical to the pre-cache engine.
     pub(crate) sig_cache: Option<&'a crate::SigCache>,
+    /// Whether fresh successful verifications are inserted into `sig_cache`
+    /// (defaults to `true`; can be cleared deep in IBD when verified signatures
+    /// will not be re-checked).
+    pub(crate) write_sig_cache: bool,
     /// The hash of `tx`, when the caller supplied it
     /// ([`Engine::set_tx_hash`]); `None` has every signature hash
     /// serialize and hash the transaction's prefix itself.
     pub(crate) tx_hash: Option<Hash>,
 
     // Current execution state.
-    pub(crate) scripts: Vec<ExecScript<'a>>,
+    pub(crate) scripts: [ExecScript<'a>; 3],
+    pub(crate) num_scripts: usize,
     pub(crate) script_idx: usize,
     pub(crate) opcode_idx: usize,
     pub(crate) last_code_sep: usize,
@@ -161,6 +171,14 @@ impl<'a> Engine<'a> {
     /// result.
     pub fn set_sig_cache(&mut self, sig_cache: &'a crate::SigCache) {
         self.sig_cache = Some(sig_cache);
+    }
+
+    /// Control whether fresh successful signature verifications are written
+    /// back into the attached [`crate::SigCache`].  Reads from the cache remain
+    /// enabled; disabling writes avoids cache lock contention and eviction
+    /// churn during deep IBD when historical signatures are verified once.
+    pub fn set_write_sig_cache(&mut self, write: bool) {
+        self.write_sig_cache = write;
     }
 
     /// Give the engine the hash of the transaction it executes
@@ -208,7 +226,7 @@ impl<'a> Engine<'a> {
             return true;
         }
         let valid = verify();
-        if valid {
+        if valid && self.write_sig_cache {
             sig_cache.add(sig_hash, suite, sig_bytes, pk_bytes);
         }
         valid
@@ -277,13 +295,12 @@ impl<'a> Engine<'a> {
     /// Returns an error if the current script position is not valid for
     /// execution (dcrd `checkValidPC`).
     fn check_valid_pc(&self) -> Result<(), ScriptError> {
-        if self.script_idx >= self.scripts.len() {
+        if self.script_idx >= self.num_scripts {
             return Err(script_error(
                 ErrorKind::InvalidProgramCounter,
                 format!(
                     "program counter beyond input scripts (script idx {}, total scripts {})",
-                    self.script_idx,
-                    self.scripts.len()
+                    self.script_idx, self.num_scripts
                 ),
             ));
         }
@@ -331,14 +348,10 @@ impl<'a> Engine<'a> {
     /// the signature script, 1 the public key script, and 2 the redeem
     /// script once P2SH execution has reached it (dcrd `DisasmScript`).
     pub fn disasm_script(&self, idx: usize) -> Result<String, ScriptError> {
-        if idx >= self.scripts.len() {
+        if idx >= self.num_scripts {
             return Err(script_error(
                 ErrorKind::InvalidIndex,
-                format!(
-                    "script index {} >= total scripts {}",
-                    idx,
-                    self.scripts.len()
-                ),
+                format!("script index {} >= total scripts {}", idx, self.num_scripts),
             ));
         }
 
@@ -368,7 +381,7 @@ impl<'a> Engine<'a> {
     /// `CheckErrorCondition`).
     pub fn check_error_condition(&mut self, final_script: bool) -> Result<(), ScriptError> {
         // Check execution is actually done.
-        if self.script_idx < self.scripts.len() {
+        if self.script_idx < self.num_scripts {
             return Err(script_error(
                 ErrorKind::ScriptUnfinished,
                 "error check when script unfinished",
@@ -524,8 +537,9 @@ impl<'a> Engine<'a> {
                     .pop()
                     .expect("the P2SH saved stack holds the redeem script");
                 check_script_parses(self.version, &redeem_script)?;
-                self.scripts
-                    .push(ExecScript::Redeem(Arc::from(redeem_script)));
+                debug_assert_eq!(self.num_scripts, 2);
+                self.scripts[2] = ExecScript::Redeem(Arc::from(redeem_script));
+                self.num_scripts = 3;
 
                 // Set the stack to the first script's stack minus the
                 // redeem script itself.
@@ -537,14 +551,14 @@ impl<'a> Engine<'a> {
             // Skip empty scripts.
             #[allow(
                 clippy::arithmetic_side_effects,
-                reason = "script_idx < scripts.len() <= 3 is checked here, so script_idx + 1 <= 3"
+                reason = "script_idx < num_scripts <= 3 is checked here, so script_idx + 1 <= 3"
             )]
-            if self.script_idx < self.scripts.len() && self.scripts[self.script_idx].is_empty() {
+            if self.script_idx < self.num_scripts && self.scripts[self.script_idx].is_empty() {
                 self.script_idx += 1;
             }
 
             self.last_code_sep = 0;
-            if self.script_idx >= self.scripts.len() {
+            if self.script_idx >= self.num_scripts {
                 return Ok(true);
             }
 
@@ -555,6 +569,370 @@ impl<'a> Engine<'a> {
         Ok(false)
     }
 
+    /// Try zero-VM execution of a canonical `SigHashAll` P2PKH (ECDSA or
+    /// secp256k1 Schnorr, untagged or stake-tagged) or P2SH 1..=3-of-3 ECDSA
+    /// multisig spend.  Returns `true` ONLY when full VM execution is
+    /// guaranteed to succeed cleanly with empty final stacks; returns `false`
+    /// without mutating `self` on any non-canonical shape, hash mismatch, or
+    /// verification failure so the full VM reproduces the exact `ScriptError`.
+    #[allow(
+        clippy::arithmetic_side_effects,
+        reason = "all indices and counts are bounded by fixed small script lengths (<= 384) and \
+                  multisig counts (1..=3)"
+    )]
+    fn try_fast_execute(&mut self) -> bool {
+        if self.script_idx != 0
+            || self.opcode_idx != 0
+            || self.tokenizer_offset != 0
+            || self.dstack.depth() != 0
+            || self.astack.depth() != 0
+            || self.num_ops != 0
+            || self.cond_nest_depth != 0
+            || self.cond_disable_depth != NO_COND_DISABLE_DEPTH
+            || self.num_scripts != 2
+        {
+            return false;
+        }
+        let ExecScript::Borrowed(script_sig) = self.scripts[0] else {
+            return false;
+        };
+        let ExecScript::Borrowed(script_pub_key) = self.scripts[1] else {
+            return false;
+        };
+
+        let tag_ok = |tag: u8| -> bool {
+            (OP_SSTX..=OP_SSTXCHANGE).contains(&tag)
+                || ((OP_TADD..=OP_TGEN).contains(&tag)
+                    && (self.has_flag(ScriptFlags::VERIFY_TREASURY)
+                        || !self.has_flag(ScriptFlags::DISCOURAGE_UPGRADABLE_NOPS)))
+        };
+
+        if !self.is_p2sh {
+            // Canonical P2PKH (ECDSA 25B/26B or Schnorr 26B/27B).
+            let (is_schnorr, h20): (bool, &[u8]) = match script_pub_key.len() {
+                25 if is_standard_p2pkh_v0(script_pub_key) => (false, &script_pub_key[3..23]),
+                26 if is_standard_schnorr_p2pkh_v0(script_pub_key) => {
+                    (true, &script_pub_key[3..23])
+                }
+                26 if tag_ok(script_pub_key[0]) && is_standard_p2pkh_v0(&script_pub_key[1..]) => {
+                    (false, &script_pub_key[4..24])
+                }
+                27 if tag_ok(script_pub_key[0])
+                    && is_standard_schnorr_p2pkh_v0(&script_pub_key[1..]) =>
+                {
+                    (true, &script_pub_key[4..24])
+                }
+                _ => return false,
+            };
+
+            let Some((&sig_op, rest)) = script_sig.split_first() else {
+                return false;
+            };
+            if !(OP_DATA_1..=OP_DATA_75).contains(&sig_op) {
+                return false;
+            }
+            let Some((full_sig, rest)) = rest.split_at_checked(usize::from(sig_op)) else {
+                return false;
+            };
+            // Guarantee minimal push (len >= 2) and that `remove_opcode_by_data`
+            // on the 25..27-byte `script_pub_key` cannot match `<h20>`.
+            if full_sig.len() < script_pub_key.len()
+                || full_sig[full_sig.len() - 1] != SIG_HASH_ALL.0
+            {
+                return false;
+            }
+            let sig_bytes = &full_sig[..full_sig.len() - 1];
+
+            let Some((&pk_op, pk_bytes)) = rest.split_first() else {
+                return false;
+            };
+            if (pk_op != OP_DATA_33 && (is_schnorr || pk_op != OP_DATA_65))
+                || pk_bytes.len() != usize::from(pk_op)
+            {
+                return false;
+            }
+
+            if is_schnorr {
+                if full_sig.len() != 65 {
+                    return false;
+                }
+            } else if check_signature_encoding(sig_bytes).is_err()
+                || check_pub_key_encoding(pk_bytes).is_err()
+            {
+                return false;
+            }
+
+            if dcroxide_crypto::ripemd160::hash160(pk_bytes) != h20 {
+                return false;
+            }
+
+            let sig_hash = match self.tx_hash.as_ref() {
+                Some(tx_hash) => calc_signature_hash_all_with_prefix(
+                    script_pub_key,
+                    self.tx,
+                    self.tx_idx,
+                    tx_hash,
+                ),
+                None => match calc_signature_hash_with_prefix(
+                    script_pub_key,
+                    SIG_HASH_ALL,
+                    self.tx,
+                    self.tx_idx,
+                    None,
+                ) {
+                    Ok(h) => h,
+                    Err(_) => return false,
+                },
+            };
+
+            let valid = if is_schnorr {
+                self.verify_sig_with_cache(
+                    crate::SigCacheSuite::SchnorrSecp256k1,
+                    &sig_hash,
+                    sig_bytes,
+                    pk_bytes,
+                    || {
+                        let Ok(pub_key) =
+                            dcroxide_dcrec::secp256k1::schnorr::parse_pub_key(pk_bytes)
+                        else {
+                            return false;
+                        };
+                        let Ok(sig) =
+                            dcroxide_dcrec::secp256k1::schnorr::parse_signature(sig_bytes)
+                        else {
+                            return false;
+                        };
+                        sig.verify(&sig_hash, &pub_key)
+                    },
+                )
+            } else {
+                self.verify_sig_with_cache(
+                    crate::SigCacheSuite::EcdsaSecp256k1,
+                    &sig_hash,
+                    sig_bytes,
+                    pk_bytes,
+                    || {
+                        let Ok(pub_key) = dcroxide_dcrec::secp256k1::PublicKey::parse(pk_bytes)
+                        else {
+                            return false;
+                        };
+                        let Ok(sig) =
+                            dcroxide_dcrec::secp256k1::ecdsa::parse_der_signature(sig_bytes)
+                        else {
+                            return false;
+                        };
+                        sig.verify(&sig_hash, &pub_key)
+                    },
+                )
+            };
+
+            if valid {
+                self.script_idx = self.num_scripts;
+                self.last_code_sep = 0;
+                return true;
+            }
+            return false;
+        }
+
+        // Canonical P2SH 1..=3-of-3 ECDSA SigHashAll multisig.
+        let h20: &[u8] = match script_pub_key.len() {
+            23 if is_script_hash_script(script_pub_key) => &script_pub_key[2..22],
+            24 if tag_ok(script_pub_key[0]) && is_script_hash_script(&script_pub_key[1..]) => {
+                &script_pub_key[3..23]
+            }
+            _ => return false,
+        };
+        if script_sig.len() < 40
+            || script_sig.len() > 384
+            || script_sig[script_sig.len() - 1] != OP_CHECKMULTISIG
+        {
+            return false;
+        }
+
+        // Parse m leading canonical SigHashAll signature pushes (1 <= m <= 3).
+        let mut sigs: [&[u8]; 3] = [&[]; 3];
+        let mut sig_count = 0usize;
+        let mut rest = script_sig;
+        while let Some((&op, after_op)) = rest.split_first() {
+            if (OP_DATA_1..=OP_DATA_75).contains(&op) && after_op.len() > usize::from(op) {
+                if sig_count >= 3 {
+                    return false;
+                }
+                let Some((full_sig, rem)) = after_op.split_at_checked(usize::from(op)) else {
+                    return false;
+                };
+                if full_sig.len() < 2 || full_sig[full_sig.len() - 1] != SIG_HASH_ALL.0 {
+                    return false;
+                }
+                sigs[sig_count] = &full_sig[..full_sig.len() - 1];
+                sig_count += 1;
+                rest = rem;
+            } else {
+                break;
+            }
+        }
+        if sig_count == 0 {
+            return false;
+        }
+
+        // Parse the final canonical redeem-script push.
+        let Some((&push_op, after_push)) = rest.split_first() else {
+            return false;
+        };
+        let redeem: &'a [u8] = if (OP_DATA_1..=OP_DATA_75).contains(&push_op) {
+            if after_push.len() != usize::from(push_op) || after_push.len() < 2 {
+                return false;
+            }
+            after_push
+        } else if push_op == OP_PUSHDATA1 {
+            let Some((&len_b, data)) = after_push.split_first() else {
+                return false;
+            };
+            let len = usize::from(len_b);
+            if len < usize::from(OP_PUSHDATA1) || data.len() != len {
+                return false;
+            }
+            data
+        } else {
+            return false;
+        };
+
+        // Parse `OP_m <pk_1> .. <pk_n> OP_n OP_CHECKMULTISIG` with m == sig_count <= n <= 3.
+        let Some((&m_op, mut r)) = redeem.split_first() else {
+            return false;
+        };
+        if !(OP_1..=OP_3).contains(&m_op) {
+            return false;
+        }
+        let m = usize::from(m_op - OP_1 + 1);
+        if m != sig_count {
+            return false;
+        }
+        let mut pks: [&[u8]; 3] = [&[]; 3];
+        let mut n = 0usize;
+        let mut max_pk_len = 0usize;
+        while let Some((&pk_op, after_pk)) = r.split_first() {
+            if pk_op == OP_DATA_33 || pk_op == OP_DATA_65 {
+                if n >= 3 {
+                    return false;
+                }
+                let Some((pk, rem)) = after_pk.split_at_checked(usize::from(pk_op)) else {
+                    return false;
+                };
+                if check_pub_key_encoding(pk).is_err() {
+                    return false;
+                }
+                pks[n] = pk;
+                if pk.len() > max_pk_len {
+                    max_pk_len = pk.len();
+                }
+                n += 1;
+                r = rem;
+            } else {
+                break;
+            }
+        }
+        if n < m || r.len() != 2 || r[0] != OP_1 + (n as u8 - 1) || r[1] != OP_CHECKMULTISIG {
+            return false;
+        }
+
+        // Strict DER check on signatures and ensure no full signature can be a
+        // substring of any pubkey push in `redeem` (so `remove_opcode_by_data`
+        // is guaranteed to be a no-op).
+        for sig in &sigs[..m] {
+            if sig.len() < max_pk_len || check_signature_encoding(sig).is_err() {
+                return false;
+            }
+        }
+
+        if dcroxide_crypto::ripemd160::hash160(redeem) != h20 {
+            return false;
+        }
+
+        let sig_hash = match self.tx_hash.as_ref() {
+            Some(tx_hash) => {
+                calc_signature_hash_all_with_prefix(redeem, self.tx, self.tx_idx, tx_hash)
+            }
+            None => match calc_signature_hash_with_prefix(
+                redeem,
+                SIG_HASH_ALL,
+                self.tx,
+                self.tx_idx,
+                None,
+            ) {
+                Ok(h) => h,
+                Err(_) => return false,
+            },
+        };
+
+        // Match `opcode_check_multi_sig` order: top of stack is `sigs[m-1]` vs
+        // `pks[n-1]`, working downward.
+        let mut parsed_sigs: [Option<dcroxide_dcrec::secp256k1::ecdsa::Signature>; 3] =
+            [None, None, None];
+        let mut sig_rem = m;
+        let mut pk_rem = n;
+        while sig_rem > 0 {
+            if sig_rem > pk_rem {
+                return false;
+            }
+            let s_idx = sig_rem - 1;
+            let p_idx = pk_rem - 1;
+            pk_rem -= 1;
+
+            let sig_bytes = sigs[s_idx];
+            let pk_bytes = pks[p_idx];
+
+            let matched = if let Some(sig_cache) = self.sig_cache
+                && sig_cache.exists(
+                    &sig_hash,
+                    crate::SigCacheSuite::EcdsaSecp256k1,
+                    sig_bytes,
+                    pk_bytes,
+                ) {
+                true
+            } else {
+                let parsed_sig = match parsed_sigs[s_idx] {
+                    Some(s) => s,
+                    None => {
+                        let Ok(s) =
+                            dcroxide_dcrec::secp256k1::ecdsa::parse_der_signature(sig_bytes)
+                        else {
+                            return false;
+                        };
+                        parsed_sigs[s_idx] = Some(s);
+                        s
+                    }
+                };
+                let Ok(parsed_pk) = dcroxide_dcrec::secp256k1::PublicKey::parse(pk_bytes) else {
+                    continue;
+                };
+                let ok = parsed_sig.verify(&sig_hash, &parsed_pk);
+                if ok
+                    && self.write_sig_cache
+                    && let Some(sig_cache) = self.sig_cache
+                {
+                    sig_cache.add(
+                        &sig_hash,
+                        crate::SigCacheSuite::EcdsaSecp256k1,
+                        sig_bytes,
+                        pk_bytes,
+                    );
+                }
+                ok
+            };
+
+            if matched {
+                sig_rem -= 1;
+            }
+        }
+
+        self.scripts[2] = ExecScript::Borrowed(redeem);
+        self.num_scripts = 3;
+        self.script_idx = 3;
+        self.last_code_sep = 0;
+        true
+    }
+
     /// Execute all scripts in the engine (dcrd `Execute`), returning Ok for
     /// successful validation.
     pub fn execute(&mut self) -> Result<(), ScriptError> {
@@ -562,6 +940,10 @@ impl<'a> Engine<'a> {
         // issue, making all outputs to them anyone can pay. In the future
         // this will allow for the addition of new scripting languages.
         if self.version != 0 {
+            return Ok(());
+        }
+
+        if self.try_fast_execute() {
             return Ok(());
         }
 
@@ -637,8 +1019,14 @@ impl<'a> Engine<'a> {
             version: script_version,
             is_p2sh: false,
             sig_cache: None,
+            write_sig_cache: true,
             tx_hash: None,
-            scripts: Vec::new(),
+            scripts: [
+                ExecScript::Borrowed(script_sig),
+                ExecScript::Borrowed(script_pub_key),
+                ExecScript::Borrowed(&[]),
+            ],
+            num_scripts: 2,
             script_idx: 0,
             opcode_idx: 0,
             last_code_sep: 0,
@@ -651,63 +1039,75 @@ impl<'a> Engine<'a> {
             cond_disable_depth: NO_COND_DISABLE_DEPTH,
         };
 
-        // The signature script must only contain data pushes when the
-        // associated flag is set.
-        if vm.has_flag(ScriptFlags::VERIFY_SIG_PUSH_ONLY) && !is_push_only_script(script_sig) {
+        let treasury = vm.has_flag(ScriptFlags::VERIFY_TREASURY);
+        let is_p2sh = is_any_kind_of_script_hash(script_pub_key, treasury);
+        let require_push_only = vm.has_flag(ScriptFlags::VERIFY_SIG_PUSH_ONLY);
+
+        // Single-pass fused scan of `script_sig` when push-only or P2SH applies:
+        // checks push-only, extracts the final opcode's data for P2SH stake-opcode
+        // screening, and establishes that `script_sig` parses cleanly under v0.
+        let mut sig_parsed = false;
+        if require_push_only || is_p2sh {
+            let Some(final_data) = scan_push_only_v0(script_sig) else {
+                let msg = if require_push_only {
+                    "signature script is not push only"
+                } else {
+                    "pay to script hash is not push only"
+                };
+                return Err(script_error(ErrorKind::NotPushOnly, msg));
+            };
+            sig_parsed = true;
+
+            if is_p2sh {
+                vm.is_p2sh = true;
+                if script_version == 0 {
+                    let redeem_script = match final_data {
+                        Some(data) if !data.is_empty() => data,
+                        _ => {
+                            return Err(script_error(
+                                ErrorKind::NotPushOnly,
+                                "p2sh signature script has no pushed data",
+                            ));
+                        }
+                    };
+                    if contains_stake_op_codes(redeem_script, treasury)? {
+                        return Err(script_error(
+                            ErrorKind::P2SHStakeOpCodes,
+                            "stake opcodes were found in a p2sh script",
+                        ));
+                    }
+                }
+            }
+        }
+
+        // Check script size limits and consensus v0 parseability in exact order
+        // (signature script first, then public key script).
+        const CONSENSUS_VERSION: u16 = 0;
+        if script_sig.len() > MAX_SCRIPT_SIZE {
             return Err(script_error(
-                ErrorKind::NotPushOnly,
-                "signature script is not push only",
+                ErrorKind::ScriptTooBig,
+                format!(
+                    "script size {} is larger than max allowed size {MAX_SCRIPT_SIZE}",
+                    script_sig.len()
+                ),
             ));
         }
-
-        // The signature script must only contain data pushes for P2SH.
-        let treasury = vm.has_flag(ScriptFlags::VERIFY_TREASURY);
-        if is_any_kind_of_script_hash(script_pub_key, treasury) {
-            // The push-only check was already done above when the sig-push-
-            // only flag is set, so avoid checking again.
-            let already_checked = vm.has_flag(ScriptFlags::VERIFY_SIG_PUSH_ONLY);
-            if !already_checked && !is_push_only_script(script_sig) {
-                return Err(script_error(
-                    ErrorKind::NotPushOnly,
-                    "pay to script hash is not push only",
-                ));
-            }
-            vm.is_p2sh = true;
+        if !sig_parsed {
+            check_script_parses(CONSENSUS_VERSION, script_sig)?;
         }
 
-        if script_version == 0 {
-            has_p2sh_redeem_script_stake_op_codes(
-                script_version,
-                script_sig,
-                script_pub_key,
-                treasury,
-            )?;
+        if script_pub_key.len() > MAX_SCRIPT_SIZE {
+            return Err(script_error(
+                ErrorKind::ScriptTooBig,
+                format!(
+                    "script size {} is larger than max allowed size {MAX_SCRIPT_SIZE}",
+                    script_pub_key.len()
+                ),
+            ));
         }
-
-        // The engine stores the scripts in a vector so multiple scripts can
-        // execute in sequence (a third for the P2SH redeem script).
-        let scripts = alloc::vec![
-            ExecScript::Borrowed(script_sig),
-            ExecScript::Borrowed(script_pub_key),
-        ];
-        for scr in &scripts {
-            if scr.len() > MAX_SCRIPT_SIZE {
-                return Err(script_error(
-                    ErrorKind::ScriptTooBig,
-                    format!(
-                        "script size {} is larger than max allowed size {MAX_SCRIPT_SIZE}",
-                        scr.len()
-                    ),
-                ));
-            }
-
-            // Consensus currently dictates scripts must fully parse
-            // according to version 0 semantics regardless of the actual
-            // script version; see dcrd's extended comment.
-            const CONSENSUS_VERSION: u16 = 0;
-            check_script_parses(CONSENSUS_VERSION, scr)?;
+        if !is_p2sh && !is_known_valid_v0_pk_script(script_pub_key) {
+            check_script_parses(CONSENSUS_VERSION, script_pub_key)?;
         }
-        vm.scripts = scripts;
 
         // Advance the program counter to the public key script when the
         // signature script is empty.
@@ -721,6 +1121,362 @@ impl<'a> Engine<'a> {
 
         Ok(vm)
     }
+}
+
+/// Single-pass version-0 push-only check that also extracts the final opcode's
+/// pushed data slice (mirroring `is_push_only_script` + `final_opcode_data` +
+/// `check_script_parses(0, _)` in one pass).
+///
+/// Returns `None` if `script` contains a non-push opcode (`op > OP_16`) or
+/// fails to parse; `Some(None)` if `script` is empty; `Some(Some(data))`
+/// otherwise.
+fn scan_push_only_v0(script: &[u8]) -> Option<Option<&[u8]>> {
+    if script.is_empty() {
+        return Some(None);
+    }
+    // O(1) fast path for standard 2-push signature scripts (e.g., P2PKH):
+    // `<OP_DATA_1..=75> <bytes> <OP_DATA_1..=75> <bytes>`.
+    let op1 = script[0];
+    if (OP_DATA_1..=OP_DATA_75).contains(&op1)
+        && let Some((_, rest)) = script[1..].split_at_checked(usize::from(op1))
+        && let Some((&op2, data2)) = rest.split_first()
+        && (OP_DATA_1..=OP_DATA_75).contains(&op2)
+        && data2.len() == usize::from(op2)
+    {
+        return Some(Some(data2));
+    }
+
+    let mut tokenizer = ScriptTokenizer::new(0, script);
+    let mut last_data: &[u8] = &[];
+    while tokenizer.next() {
+        if tokenizer.opcode() > OP_16 {
+            return None;
+        }
+        last_data = tokenizer.data();
+    }
+    if tokenizer.err().is_some() {
+        return None;
+    }
+    Some(Some(last_data))
+}
+
+/// O(1) check for standard version-0 public key scripts that are guaranteed
+/// to parse cleanly under v0 semantics.
+#[inline]
+fn is_known_valid_v0_pk_script(script: &[u8]) -> bool {
+    is_standard_p2pkh_v0(script)
+        || is_standard_schnorr_p2pkh_v0(script)
+        || is_script_hash_script(script)
+        || is_standard_stake_tagged_v0(script, true)
+}
+
+/// Signature algorithm for a canonical `SigHashAll` P2PKH verification item.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum CanonicalP2pkhKind {
+    /// Standard secp256k1 ECDSA (`OP_CHECKSIG`).
+    Ecdsa,
+    /// Standard secp256k1 Schnorr (`OP_2 OP_CHECKSIGALT`).
+    Schnorr,
+}
+
+/// One canonical `SigHashAll` P2PKH verification item for
+/// [`verify_canonical_p2pkh_batch`].
+///
+/// The caller must have already verified that `pk_script` is the matching
+/// standard 25/26-byte ECDSA or 26/27-byte Schnorr P2PKH script whose 20-byte
+/// pubkey hash equals `hash160(pk_bytes)` and that `tx_hash` equals
+/// `tx.tx_hash()`.
+pub struct CanonicalP2pkhItem<'a> {
+    /// Signature suite (`Ecdsa` or `Schnorr`).
+    pub kind: CanonicalP2pkhKind,
+    /// Full public key script (25/26B ECDSA or 26/27B Schnorr).
+    pub pk_script: &'a [u8],
+    /// Transaction being spent.
+    pub tx: &'a MsgTx,
+    /// Input index within `tx`.
+    pub tx_idx: usize,
+    /// Precomputed `tx.tx_hash()`.
+    pub tx_hash: &'a Hash,
+    /// Raw signature bytes WITHOUT the trailing `SIG_HASH_ALL` byte.
+    pub sig_bytes: &'a [u8],
+    /// Raw public key bytes (33B or 65B for ECDSA; 33B for Schnorr).
+    pub pk_bytes: &'a [u8],
+}
+
+/// Batch-verify canonical `SigHashAll` P2PKH items using `SigCache` lookup
+/// before parsing and 16-wide batched ECDSA (`Scalar::batch_inv_var`) /
+/// Schnorr (`ecmult_batch_var`) verification on cache misses.
+///
+/// `out_valid` must have the same length as `items`; every entry is set to
+/// `true` only when the item passed all strict encoding checks and verified
+/// cryptographically (or hit `sig_cache`).  When `write_sig_cache` is `true`,
+/// newly verified signatures are inserted into `sig_cache` while keeping
+/// `SigCache::add` crate-private.
+#[allow(
+    clippy::arithmetic_side_effects,
+    reason = "batch counts are bounded by BATCH_CAP = 16 and slice lengths are checked up front"
+)]
+pub fn verify_canonical_p2pkh_batch(
+    items: &[CanonicalP2pkhItem<'_>],
+    sig_cache: Option<&crate::SigCache>,
+    write_sig_cache: bool,
+    out_valid: &mut [bool],
+) {
+    assert_eq!(items.len(), out_valid.len());
+    out_valid.fill(false);
+
+    const BATCH_CAP: usize = 16;
+
+    let mut ecdsa_idx = [0usize; BATCH_CAP];
+    let mut ecdsa_hashes = [[0u8; 32]; BATCH_CAP];
+    let mut ecdsa_parsed: [Option<(
+        dcroxide_dcrec::secp256k1::ecdsa::Signature,
+        dcroxide_dcrec::secp256k1::PublicKey,
+    )>; BATCH_CAP] = [None; BATCH_CAP];
+    let mut ecdsa_len = 0usize;
+
+    let mut schnorr_idx = [0usize; BATCH_CAP];
+    let mut schnorr_hashes = [[0u8; 32]; BATCH_CAP];
+    let mut schnorr_parsed: [Option<(
+        dcroxide_dcrec::secp256k1::schnorr::Signature,
+        dcroxide_dcrec::secp256k1::PublicKey,
+    )>; BATCH_CAP] = [None; BATCH_CAP];
+    let mut schnorr_len = 0usize;
+
+    let flush_ecdsa = |len: &mut usize,
+                       idxs: &[usize; BATCH_CAP],
+                       hashes: &[[u8; 32]; BATCH_CAP],
+                       parsed: &mut [Option<(
+        dcroxide_dcrec::secp256k1::ecdsa::Signature,
+        dcroxide_dcrec::secp256k1::PublicKey,
+    )>; BATCH_CAP],
+                       items: &[CanonicalP2pkhItem<'_>],
+                       out_valid: &mut [bool]| {
+        let n = *len;
+        if n == 0 {
+            return;
+        }
+        let mut results = [false; BATCH_CAP];
+        if n == 1 {
+            let (sig, pk) = parsed[0].expect("populated slot");
+            results[0] = sig.verify(&hashes[0], &pk);
+        } else {
+            let mut batch: Vec<(
+                &dcroxide_dcrec::secp256k1::ecdsa::Signature,
+                &[u8; 32],
+                &dcroxide_dcrec::secp256k1::PublicKey,
+            )> = Vec::with_capacity(n);
+            for i in 0..n {
+                let (sig, pk) = parsed[i].as_ref().expect("populated slot");
+                batch.push((sig, &hashes[i], pk));
+            }
+            dcroxide_dcrec::secp256k1::ecdsa::Signature::verify_batch(&batch, &mut results[..n]);
+        }
+        for i in 0..n {
+            parsed[i] = None;
+            if results[i] {
+                let orig = idxs[i];
+                out_valid[orig] = true;
+                if write_sig_cache && let Some(cache) = sig_cache {
+                    cache.add(
+                        &hashes[i],
+                        crate::SigCacheSuite::EcdsaSecp256k1,
+                        items[orig].sig_bytes,
+                        items[orig].pk_bytes,
+                    );
+                }
+            }
+        }
+        *len = 0;
+    };
+
+    let flush_schnorr = |len: &mut usize,
+                         idxs: &[usize; BATCH_CAP],
+                         hashes: &[[u8; 32]; BATCH_CAP],
+                         parsed: &mut [Option<(
+        dcroxide_dcrec::secp256k1::schnorr::Signature,
+        dcroxide_dcrec::secp256k1::PublicKey,
+    )>; BATCH_CAP],
+                         items: &[CanonicalP2pkhItem<'_>],
+                         out_valid: &mut [bool]| {
+        let n = *len;
+        if n == 0 {
+            return;
+        }
+        let mut results = [false; BATCH_CAP];
+        if n == 1 {
+            let (sig, pk) = parsed[0].expect("populated slot");
+            results[0] = sig.verify(&hashes[0], &pk);
+        } else {
+            let mut batch: Vec<(
+                &dcroxide_dcrec::secp256k1::schnorr::Signature,
+                &[u8; 32],
+                &dcroxide_dcrec::secp256k1::PublicKey,
+            )> = Vec::with_capacity(n);
+            for i in 0..n {
+                let (sig, pk) = parsed[i].as_ref().expect("populated slot");
+                batch.push((sig, &hashes[i], pk));
+            }
+            if dcroxide_dcrec::secp256k1::schnorr::verify_batch(&batch) {
+                results[..n].fill(true);
+            } else {
+                for i in 0..n {
+                    let (sig, pk) = parsed[i].as_ref().expect("populated slot");
+                    results[i] = sig.verify(&hashes[i], pk);
+                }
+            }
+        }
+        for i in 0..n {
+            parsed[i] = None;
+            if results[i] {
+                let orig = idxs[i];
+                out_valid[orig] = true;
+                if write_sig_cache && let Some(cache) = sig_cache {
+                    cache.add(
+                        &hashes[i],
+                        crate::SigCacheSuite::SchnorrSecp256k1,
+                        items[orig].sig_bytes,
+                        items[orig].pk_bytes,
+                    );
+                }
+            }
+        }
+        *len = 0;
+    };
+
+    for (i, item) in items.iter().enumerate() {
+        if item.tx_idx >= item.tx.tx_in.len() {
+            continue;
+        }
+        // Validate canonical script shape and guarantee `remove_opcode_by_data` is a no-op.
+        let expected_h20: &[u8] = match item.kind {
+            CanonicalP2pkhKind::Ecdsa => match item.pk_script.len() {
+                25 if is_standard_p2pkh_v0(item.pk_script) => &item.pk_script[3..23],
+                26 if is_stake_opcode(item.pk_script[0], true)
+                    && is_standard_p2pkh_v0(&item.pk_script[1..]) =>
+                {
+                    &item.pk_script[4..24]
+                }
+                _ => continue,
+            },
+            CanonicalP2pkhKind::Schnorr => match item.pk_script.len() {
+                26 if is_standard_schnorr_p2pkh_v0(item.pk_script) => &item.pk_script[3..23],
+                27 if is_stake_opcode(item.pk_script[0], true)
+                    && is_standard_schnorr_p2pkh_v0(&item.pk_script[1..]) =>
+                {
+                    &item.pk_script[4..24]
+                }
+                _ => continue,
+            },
+        };
+        if item.sig_bytes.len() + 1 < item.pk_script.len() {
+            continue;
+        }
+        debug_assert_eq!(
+            dcroxide_crypto::ripemd160::hash160(item.pk_bytes),
+            expected_h20,
+            "CanonicalP2pkhItem pubkey hash must match pk_script"
+        );
+        debug_assert_eq!(
+            *item.tx_hash,
+            item.tx.tx_hash(),
+            "CanonicalP2pkhItem tx_hash must match tx"
+        );
+
+        let suite = match item.kind {
+            CanonicalP2pkhKind::Ecdsa => {
+                if check_signature_encoding(item.sig_bytes).is_err()
+                    || check_pub_key_encoding(item.pk_bytes).is_err()
+                {
+                    continue;
+                }
+                crate::SigCacheSuite::EcdsaSecp256k1
+            }
+            CanonicalP2pkhKind::Schnorr => {
+                if item.sig_bytes.len() != 64 || item.pk_bytes.len() != 33 {
+                    continue;
+                }
+                crate::SigCacheSuite::SchnorrSecp256k1
+            }
+        };
+
+        let sig_hash =
+            calc_signature_hash_all_with_prefix(item.pk_script, item.tx, item.tx_idx, item.tx_hash);
+
+        if let Some(cache) = sig_cache
+            && cache.exists(&sig_hash, suite, item.sig_bytes, item.pk_bytes)
+        {
+            out_valid[i] = true;
+            continue;
+        }
+
+        match item.kind {
+            CanonicalP2pkhKind::Ecdsa => {
+                let Ok(pk) = dcroxide_dcrec::secp256k1::PublicKey::parse(item.pk_bytes) else {
+                    continue;
+                };
+                let Ok(sig) = dcroxide_dcrec::secp256k1::ecdsa::parse_der_signature(item.sig_bytes)
+                else {
+                    continue;
+                };
+                ecdsa_idx[ecdsa_len] = i;
+                ecdsa_hashes[ecdsa_len] = sig_hash;
+                ecdsa_parsed[ecdsa_len] = Some((sig, pk));
+                ecdsa_len += 1;
+                if ecdsa_len == BATCH_CAP {
+                    flush_ecdsa(
+                        &mut ecdsa_len,
+                        &ecdsa_idx,
+                        &ecdsa_hashes,
+                        &mut ecdsa_parsed,
+                        items,
+                        out_valid,
+                    );
+                }
+            }
+            CanonicalP2pkhKind::Schnorr => {
+                let Ok(pk) = dcroxide_dcrec::secp256k1::schnorr::parse_pub_key(item.pk_bytes)
+                else {
+                    continue;
+                };
+                let Ok(sig) = dcroxide_dcrec::secp256k1::schnorr::parse_signature(item.sig_bytes)
+                else {
+                    continue;
+                };
+                schnorr_idx[schnorr_len] = i;
+                schnorr_hashes[schnorr_len] = sig_hash;
+                schnorr_parsed[schnorr_len] = Some((sig, pk));
+                schnorr_len += 1;
+                if schnorr_len == BATCH_CAP {
+                    flush_schnorr(
+                        &mut schnorr_len,
+                        &schnorr_idx,
+                        &schnorr_hashes,
+                        &mut schnorr_parsed,
+                        items,
+                        out_valid,
+                    );
+                }
+            }
+        }
+    }
+
+    flush_ecdsa(
+        &mut ecdsa_len,
+        &ecdsa_idx,
+        &ecdsa_hashes,
+        &mut ecdsa_parsed,
+        items,
+        out_valid,
+    );
+    flush_schnorr(
+        &mut schnorr_len,
+        &schnorr_idx,
+        &schnorr_hashes,
+        &mut schnorr_parsed,
+        items,
+        out_valid,
+    );
 }
 
 /// Whether the opcode is disabled: fail on program counter even in a
@@ -809,50 +1565,6 @@ fn check_minimal_data_push(op: &OpcodeInfo, data: &[u8]) -> Result<(), ScriptErr
             ),
         ));
     }
-    Ok(())
-}
-
-/// Returns an error when the public key script is a (possibly stake-tagged)
-/// pay-to-script-hash and the redeem script within the signature script
-/// contains stake opcodes (dcrd `hasP2SHRedeemScriptStakeOpCodes`).
-fn has_p2sh_redeem_script_stake_op_codes(
-    version: u16,
-    sig_script: &[u8],
-    pk_script: &[u8],
-    is_treasury_enabled: bool,
-) -> Result<(), ScriptError> {
-    // The only stake scripts currently supported are version 0.
-    if version != 0 {
-        return Ok(());
-    }
-
-    // Nothing further to check unless the public key script is a normal or
-    // stake-tagged pay-to-script-hash script.
-    if !is_any_kind_of_script_hash(pk_script, is_treasury_enabled) {
-        return Ok(());
-    }
-
-    // Extract the redeem script from the signature script.
-    let redeem_script = final_opcode_data(version, sig_script);
-    let redeem_script = match redeem_script {
-        Some(data) if !data.is_empty() => data,
-        _ => {
-            return Err(script_error(
-                ErrorKind::NotPushOnly,
-                "p2sh signature script has no pushed data",
-            ));
-        }
-    };
-
-    // Ensure the redeem script does not contain any stake opcodes.
-    let has_stake_op_codes = contains_stake_op_codes(redeem_script, is_treasury_enabled)?;
-    if has_stake_op_codes {
-        return Err(script_error(
-            ErrorKind::P2SHStakeOpCodes,
-            "stake opcodes were found in a p2sh script",
-        ));
-    }
-
     Ok(())
 }
 

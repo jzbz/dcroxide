@@ -214,6 +214,24 @@ impl Ge {
         Some(r)
     }
 
+    /// Affine y-coordinate parity (`y_aff.is_odd()`) without computing or
+    /// normalizing affine `x`: `Some(None)` at infinity, `Some(Some(odd))`
+    /// otherwise, and `None` only past modinv64's iteration cap.
+    #[inline]
+    #[must_use]
+    pub(crate) fn affine_y_is_odd_var(a: &Gej) -> Option<Option<bool>> {
+        a.verify();
+        if a.is_infinity() {
+            return Some(None);
+        }
+        let z = a.z.inv_var()?;
+        let z2 = z.sqr();
+        let z3 = z.mul(&z2);
+        let mut y = a.y.mul(&z3);
+        y.normalize_var();
+        Some(Some(y.is_odd()))
+    }
+
     /// `ge_set_all_gej_var` (group_impl.h:236-287): the batch conversion,
     /// one field inversion for all (Montgomery's trick).  Infinity gives
     /// infinity; the outputs keep libsecp256k1's magnitude 1, not

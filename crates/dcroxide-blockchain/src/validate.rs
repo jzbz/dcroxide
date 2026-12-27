@@ -131,6 +131,16 @@ pub(crate) fn check_transaction_context_typed(
     params: &Params,
     flags: AgendaFlags,
 ) -> Result<(), RuleError> {
+    check_transaction_context_typed_inner(tx, tx_type, params, flags, false)
+}
+
+fn check_transaction_context_typed_inner(
+    tx: &MsgTx,
+    tx_type: dcroxide_stake::TxType,
+    params: &Params,
+    flags: AgendaFlags,
+    skip_reg_stake_op_check: bool,
+) -> Result<(), RuleError> {
     debug_assert_eq!(
         tx_type,
         dcroxide_stake::determine_tx_type(tx),
@@ -355,22 +365,36 @@ pub(crate) fn check_transaction_context_typed(
                 ));
             }
 
-            // Check for stake opcodes in regular transaction outputs.
-            match dcroxide_txscript::contains_stake_op_codes(&tx_out.pk_script, is_treasury_enabled)
-            {
-                Err(e) => {
-                    return Err(rule_error(RuleErrorKind::ScriptMalformed, format!("{e}")));
+            // Check for stake opcodes in regular transaction outputs unless
+            // pre-proven clean on a read-ahead worker.
+            if skip_reg_stake_op_check {
+                debug_assert_eq!(
+                    dcroxide_txscript::contains_stake_op_codes(
+                        &tx_out.pk_script,
+                        is_treasury_enabled
+                    ),
+                    Ok(false),
+                    "pre-verified clean regular output failed contains_stake_op_codes"
+                );
+            } else {
+                match dcroxide_txscript::contains_stake_op_codes(
+                    &tx_out.pk_script,
+                    is_treasury_enabled,
+                ) {
+                    Err(e) => {
+                        return Err(rule_error(RuleErrorKind::ScriptMalformed, format!("{e}")));
+                    }
+                    Ok(true) => {
+                        return Err(rule_error(
+                            RuleErrorKind::RegTxCreateStakeOut,
+                            format!(
+                                "non-stake transaction output {tx_out_idx} contains stake \
+                                 opcode"
+                            ),
+                        ));
+                    }
+                    Ok(false) => {}
                 }
-                Ok(true) => {
-                    return Err(rule_error(
-                        RuleErrorKind::RegTxCreateStakeOut,
-                        format!(
-                            "non-stake transaction output {tx_out_idx} contains stake \
-                             opcode"
-                        ),
-                    ));
-                }
-                Ok(false) => {}
             }
         }
     }
@@ -2149,7 +2173,88 @@ pub fn check_ticket_redeemers(
     exists_missed_ticket: impl Fn(&Hash) -> bool,
     is_auto_revocations_enabled: bool,
 ) -> Result<(), RuleError> {
-    // Determine which of the winning tickets have votes in the block.
+    // Zero-allocation stack fast path covering 100% of mainnet/testnet blocks
+    // (winners.len() == 5 <= 16 and expiring_next_block.len() <= 32).
+    if winners.len() <= 16 && expiring_next_block.len() <= 32 {
+        let mut voted_mask: u16 = 0;
+        for vote_ticket_hash in vote_ticket_hashes {
+            let mut found = false;
+            for (idx, w) in winners.iter().enumerate() {
+                if w == vote_ticket_hash {
+                    voted_mask |= 1u16 << idx;
+                    found = true;
+                }
+            }
+            if !found {
+                return Err(rule_error(
+                    RuleErrorKind::TicketUnavailable,
+                    format!(
+                        "block contains vote for ineligible ticket {vote_ticket_hash} \
+                         (eligible tickets: {})",
+                        go_hash_slice_string(winners)
+                    ),
+                ));
+            }
+        }
+
+        let mut revoked_missed_mask: u16 = 0;
+        let mut revoked_expiring_mask: u32 = 0;
+        for revocation_ticket_hash in revocation_ticket_hashes {
+            let mut missed_in_block = false;
+            for (idx, w) in winners.iter().enumerate() {
+                if (voted_mask & (1u16 << idx)) == 0 && w == revocation_ticket_hash {
+                    missed_in_block = true;
+                    revoked_missed_mask |= 1u16 << idx;
+                }
+            }
+            let mut expiring_in_block = false;
+            for (idx, e) in expiring_next_block.iter().enumerate() {
+                if e == revocation_ticket_hash {
+                    expiring_in_block = true;
+                    revoked_expiring_mask |= 1u32 << idx;
+                }
+            }
+            let eligible = (is_auto_revocations_enabled && (missed_in_block || expiring_in_block))
+                || exists_missed_ticket(revocation_ticket_hash);
+            if !eligible {
+                return Err(rule_error(
+                    RuleErrorKind::InvalidSSRtx,
+                    format!(
+                        "block contains revocation of ineligible ticket \
+                         {revocation_ticket_hash}"
+                    ),
+                ));
+            }
+        }
+
+        if is_auto_revocations_enabled {
+            for (idx, w) in winners.iter().enumerate() {
+                if (voted_mask & (1u16 << idx)) == 0 && (revoked_missed_mask & (1u16 << idx)) == 0 {
+                    return Err(rule_error(
+                        RuleErrorKind::NoMissedTicketRevocation,
+                        format!(
+                            "block does not contain a revocation for ticket that is \
+                             becoming missed as of this block: {w}"
+                        ),
+                    ));
+                }
+            }
+            for (idx, e) in expiring_next_block.iter().enumerate() {
+                if (revoked_expiring_mask & (1u32 << idx)) == 0 {
+                    return Err(rule_error(
+                        RuleErrorKind::NoExpiredTicketRevocation,
+                        format!(
+                            "block does not contain a revocation for ticket that is \
+                             becoming expired as of this block: {e}"
+                        ),
+                    ));
+                }
+            }
+        }
+        return Ok(());
+    }
+
+    // Fallback for synthetic inputs with >16 winners or >32 expiring tickets.
     let mut winning_hashes: alloc::collections::BTreeMap<[u8; 32], bool> =
         alloc::collections::BTreeMap::new();
     for ticket_hash in winners {
@@ -2593,7 +2698,7 @@ pub(crate) fn check_merkle_roots_with_leaves(
             let regular_root = regular_tree_root();
             let stake_root = stake_tree_root();
             let want_merkle_root =
-                dcroxide_standalone::calc_merkle_root(&[regular_root, stake_root]);
+                dcroxide_standalone::combine_merkle_roots(regular_root, stake_root);
             if header.merkle_root != want_merkle_root {
                 return Err(rule_error(
                     RuleErrorKind::BadMerkleRoot,
@@ -3139,14 +3244,111 @@ pub fn check_ticket_submission_input(ticket_utxo: &crate::UtxoEntry) -> Result<(
     Ok(())
 }
 
-/// Ensure the outputs of the provided vote or revocation adhere to the
-/// commitments in the provided ticket outputs (dcrd
-/// `checkTicketRedeemerCommitments`).  The vote subsidy MUST be zero
-/// for revocations.
+/// Zero-allocation helper computing ticket return amounts into `out` from
+/// borrowed commitment scripts, with `len == 1`, `c == 0`, `c == S`, and
+/// `u64`/`u128` fast paths and lazy `prev_header` serialization (only needed
+/// on post-DCP0009 multi-output revocations with non-zero remainder).
+#[allow(
+    clippy::arithmetic_side_effects,
+    reason = "u64/u128 fast paths guard non-negative operands and product < u64::MAX / u128::MAX; \
+              out.len() == (ticket_outs.len() - 1) / 2"
+)]
+fn calc_ticket_return_amounts_refs_into(
+    ticket_outs: &[crate::chainio::MinimalOutputRef<'_>],
+    ticket_purchase_amount: i64,
+    vote_subsidy: i64,
+    prev_header: &dcroxide_wire::BlockHeader,
+    is_vote: bool,
+    is_auto_revocations_enabled: bool,
+    out: &mut [i64],
+) {
+    let num_return_amounts = out.len();
+    let total_output_amt = ticket_purchase_amount.wrapping_add(vote_subsidy);
+
+    // Single-commitment fast path (~98% of solo/VSP tickets): when the sole
+    // commitment is positive and total_output_amt >= 0, floor(c * T / c) == T.
+    if num_return_amounts == 1 {
+        let c = extract_ticket_commit_amount(ticket_outs[1].pk_script);
+        if c > 0 && total_output_amt >= 0 {
+            out[0] = total_output_amt;
+            return;
+        }
+    }
+
+    let mut contribution_sum: i64 = 0;
+    let mut i = 1;
+    while i < ticket_outs.len() {
+        contribution_sum =
+            contribution_sum.wrapping_add(extract_ticket_commit_amount(ticket_outs[i].pk_script));
+        i += 2;
+    }
+
+    let mut big_operands: Option<(BigInt, BigInt)> = None;
+    let mut total_return_amount: i64 = 0;
+    for (idx, amount) in out.iter_mut().enumerate() {
+        let commit_amt = extract_ticket_commit_amount(ticket_outs[idx * 2 + 1].pk_script);
+        if contribution_sum > 0 && total_output_amt >= 0 && commit_amt >= 0 {
+            let c = commit_amt as u64;
+            let t = total_output_amt as u64;
+            let s = contribution_sum as u64;
+            let q = if c == 0 {
+                0u64
+            } else if c == s {
+                t
+            } else if let Some(prod) = c.checked_mul(t) {
+                prod / s
+            } else {
+                ((u128::from(c) * u128::from(t)) / u128::from(s)) as u64
+            };
+            *amount = q as i64;
+        } else {
+            let (contribution_sum_big, total_output_amt_big) =
+                big_operands.get_or_insert_with(|| {
+                    (
+                        BigInt::from(contribution_sum),
+                        BigInt::from(total_output_amt),
+                    )
+                });
+            let mut return_amt_big = BigInt::from(commit_amt);
+            return_amt_big *= &*total_output_amt_big;
+            return_amt_big <<= 32u32;
+            return_amt_big = crate::difficulty::go_big_div(&return_amt_big, contribution_sum_big);
+            return_amt_big >>= 32u32;
+            *amount = crate::difficulty::lossy_i64(&return_amt_big);
+        }
+        total_return_amount = total_return_amount.wrapping_add(*amount);
+    }
+
+    if is_vote {
+        return;
+    }
+
+    if is_auto_revocations_enabled && total_return_amount < total_output_amt {
+        let remainder = total_output_amt.wrapping_sub(total_return_amount);
+        if remainder > 0 && num_return_amounts > 0 {
+            if num_return_amounts == 1 {
+                out[0] = out[0].wrapping_add(remainder);
+            } else {
+                let prev_header_bytes = prev_header.serialize();
+                let iv = dcroxide_stake::calc_hash256_prng_iv_180(&prev_header_bytes);
+                let mut prng = dcroxide_stake::Hash256Prng::from_iv(iv);
+                let upper = num_return_amounts as u32;
+                let min_bound = dcroxide_stake::calc_uniform_min(upper);
+                for _ in 0..remainder {
+                    let return_index = prng.uniform_random_with_min(upper, min_bound) as usize;
+                    out[return_index] = out[return_index].wrapping_add(1);
+                }
+            }
+        }
+    }
+}
+
+/// Zero-copy core of [`check_ticket_redeemer_commitments`] operating on
+/// borrowed [`crate::chainio::MinimalOutputRef`] slices.
 #[allow(clippy::too_many_arguments)]
-pub fn check_ticket_redeemer_commitments(
+fn check_ticket_redeemer_commitments_refs(
     ticket_hash: &Hash,
-    ticket_outs: &[dcroxide_stake::MinimalOutput],
+    ticket_outs: &[crate::chainio::MinimalOutputRef<'_>],
     tx: &MsgTx,
     is_vote: bool,
     vote_subsidy: i64,
@@ -3154,10 +3356,6 @@ pub fn check_ticket_redeemer_commitments(
     is_treasury_enabled: bool,
     is_auto_revocations_enabled: bool,
 ) -> Result<(), RuleError> {
-    // The outputs that satisfy the commitments of the ticket start at
-    // offset 2 for votes and 0 for revocations, the payments must be
-    // tagged with the appropriate stake opcode, and the fee limits in
-    // the original ticket commitment differ for votes and revocations.
     let (start_idx, req_stake_opcode, has_fee_limit_flag, fee_limit_mask, fee_limit_shift) =
         if is_vote {
             (
@@ -3177,24 +3375,35 @@ pub fn check_ticket_redeemer_commitments(
             )
         };
     let ticket_paid_amt = ticket_outs[SUBMISSION_OUTPUT_IDX as usize].value;
+    let num_return_amounts = ticket_outs.len().saturating_sub(1) / 2;
 
-    // Serialize the previous header for the PRNG seed; unlike dcrd,
-    // serialization here cannot fail, making ErrSerializeHeader
-    // unreachable.
-    let prev_header_bytes = prev_header.serialize();
+    let mut stack_amts = [0i64; 16];
+    let mut heap_amts: Vec<i64> = Vec::new();
+    let expected_out_amts: &[i64] = if num_return_amounts <= stack_amts.len() {
+        calc_ticket_return_amounts_refs_into(
+            ticket_outs,
+            ticket_paid_amt,
+            vote_subsidy,
+            prev_header,
+            is_vote,
+            is_auto_revocations_enabled,
+            &mut stack_amts[..num_return_amounts],
+        );
+        &stack_amts[..num_return_amounts]
+    } else {
+        heap_amts.resize(num_return_amounts, 0);
+        calc_ticket_return_amounts_refs_into(
+            ticket_outs,
+            ticket_paid_amt,
+            vote_subsidy,
+            prev_header,
+            is_vote,
+            is_auto_revocations_enabled,
+            &mut heap_amts,
+        );
+        &heap_amts
+    };
 
-    // Calculate the expected output amounts.
-    let expected_out_amts = calc_ticket_return_amounts(
-        ticket_outs,
-        ticket_paid_amt,
-        vote_subsidy,
-        &prev_header_bytes,
-        is_vote,
-        is_auto_revocations_enabled,
-    );
-
-    // When the treasury agenda is active and the vote carries treasury
-    // votes, the final output is excluded from the commitment checks.
     let mut extra = 0usize;
     if is_treasury_enabled {
         let has_tv = dcroxide_stake::check_ssgen_votes(tx)
@@ -3212,9 +3421,6 @@ pub fn check_ticket_redeemer_commitments(
                   (tx_out_idx - start_idx) * 2 + 1 fits; 0 < fee_limit < expected_out_amt"
     )]
     for tx_out_idx in start_idx..tx.tx_out.len() - extra {
-        // Ensure the output is paying to the address and type
-        // specified by the original commitment in the ticket and is a
-        // version 0 script.
         let tx_out = &tx.tx_out[tx_out_idx];
         if tx_out.version != 0 {
             return Err(rule_error(
@@ -3228,7 +3434,7 @@ pub fn check_ticket_redeemer_commitments(
         }
 
         let commitment_out_idx = (tx_out_idx - start_idx) * 2 + 1;
-        let commitment_script = &ticket_outs[commitment_out_idx].pk_script;
+        let commitment_script = ticket_outs[commitment_out_idx].pk_script;
         let payment_hash = if is_ticket_commit_p2sh(commitment_script) {
             extract_stake_script_hash(&tx_out.pk_script, req_stake_opcode).ok_or_else(|| {
                 rule_error(
@@ -3269,11 +3475,6 @@ pub fn check_ticket_redeemer_commitments(
             ));
         }
 
-        // Determine the fee limit that is imposed.  If the transaction
-        // is a revocation, the version is at least 2, and the
-        // automatic ticket revocation agenda is active, then the fee
-        // MUST be zero; otherwise the encoded fee limit from the
-        // ticket commitment applies.
         let mut fee_limits_encoded: u16 = 0;
         let mut has_fee_limit = false;
         if is_vote
@@ -3284,12 +3485,8 @@ pub fn check_ticket_redeemer_commitments(
             has_fee_limit = fee_limits_encoded & has_fee_limit_flag != 0;
         }
 
-        // Ensure the amount paid adheres to the commitment while
-        // taking into account any fee limits that might be imposed.
         let expected_out_amt = expected_out_amts[tx_out_idx - start_idx];
         if !has_fee_limit {
-            // The output amount must exactly match the calculated
-            // amount when not encumbered with a fee limit.
             if tx_out.value != expected_out_amt {
                 return Err(rule_error(
                     RuleErrorKind::BadPayeeValue,
@@ -3303,9 +3500,6 @@ pub fn check_ticket_redeemer_commitments(
                 ));
             }
         } else {
-            // Since the fee limit is a log2 value and amounts are
-            // 64-bit, anything of 63 or more means the entire amount
-            // may be spent as a fee.
             let mut amt_limit_low: i64 = 0;
             let fee_limit_log2 = (fee_limits_encoded & fee_limit_mask) >> fee_limit_shift;
             if fee_limit_log2 < 63 {
@@ -3315,11 +3509,9 @@ pub fn check_ticket_redeemer_commitments(
                 }
             }
 
-            // The output must not be less than the minimum amount.
             if tx_out.value < amt_limit_low {
                 return Err(rule_error(
                     RuleErrorKind::BadPayeeValue,
-                    // dcrd's text doubles "expected".
                     format!(
                         "output {}:{tx_out_idx} pays less than the expected expected \
                          amount per ticket output commitment \
@@ -3331,7 +3523,6 @@ pub fn check_ticket_redeemer_commitments(
                 ));
             }
 
-            // The output must not be more than the expected amount.
             if tx_out.value > expected_out_amt {
                 return Err(rule_error(
                     RuleErrorKind::BadPayeeValue,
@@ -3348,6 +3539,57 @@ pub fn check_ticket_redeemer_commitments(
     }
 
     Ok(())
+}
+
+/// Ensure the outputs of the provided vote or revocation adhere to the
+/// commitments in the provided ticket outputs (dcrd
+/// `checkTicketRedeemerCommitments`).  The vote subsidy MUST be zero
+/// for revocations.
+#[allow(clippy::too_many_arguments)]
+pub fn check_ticket_redeemer_commitments(
+    ticket_hash: &Hash,
+    ticket_outs: &[dcroxide_stake::MinimalOutput],
+    tx: &MsgTx,
+    is_vote: bool,
+    vote_subsidy: i64,
+    prev_header: &dcroxide_wire::BlockHeader,
+    is_treasury_enabled: bool,
+    is_auto_revocations_enabled: bool,
+) -> Result<(), RuleError> {
+    let mut inline = [crate::chainio::MinimalOutputRef {
+        value: 0,
+        pk_script: &[],
+    }; 32];
+    let mut overflow = Vec::new();
+    let refs: &[crate::chainio::MinimalOutputRef<'_>] = if ticket_outs.len() <= inline.len() {
+        for (dst, src) in inline.iter_mut().zip(ticket_outs.iter()) {
+            *dst = crate::chainio::MinimalOutputRef {
+                value: src.value,
+                pk_script: &src.pk_script,
+            };
+        }
+        &inline[..ticket_outs.len()]
+    } else {
+        overflow.extend(
+            ticket_outs
+                .iter()
+                .map(|src| crate::chainio::MinimalOutputRef {
+                    value: src.value,
+                    pk_script: &src.pk_script,
+                }),
+        );
+        &overflow
+    };
+    check_ticket_redeemer_commitments_refs(
+        ticket_hash,
+        refs,
+        tx,
+        is_vote,
+        vote_subsidy,
+        prev_header,
+        is_treasury_enabled,
+        is_auto_revocations_enabled,
+    )
 }
 
 /// Perform a series of checks on the inputs to a vote transaction
@@ -3461,15 +3703,35 @@ pub fn check_vote_inputs<'a, SP: dcroxide_standalone::SubsidyParams>(
     // dcrd panics when the decoded minimal outputs are empty, which
     // covers both a missing blob and one decoding to no outputs.
     let ticket_hash = &ticket_in.previous_out_point.hash;
-    let ticket_outs = ticket_utxo
-        .ticket_minimal_outputs()
-        .filter(|outs| !outs.is_empty())
+    let raw_min_outs = ticket_utxo
+        .ticket_minimal_outputs_data()
         .unwrap_or_else(|| {
             panic!(
                 "missing extra stake data for ticket {ticket_hash} -- probable \
-                 database corruption"
+             database corruption"
             )
         });
+    let mut inline_outs = [crate::chainio::MinimalOutputRef {
+        value: 0,
+        pk_script: &[],
+    }; 32];
+    let mut overflow_outs = Vec::new();
+    let count = crate::chainio::deserialize_to_minimal_outputs_refs_into(
+        raw_min_outs,
+        &mut inline_outs,
+        &mut overflow_outs,
+    );
+    if count == 0 {
+        panic!(
+            "missing extra stake data for ticket {ticket_hash} -- probable \
+             database corruption"
+        );
+    }
+    let ticket_outs: &[crate::chainio::MinimalOutputRef<'_>] = if count <= inline_outs.len() {
+        &inline_outs[..count]
+    } else {
+        &overflow_outs
+    };
 
     // Ensure the number of payment outputs matches the number of
     // commitments made by the associated ticket: the vote outputs are
@@ -3485,14 +3747,6 @@ pub fn check_vote_inputs<'a, SP: dcroxide_standalone::SubsidyParams>(
             extra = 1;
         }
     }
-    // Signed, because dcrd's is (`validate.go:3186` over Go ints).  A
-    // vote carrying fewer outputs than the two mandatory ones plus the
-    // treasury vote makes this negative, and dcrd falls straight into
-    // the rejection below.  The same expression over usize underflows
-    // instead: a two-output vote whose vote-bits output doubles as a
-    // treasury-vote payload reaches here with extra == 1, which panics
-    // any overflow-checked build and only reaches dcrd's verdict in
-    // release by wrapping far enough to fail the comparison anyway.
     #[allow(
         clippy::arithmetic_side_effects,
         reason = "a Vec length as i64 is >= 0, so subtracting at most 3 cannot overflow"
@@ -3520,9 +3774,9 @@ pub fn check_vote_inputs<'a, SP: dcroxide_standalone::SubsidyParams>(
     }
 
     // Ensure the outputs adhere to the ticket commitments.
-    check_ticket_redeemer_commitments(
+    check_ticket_redeemer_commitments_refs(
         ticket_hash,
-        &ticket_outs,
+        ticket_outs,
         tx,
         true,
         vote_subsidy,
@@ -3623,22 +3877,42 @@ pub fn check_revocation_inputs<'a>(
     // dcrd panics when the decoded minimal outputs are empty, which
     // covers both a missing blob and one decoding to no outputs.
     let ticket_hash = &ticket_in.previous_out_point.hash;
-    let ticket_outs = ticket_utxo
-        .ticket_minimal_outputs()
-        .filter(|outs| !outs.is_empty())
+    let raw_min_outs = ticket_utxo
+        .ticket_minimal_outputs_data()
         .unwrap_or_else(|| {
             panic!(
                 "missing extra stake data for ticket {ticket_hash} -- probable \
-                 database corruption"
+             database corruption"
             )
         });
+    let mut inline_outs = [crate::chainio::MinimalOutputRef {
+        value: 0,
+        pk_script: &[],
+    }; 32];
+    let mut overflow_outs = Vec::new();
+    let count = crate::chainio::deserialize_to_minimal_outputs_refs_into(
+        raw_min_outs,
+        &mut inline_outs,
+        &mut overflow_outs,
+    );
+    if count == 0 {
+        panic!(
+            "missing extra stake data for ticket {ticket_hash} -- probable \
+             database corruption"
+        );
+    }
+    let ticket_outs: &[crate::chainio::MinimalOutputRef<'_>] = if count <= inline_outs.len() {
+        &inline_outs[..count]
+    } else {
+        &overflow_outs
+    };
 
     // The revocation outputs must consist of one output per ticket
     // commitment.
     let num_revocation_payments = tx.tx_out.len();
     #[allow(
         clippy::arithmetic_side_effects,
-        reason = "ticket_outs is non-empty after the filter above, and a Vec length below \
+        reason = "ticket_outs is non-empty after the check above, and a Vec length below \
                   isize::MAX doubles within usize"
     )]
     if num_revocation_payments * 2 != ticket_outs.len() - 1 {
@@ -3654,9 +3928,9 @@ pub fn check_revocation_inputs<'a>(
     }
 
     // Zero vote subsidy since revocations do not produce any subsidy.
-    check_ticket_redeemer_commitments(
+    check_ticket_redeemer_commitments_refs(
         ticket_hash,
-        &ticket_outs,
+        ticket_outs,
         tx,
         false,
         0,
@@ -3837,27 +4111,86 @@ pub fn check_transaction_inputs<'a, SP: dcroxide_standalone::SubsidyParams>(
     is_auto_revocations_enabled: bool,
     subsidy_split_variant: dcroxide_standalone::SubsidySplitVariant,
 ) -> Result<i64, RuleError> {
-    // This check MUST come before the coinbase check because a
-    // treasurybase will be identified as a coinbase as well.  dcrd 2.2
-    // lets the treasurybase flow through so its input value commitment
-    // is range checked and contributes to the input sum (its fee is
-    // zero for a valid treasurybase, as before).
-    let is_treasury_base = is_treasury_enabled && dcroxide_standalone::is_treasury_base(tx);
-    let is_treasury_add = dcroxide_stake::is_tadd(tx);
+    check_transaction_inputs_inner(
+        subsidy_cache,
+        tx,
+        None,
+        tx_height,
+        lookup_entry,
+        None,
+        check_fraud_proof,
+        params,
+        prev_header,
+        is_treasury_enabled,
+        is_auto_revocations_enabled,
+        subsidy_split_variant,
+    )
+}
+
+/// Inner implementation of [`check_transaction_inputs`] accepting an optional
+/// pre-classified `tx_type` and optional pre-resolved per-input UTXO slice so
+/// block connection avoids re-classifying every transaction and probing
+/// `UtxoView` twice per input.
+#[allow(clippy::too_many_arguments)]
+fn check_transaction_inputs_inner<'a, SP: dcroxide_standalone::SubsidyParams>(
+    subsidy_cache: &mut dcroxide_standalone::SubsidyCache<SP>,
+    tx: &MsgTx,
+    pre_tx_type: Option<dcroxide_stake::TxType>,
+    tx_height: i64,
+    lookup_entry: impl Fn(&OutPoint) -> Option<&'a crate::UtxoEntry>,
+    resolved_inputs: Option<&[Option<&'a crate::UtxoEntry>]>,
+    check_fraud_proof: bool,
+    params: &Params,
+    prev_header: &dcroxide_wire::BlockHeader,
+    is_treasury_enabled: bool,
+    is_auto_revocations_enabled: bool,
+    subsidy_split_variant: dcroxide_standalone::SubsidySplitVariant,
+) -> Result<i64, RuleError> {
+    // Fast-path classification from `pre_tx_type` when supplied by block connect.
+    let (is_treasury_base, is_treasury_add, is_ticket, is_vote, is_revocation, may_be_tspend) =
+        match pre_tx_type {
+            Some(tt) => {
+                use dcroxide_stake::TxType;
+                let has_null_in0 = tx
+                    .tx_in
+                    .first()
+                    .is_some_and(|i| i.previous_out_point.index == u32::MAX);
+                let tb = is_treasury_enabled
+                    && (tt == TxType::TreasuryBase
+                        || (has_null_in0 && dcroxide_standalone::is_treasury_base(tx)));
+                (
+                    tb,
+                    tt == TxType::TAdd,
+                    tt == TxType::SStx,
+                    tt == TxType::SSGen,
+                    tt == TxType::SSRtx,
+                    is_treasury_enabled && tt == TxType::TSpend,
+                )
+            }
+            None => (
+                is_treasury_enabled && dcroxide_standalone::is_treasury_base(tx),
+                dcroxide_stake::is_tadd(tx),
+                dcroxide_stake::is_sstx(tx),
+                dcroxide_stake::is_ssgen(tx),
+                dcroxide_stake::is_ssrtx(tx),
+                is_treasury_enabled,
+            ),
+        };
 
     // Coinbase transactions have no inputs.
-    if !is_treasury_base && dcroxide_standalone::is_coin_base_tx(tx, is_treasury_enabled) {
+    if !is_treasury_base
+        && tx
+            .tx_in
+            .first()
+            .is_some_and(|i| i.previous_out_point.index == u32::MAX)
+        && dcroxide_standalone::is_coin_base_tx(tx, is_treasury_enabled)
+    {
         return Ok(0);
     }
 
-    // Perform the additional ticket purchase, vote, and revocation
-    // input checks, tracking the vote/revocation status since some
-    // inputs are skipped or treated specially later.
-    let is_ticket = dcroxide_stake::is_sstx(tx);
     if is_ticket {
         check_ticket_purchase_inputs(tx, &lookup_entry)?;
     }
-    let is_vote = dcroxide_stake::is_ssgen(tx);
     if is_vote {
         check_vote_inputs(
             subsidy_cache,
@@ -3871,7 +4204,6 @@ pub fn check_transaction_inputs<'a, SP: dcroxide_standalone::SubsidyParams>(
             subsidy_split_variant,
         )?;
     }
-    let is_revocation = dcroxide_stake::is_ssrtx(tx);
     if is_revocation {
         check_revocation_inputs(
             tx,
@@ -3884,24 +4216,18 @@ pub fn check_transaction_inputs<'a, SP: dcroxide_standalone::SubsidyParams>(
         )?;
     }
 
-    // The required maturity for revocation and vote outputs depends on
-    // whether or not the treasury agenda is active.
     let req_stake_out_maturity = if is_treasury_enabled {
         i64::from(params.coinbase_maturity)
     } else {
         i64::from(params.sstx_change_maturity)
     };
 
-    // Perform additional checks on treasury spend transactions such as
-    // ensuring they have a valid signature from a sanctioned key.
     let mut is_treasury_spend = false;
-    if is_treasury_enabled
+    if may_be_tspend
         && let Some((signature, pub_key)) = dcroxide_stake::tspend_signature_and_pub_key(tx)
     {
         is_treasury_spend = true;
 
-        // The public key used to sign the treasury spend must be
-        // one of the sanctioned pi keys.
         if !params.pi_key_exists(&pub_key) {
             return Err(rule_error(
                 RuleErrorKind::UnknownPiKey,
@@ -3909,8 +4235,6 @@ pub fn check_transaction_inputs<'a, SP: dcroxide_standalone::SubsidyParams>(
             ));
         }
 
-        // Verify that the signature is valid and corresponds to
-        // the provided public key.
         if let Err(e) = verify_tspend_signature(tx, &signature, &pub_key) {
             return Err(rule_error(
                 RuleErrorKind::InvalidPiSignature,
@@ -3919,15 +4243,10 @@ pub fn check_transaction_inputs<'a, SP: dcroxide_standalone::SubsidyParams>(
         }
     }
 
-    // Perform additional checks on treasury spends such as verifying
-    // the input values are sane and the spend amount commitment in the
-    // first output matches the input amount (new in dcrd 2.2).
     if is_treasury_spend {
         check_treasury_spend_inputs(tx)?;
     }
 
-    // Every stake transaction type, for the same-block spend check in
-    // the input loop below (dcrd's `isStakeTx`).
     let is_stake_tx = is_ticket
         || is_vote
         || is_revocation
@@ -3935,11 +4254,6 @@ pub fn check_transaction_inputs<'a, SP: dcroxide_standalone::SubsidyParams>(
         || is_treasury_spend
         || is_treasury_base;
 
-    // General transaction testing (and a few stake exceptions).
-    //
-    // Accumulate the total input amount while ensuring the accumulator
-    // does not overflow and the total does not exceed the max allowed
-    // per transaction (dcrd 2.2's sumTotalAtomIn closure).
     let coinbase_maturity = i64::from(params.coinbase_maturity);
     let mut total_atom_in: i64 = 0;
     let sum_total_atom_in = |total: &mut i64, amount: i64| -> Result<(), RuleError> {
@@ -3964,12 +4278,6 @@ pub fn check_transaction_inputs<'a, SP: dcroxide_standalone::SubsidyParams>(
         Ok(())
     };
     for (idx, tx_in) in tx.tx_in.iter().enumerate() {
-        // The stakebase of votes, treasurybases, and treasury spends
-        // do not have normal inputs, so handle them separately.  Their
-        // input value commitments all contribute to the total input
-        // sum and have been proven to commit to correct values in a
-        // valid range previously.  Treasurybases and treasury spends
-        // only have a single input, so their index can only be 0.
         if idx == 0 && (is_vote || is_treasury_base || is_treasury_spend) {
             sum_total_atom_in(&mut total_atom_in, tx_in.value_in)?;
             continue;
@@ -3977,7 +4285,11 @@ pub fn check_transaction_inputs<'a, SP: dcroxide_standalone::SubsidyParams>(
 
         let tx_in_outpoint = &tx_in.previous_out_point;
         let tx_in_hash = &tx_in_outpoint.hash;
-        let utxo_entry = match lookup_entry(tx_in_outpoint) {
+        let looked_up = match resolved_inputs {
+            Some(slice) => slice[idx],
+            None => lookup_entry(tx_in_outpoint),
+        };
+        let utxo_entry = match looked_up {
             Some(e) if !e.is_spent() => e,
             _ => {
                 let tx_hash = tx.tx_hash();
@@ -4330,18 +4642,34 @@ pub fn count_sig_ops(
 /// chain carries ([`crate::blockhashes::HashedBlock`]), made on the
 /// thread that hashed it, for each answer the treasury agenda query can
 /// give.
+pub(crate) fn count_block_sig_ops_by_tree(
+    block: &MsgBlock,
+    tx_types: Option<&crate::blockhashes::BlockTxTypes>,
+    is_treasury_enabled: bool,
+) -> (Option<u32>, Option<u32>) {
+    let reg = sum_sig_op_counts(block.transactions.iter().enumerate().map(|(i, tx)| {
+        let is_coin_base = dcroxide_standalone::is_coin_base_tx(tx, is_treasury_enabled);
+        let is_ssgen = match tx_types {
+            Some(tt) => tt.regular()[i] == dcroxide_stake::TxType::SSGen,
+            None => dcroxide_stake::is_ssgen(tx),
+        };
+        count_sig_ops(tx, is_coin_base, is_ssgen, is_treasury_enabled).ok()
+    }));
+    let stake = sum_sig_op_counts(block.stransactions.iter().enumerate().map(|(i, tx)| {
+        let is_coin_base = dcroxide_standalone::is_coin_base_tx(tx, is_treasury_enabled);
+        let is_ssgen = match tx_types {
+            Some(tt) => tt.stake()[i] == dcroxide_stake::TxType::SSGen,
+            None => dcroxide_stake::is_ssgen(tx),
+        };
+        count_sig_ops(tx, is_coin_base, is_ssgen, is_treasury_enabled).ok()
+    }));
+    (reg, stake)
+}
+
+#[cfg(test)]
 pub(crate) fn count_block_sig_ops(block: &MsgBlock, is_treasury_enabled: bool) -> Option<u32> {
-    sum_sig_op_counts(
-        block
-            .transactions
-            .iter()
-            .chain(&block.stransactions)
-            .map(|tx| {
-                let is_coin_base = dcroxide_standalone::is_coin_base_tx(tx, is_treasury_enabled);
-                let is_ssgen = dcroxide_stake::is_ssgen(tx);
-                count_sig_ops(tx, is_coin_base, is_ssgen, is_treasury_enabled).ok()
-            }),
-    )
+    let (reg, stake) = count_block_sig_ops_by_tree(block, None, is_treasury_enabled);
+    reg?.checked_add(stake?)
 }
 
 /// The sum of the counts of a block's transactions in a `u32`, `None`
@@ -4438,15 +4766,44 @@ pub fn count_p2sh_sig_ops<'a>(
     lookup_entry: impl Fn(&OutPoint) -> Option<&'a crate::UtxoEntry>,
     is_treasury_enabled: bool,
 ) -> Result<u32, RuleError> {
+    count_p2sh_sig_ops_inner(
+        tx,
+        is_coin_base,
+        is_vote,
+        None,
+        lookup_entry,
+        None,
+        is_treasury_enabled,
+    )
+}
+
+fn count_p2sh_sig_ops_inner<'a>(
+    tx: &MsgTx,
+    is_coin_base: bool,
+    is_vote: bool,
+    pre_tx_type: Option<dcroxide_stake::TxType>,
+    lookup_entry: impl Fn(&OutPoint) -> Option<&'a crate::UtxoEntry>,
+    resolved_inputs: Option<&[Option<&'a crate::UtxoEntry>]>,
+    is_treasury_enabled: bool,
+) -> Result<u32, RuleError> {
     // Coinbase transactions have no interesting inputs.
     if is_coin_base {
         return Ok(0);
     }
     // Treasury spends and treasurybases likewise have no P2SH inputs
     // once recognized under the active treasury agenda.
-    if is_treasury_enabled
-        && (dcroxide_stake::is_tspend(tx) || dcroxide_stake::is_treasury_base(tx))
-    {
+    let skip_treasury = if is_treasury_enabled {
+        match pre_tx_type {
+            Some(tt) => matches!(
+                tt,
+                dcroxide_stake::TxType::TSpend | dcroxide_stake::TxType::TreasuryBase
+            ),
+            None => dcroxide_stake::is_tspend(tx) || dcroxide_stake::is_treasury_base(tx),
+        }
+    } else {
+        false
+    };
+    if skip_treasury {
         return Ok(0);
     }
 
@@ -4463,21 +4820,25 @@ pub fn count_p2sh_sig_ops<'a>(
     for (tx_in_index, tx_in) in tx_ins.iter().enumerate() {
         // Ensure the referenced input transaction is available.
         let tx_in_outpoint = &tx_in.previous_out_point;
-        let utxo_entry = match lookup_entry(tx_in_outpoint) {
+        #[allow(
+            clippy::arithmetic_side_effects,
+            reason = "tx_ins is tx.tx_in minus at most its first element, so tx_in_index + tx_in_start_idx < tx.tx_in.len()"
+        )]
+        let orig_idx = tx_in_index + tx_in_start_idx;
+        let looked_up = match resolved_inputs {
+            Some(slice) => slice[orig_idx],
+            None => lookup_entry(tx_in_outpoint),
+        };
+        let utxo_entry = match looked_up {
             Some(e) if !e.is_spent() => e,
             _ => {
-                #[allow(
-                    clippy::arithmetic_side_effects,
-                    reason = "tx_ins is tx.tx_in minus at most its first element, so index + \
-                              tx_in_start_idx < tx.tx_in.len()"
-                )]
                 return Err(rule_error(
                     RuleErrorKind::MissingTxOut,
                     format!(
                         "output {tx_in_outpoint} referenced from transaction {}:{} \
                          either does not exist or has already been spent",
                         tx.tx_hash(),
-                        tx_in_index + tx_in_start_idx
+                        orig_idx
                     ),
                 ));
             }
@@ -4774,6 +5135,7 @@ pub fn check_block_context(
         None,
         None,
         None,
+        None,
         prev_height,
         fast_add,
         no_pow_check,
@@ -4810,6 +5172,7 @@ pub(crate) fn check_block_context_with_hash(
     block_hash: Option<&Hash>,
     sig_ops: Option<&crate::blockhashes::BlockSigOps>,
     tx_types: Option<&crate::blockhashes::BlockTxTypes>,
+    reg_outputs_stake_op_clean: Option<(bool, bool)>,
     prev_height: Option<i64>,
     fast_add: bool,
     no_pow_check: bool,
@@ -4907,13 +5270,26 @@ pub(crate) fn check_block_context_with_hash(
 
     // Contextual per-transaction checks over the regular tree, plus
     // the second-coinbase and misplaced-stake-transaction rules.
+    let skip_reg_stake_op_check = reg_outputs_stake_op_clean.is_some_and(|(inactive, active)| {
+        if is_treasury_enabled {
+            active
+        } else {
+            inactive
+        }
+    });
     for (tx_idx, (tx, &tx_type)) in block
         .transactions
         .iter()
         .zip(tx_types.regular())
         .enumerate()
     {
-        check_transaction_context_typed(tx, tx_type, params, check_tx_flags)?;
+        check_transaction_context_typed_inner(
+            tx,
+            tx_type,
+            params,
+            check_tx_flags,
+            skip_reg_stake_op_check,
+        )?;
         if tx_idx > 0 && dcroxide_standalone::is_coin_base_tx(tx, is_treasury_enabled) {
             return Err(rule_error(
                 RuleErrorKind::MultipleCoinbases,
@@ -5182,22 +5558,68 @@ pub(crate) fn check_block_context_with_hash(
         if header.height >= stake_validation_height {
             let parent_stake_node = parent_stake_node
                 .expect("parent stake node required at or above stake validation height");
-            let mut vote_ticket_hashes: Vec<Hash> = Vec::new();
-            let mut revocation_ticket_hashes: Vec<Hash> = Vec::new();
-            for stx in &block.stransactions {
-                if dcroxide_stake::is_ssgen(stx) {
-                    vote_ticket_hashes.push(stx.tx_in[1].previous_out_point.hash);
-                    continue;
-                }
-                if dcroxide_stake::is_ssrtx(stx) {
-                    revocation_ticket_hashes.push(stx.tx_in[0].previous_out_point.hash);
+            let mut vote_stack = [Hash::ZERO; 16];
+            let mut vote_len = 0usize;
+            let mut vote_overflow: Vec<Hash> = Vec::new();
+            let mut rev_stack = [Hash::ZERO; 16];
+            let mut rev_len = 0usize;
+            let mut rev_overflow: Vec<Hash> = Vec::new();
+            #[allow(
+                clippy::arithmetic_side_effects,
+                reason = "len increments are guarded by len < 16"
+            )]
+            for (stx, &tx_type) in block.stransactions.iter().zip(tx_types.stake()) {
+                match tx_type {
+                    dcroxide_stake::TxType::SSGen => {
+                        let h = stx.tx_in[1].previous_out_point.hash;
+                        if vote_overflow.is_empty() && vote_len < vote_stack.len() {
+                            vote_stack[vote_len] = h;
+                            vote_len += 1;
+                        } else {
+                            if vote_overflow.is_empty() {
+                                vote_overflow.extend_from_slice(&vote_stack[..vote_len]);
+                            }
+                            vote_overflow.push(h);
+                        }
+                    }
+                    dcroxide_stake::TxType::SSRtx => {
+                        let h = stx.tx_in[0].previous_out_point.hash;
+                        if rev_overflow.is_empty() && rev_len < rev_stack.len() {
+                            rev_stack[rev_len] = h;
+                            rev_len += 1;
+                        } else {
+                            if rev_overflow.is_empty() {
+                                rev_overflow.extend_from_slice(&rev_stack[..rev_len]);
+                            }
+                            rev_overflow.push(h);
+                        }
+                    }
+                    _ => {}
                 }
             }
+            let vote_hashes: &[Hash] = if vote_overflow.is_empty() {
+                &vote_stack[..vote_len]
+            } else {
+                &vote_overflow
+            };
+            let rev_hashes: &[Hash] = if rev_overflow.is_empty() {
+                &rev_stack[..rev_len]
+            } else {
+                &rev_overflow
+            };
+            // Pre-DCP0009 `check_ticket_redeemers` never consults
+            // `expiring_next_block`, so skip walking the live treap altogether
+            // on the first ~653k mainnet blocks.
+            let expiring = if is_auto_revocations_enabled {
+                parent_stake_node.expiring_next_block()
+            } else {
+                Vec::new()
+            };
             check_ticket_redeemers(
-                &vote_ticket_hashes,
-                &revocation_ticket_hashes,
+                vote_hashes,
+                rev_hashes,
                 parent_stake_node.winners(),
-                &parent_stake_node.expiring_next_block(),
+                &expiring,
                 |h| parent_stake_node.exists_missed_ticket(h),
                 is_auto_revocations_enabled,
             )?;
@@ -5321,6 +5743,7 @@ pub fn check_transactions_and_connect<SP: dcroxide_standalone::SubsidyParams>(
         txs,
         tx_hashes,
         &tx_types,
+        None,
         view,
         stxos,
         None,
@@ -5354,6 +5777,7 @@ pub(crate) fn check_transactions_and_connect_typed<SP: dcroxide_standalone::Subs
     txs: &[MsgTx],
     tx_hashes: &[Hash],
     tx_types: &[dcroxide_stake::TxType],
+    pre_non_p2sh_sig_ops: Option<u32>,
     view: &mut crate::utxoview::UtxoView,
     mut stxos: Option<&mut Vec<crate::chainio::SpentTxOut>>,
     mut journal_starts: Option<&mut crate::journalscripts::JournalStarts>,
@@ -5370,52 +5794,168 @@ pub(crate) fn check_transactions_and_connect_typed<SP: dcroxide_standalone::Subs
     // (dcrd 2.2 folded getStakeTreeFees into this return).
     debug_assert_eq!(txs.len(), tx_hashes.len(), "one hash per transaction");
     assert_eq!(txs.len(), tx_types.len(), "one type per transaction");
+    let mut use_pre_sig_ops =
+        pre_non_p2sh_sig_ops.filter(|&pre| i64::from(pre) <= MAX_SIG_OPS_PER_BLOCK);
+    #[cfg(debug_assertions)]
+    if let Some(pre) = use_pre_sig_ops {
+        let mut ref_sum: u32 = 0;
+        for (i, (tx, &tt)) in txs.iter().zip(tx_types).enumerate() {
+            let is_cb = i == 0 && !stake_tree;
+            let is_v = stake_tree && tt == dcroxide_stake::TxType::SSGen;
+            let n = count_sig_ops(tx, is_cb, is_v, is_treasury_enabled)
+                .expect("pre_non_p2sh_sig_ops must match valid count_sig_ops");
+            ref_sum = ref_sum.checked_add(n).expect("no overflow");
+        }
+        debug_assert_eq!(
+            pre, ref_sum,
+            "precomputed per-tree non-P2SH sigop sum disagreed with fresh count_sig_ops"
+        );
+    }
+
     let mut total_fees: i64 = input_fees; // Stake tx tree carry forward
-    let mut cumulative_sig_ops: u32 = 0;
+    let mut cumulative_sig_ops: u32 = use_pre_sig_ops.unwrap_or(0);
+    let mut p2sh_seen: Vec<(usize, u32)> = Vec::new();
     for (idx, ((tx, tx_hash), &tx_type)) in txs.iter().zip(tx_hashes).zip(tx_types).enumerate() {
         // Since the first (and only the first) transaction has already
         // been verified to be a coinbase transaction, use (idx == 0)
         // && !stake_tree as an optimization rather than a full
         // coinbase check again.
         let is_coin_base = idx == 0 && !stake_tree;
-        let is_vote = stake_tree && dcroxide_stake::is_ssgen(tx);
+        let is_vote = stake_tree && tx_type == dcroxide_stake::TxType::SSGen;
+
+        // Resolve tx inputs from `UtxoView` ONCE per transaction when `tx.tx_in.len() <= 64`,
+        // sharing the resolved `&UtxoEntry` references between `count_p2sh_sig_ops` and
+        // `check_transaction_inputs_inner`.
+        const RESOLVE_CAP: usize = 64;
+        let mut resolved_buf: [Option<&crate::UtxoEntry>; RESOLVE_CAP] = [None; RESOLVE_CAP];
+        let resolved_slice: Option<&[Option<&crate::UtxoEntry>]> =
+            if !is_coin_base && tx.tx_in.len() <= RESOLVE_CAP {
+                for (i, tx_in) in tx.tx_in.iter().enumerate() {
+                    if i == 0 && tx_in.previous_out_point.index == u32::MAX {
+                        continue;
+                    }
+                    resolved_buf[i] = view.lookup_entry(&tx_in.previous_out_point);
+                }
+                Some(&resolved_buf[..tx.tx_in.len()])
+            } else {
+                None
+            };
 
         // The number of signature operations must not overflow the
         // accumulator and be less than the maximum allowed per block.
-        let num_sig_ops = count_total_sig_ops(
-            tx,
-            is_coin_base,
-            is_vote,
-            |op| view.lookup_entry(op),
-            is_treasury_enabled,
-        )?;
-        let ok;
-        (cumulative_sig_ops, ok) = cumulative_sig_ops.add_unsigned(num_sig_ops);
-        if !ok {
-            return Err(rule_error(
-                RuleErrorKind::TooManySigOps,
-                format!(
-                    "tx {} causes block signature operation count to overflow",
-                    tx.tx_hash()
-                ),
-            ));
-        }
-        if i64::from(cumulative_sig_ops) > MAX_SIG_OPS_PER_BLOCK {
-            return Err(rule_error(
-                RuleErrorKind::TooManySigOps,
-                format!(
-                    "block contains too many signature operations - got \
-                     {cumulative_sig_ops}, max {MAX_SIG_OPS_PER_BLOCK}"
-                ),
-            ));
+        if use_pre_sig_ops.is_some() {
+            let p2sh_ops = count_p2sh_sig_ops_inner(
+                tx,
+                is_coin_base,
+                is_vote,
+                Some(tx_type),
+                |op| view.lookup_entry(op),
+                resolved_slice,
+                is_treasury_enabled,
+            )?;
+            if p2sh_ops > 0 {
+                p2sh_seen.push((idx, p2sh_ops));
+            }
+            let (next_total, ok) = cumulative_sig_ops.add_unsigned(p2sh_ops);
+            if !ok || i64::from(next_total) > MAX_SIG_OPS_PER_BLOCK {
+                // Rare over-limit block: replay exact per-tx totals up to `idx`
+                // using the pre-connect P2SH counts we already recorded (never
+                // re-querying `view` for already-connected transactions), then
+                // disable the precomputed shortcut for any remaining txs.
+                let mut exact: u32 = 0;
+                let mut p2sh_cursor = 0usize;
+                for (j, (ptx, &ptt)) in txs[..=idx].iter().zip(&tx_types[..=idx]).enumerate() {
+                    let j_cb = j == 0 && !stake_tree;
+                    let j_vote = stake_tree && ptt == dcroxide_stake::TxType::SSGen;
+                    let num_non_p2sh = count_sig_ops(ptx, j_cb, j_vote, is_treasury_enabled)?;
+                    let num_p2sh = if p2sh_seen.get(p2sh_cursor).is_some_and(|&(k, _)| k == j) {
+                        let c = p2sh_seen[p2sh_cursor].1;
+                        p2sh_cursor = p2sh_cursor.wrapping_add(1);
+                        c
+                    } else {
+                        0
+                    };
+                    let (num_sig_ops, tx_ok) = num_non_p2sh.add_unsigned(num_p2sh);
+                    if !tx_ok {
+                        return Err(rule_error(
+                            RuleErrorKind::TooManySigOps,
+                            format!("tx {} total signature operations overflow", ptx.tx_hash()),
+                        ));
+                    }
+                    let (sum, sum_ok) = exact.add_unsigned(num_sig_ops);
+                    if !sum_ok {
+                        return Err(rule_error(
+                            RuleErrorKind::TooManySigOps,
+                            format!(
+                                "tx {} causes block signature operation count to overflow",
+                                ptx.tx_hash()
+                            ),
+                        ));
+                    }
+                    exact = sum;
+                    if i64::from(exact) > MAX_SIG_OPS_PER_BLOCK {
+                        return Err(rule_error(
+                            RuleErrorKind::TooManySigOps,
+                            format!(
+                                "block contains too many signature operations - got \
+                                 {exact}, max {MAX_SIG_OPS_PER_BLOCK}"
+                            ),
+                        ));
+                    }
+                }
+                cumulative_sig_ops = exact;
+                use_pre_sig_ops = None;
+            } else {
+                cumulative_sig_ops = next_total;
+            }
+        } else {
+            let num_non_p2sh = count_sig_ops(tx, is_coin_base, is_vote, is_treasury_enabled)?;
+            let num_p2sh = count_p2sh_sig_ops_inner(
+                tx,
+                is_coin_base,
+                is_vote,
+                Some(tx_type),
+                |op| view.lookup_entry(op),
+                resolved_slice,
+                is_treasury_enabled,
+            )?;
+            let (num_sig_ops, tx_ok) = num_non_p2sh.add_unsigned(num_p2sh);
+            if !tx_ok {
+                return Err(rule_error(
+                    RuleErrorKind::TooManySigOps,
+                    format!("tx {} total signature operations overflow", tx.tx_hash()),
+                ));
+            }
+            let ok;
+            (cumulative_sig_ops, ok) = cumulative_sig_ops.add_unsigned(num_sig_ops);
+            if !ok {
+                return Err(rule_error(
+                    RuleErrorKind::TooManySigOps,
+                    format!(
+                        "tx {} causes block signature operation count to overflow",
+                        tx.tx_hash()
+                    ),
+                ));
+            }
+            if i64::from(cumulative_sig_ops) > MAX_SIG_OPS_PER_BLOCK {
+                return Err(rule_error(
+                    RuleErrorKind::TooManySigOps,
+                    format!(
+                        "block contains too many signature operations - got \
+                         {cumulative_sig_ops}, max {MAX_SIG_OPS_PER_BLOCK}"
+                    ),
+                ));
+            }
         }
 
         const CHECK_FRAUD_PROOF: bool = true;
-        let tx_fee = check_transaction_inputs(
+        let tx_fee = check_transaction_inputs_inner(
             subsidy_cache,
             tx,
+            Some(tx_type),
             node_height,
             |op| view.lookup_entry(op),
+            resolved_slice,
             CHECK_FRAUD_PROOF,
             params,
             prev_header,
@@ -6512,6 +7052,7 @@ pub fn check_block_scripts(
         block,
         None,
         view,
+        None,
         tx_tree_regular,
         script_flags,
         ScriptRunner::Scoped(sig_cache),
@@ -6538,6 +7079,7 @@ pub fn check_block_scripts(
 /// very block and these very hashes; a tree that goes to the script pool
 /// has each of its items checked against them by address, in every
 /// build.
+#[cfg(test)]
 pub(crate) fn check_block_scripts_with_hashes(
     block: &MsgBlock,
     tx_hashes: &crate::blockhashes::BlockTxHashes,
@@ -6552,6 +7094,34 @@ pub(crate) fn check_block_scripts_with_hashes(
         block,
         Some(tx_hashes),
         view,
+        None,
+        tx_tree_regular,
+        script_flags,
+        runner,
+        is_auto_revocations_enabled,
+    )
+}
+
+#[allow(clippy::too_many_arguments)]
+fn check_block_scripts_with_journal(
+    block: &MsgBlock,
+    tx_hashes: &crate::blockhashes::BlockTxHashes,
+    view: &crate::utxoview::UtxoView,
+    journal: Option<(
+        &[crate::chainio::SpentTxOut],
+        &crate::journalscripts::JournalStarts,
+    )>,
+    tx_tree_regular: bool,
+    script_flags: dcroxide_txscript::ScriptFlags,
+    runner: ScriptRunner<'_>,
+    is_auto_revocations_enabled: bool,
+) -> Result<(), RuleError> {
+    tx_hashes.assert_for(block);
+    check_block_scripts_inner(
+        block,
+        Some(tx_hashes),
+        view,
+        journal,
         tx_tree_regular,
         script_flags,
         runner,
@@ -6618,6 +7188,7 @@ fn block_script_items<'a>(
         block,
         tx_hashes,
         view,
+        None,
         tx_tree_regular,
         is_auto_revocations_enabled,
         #[cfg(any(test, feature = "std"))]
@@ -6627,10 +7198,15 @@ fn block_script_items<'a>(
     )
 }
 
+#[allow(clippy::too_many_arguments)]
 fn block_script_items_with_preverified<'a>(
     block: &'a MsgBlock,
     tx_hashes: Option<&'a crate::blockhashes::BlockTxHashes>,
     view: &'a crate::utxoview::UtxoView,
+    journal: Option<(
+        &'a [crate::chainio::SpentTxOut],
+        &crate::journalscripts::JournalStarts,
+    )>,
     tx_tree_regular: bool,
     is_auto_revocations_enabled: bool,
     #[cfg(any(test, feature = "std"))] script_flags: dcroxide_txscript::ScriptFlags,
@@ -6682,24 +7258,38 @@ fn block_script_items_with_preverified<'a>(
             if tx_in.previous_out_point.index == u32::MAX {
                 continue;
             }
-            let Some(entry) = view.lookup_entry(&tx_in.previous_out_point) else {
-                return Err(rule_error(
-                    RuleErrorKind::MissingTxOut,
-                    format!(
-                        "unable to find unspent output {} referenced from transaction \
-                         {}:{tx_in_idx}",
-                        tx_in.previous_out_point,
-                        tx.tx_hash()
-                    ),
-                ));
+            let (pk_script, script_version): (&'a [u8], u16) = if let Some((stxos, starts)) =
+                journal
+                && let Some(stxo) = starts.stxo_for_input(stxos, tx, tx_idx, tx_in_idx)
+            {
+                debug_assert_eq!(
+                    view.lookup_entry(&tx_in.previous_out_point)
+                        .map(|e| (e.pk_script(), e.script_version())),
+                    Some((stxo.pk_script.as_slice(), stxo.script_version)),
+                    "spend journal script disagreed with UtxoView during script collection"
+                );
+                (stxo.pk_script.as_slice(), stxo.script_version)
+            } else {
+                let Some(entry) = view.lookup_entry(&tx_in.previous_out_point) else {
+                    return Err(rule_error(
+                        RuleErrorKind::MissingTxOut,
+                        format!(
+                            "unable to find unspent output {} referenced from transaction \
+                             {}:{tx_in_idx}",
+                            tx_in.previous_out_point,
+                            tx.tx_hash()
+                        ),
+                    ));
+                };
+                (entry.pk_script(), entry.script_version())
             };
             let item = ValidateItem {
                 tx,
                 tx_hash,
                 tx_idx,
                 tx_in_idx,
-                pk_script: entry.pk_script(),
-                script_version: entry.script_version(),
+                pk_script,
+                script_version,
             };
             #[cfg(any(test, feature = "std"))]
             if let Some(cursor) = preverified.as_mut()
@@ -6724,10 +7314,15 @@ fn block_script_items_with_preverified<'a>(
 /// The body of [`check_block_scripts`] and
 /// [`check_block_scripts_with_hashes`]: collect the tree's items and
 /// run them where `runner` says.
+#[allow(clippy::too_many_arguments)]
 fn check_block_scripts_inner(
     block: &MsgBlock,
     tx_hashes: Option<&crate::blockhashes::BlockTxHashes>,
     view: &crate::utxoview::UtxoView,
+    journal: Option<(
+        &[crate::chainio::SpentTxOut],
+        &crate::journalscripts::JournalStarts,
+    )>,
     tx_tree_regular: bool,
     script_flags: dcroxide_txscript::ScriptFlags,
     runner: ScriptRunner<'_>,
@@ -6739,13 +7334,14 @@ fn check_block_scripts_inner(
             block: shared_block,
             tx_hashes: shared_hashes,
             ..
-        } if script_flags == crate::preverify::FLAGS
-            && core::ptr::eq(Arc::as_ptr(shared_block), block)
+        } if core::ptr::eq(Arc::as_ptr(shared_block), block)
             && tx_hashes.is_some_and(|h| core::ptr::eq(Arc::as_ptr(shared_hashes), h)) =>
         {
             shared_hashes
                 .preverified()
-                .filter(|pv| pv.matches_alloc(shared_block, shared_hashes))
+                .filter(|pv| {
+                    pv.matches_alloc(shared_block, shared_hashes) && pv.matches_flags(script_flags)
+                })
                 .map(|pv| pv.cursor(tx_tree_regular))
         }
         _ => None,
@@ -6754,6 +7350,7 @@ fn check_block_scripts_inner(
         block,
         tx_hashes,
         view,
+        journal,
         tx_tree_regular,
         is_auto_revocations_enabled,
         #[cfg(any(test, feature = "std"))]
@@ -6856,6 +7453,71 @@ impl dcroxide_gcs::blockcf2::PrevScripter for ViewScripts<'_> {
 /// (`crate::journalscripts`).  Under debug assertions the filter is built
 /// from the view again and compared.  Without a journal it is built from
 /// the view.
+pub(crate) fn connected_block_filter_with_speculative(
+    block: &MsgBlock,
+    stake_types: &[dcroxide_stake::TxType],
+    view: &crate::utxoview::UtxoView,
+    journal: Option<(
+        &[crate::chainio::SpentTxOut],
+        &crate::journalscripts::BlockJournalStarts,
+    )>,
+    speculative: Option<&crate::blockhashes::SpeculativeFilter>,
+) -> Result<(dcroxide_gcs::FilterV2, Hash), dcroxide_gcs::blockcf2::RegularError> {
+    if let Some(spec) = speculative {
+        let view_scripts = ViewScripts(view);
+        let matched = match journal {
+            Some((journal, starts)) => {
+                let scripts = crate::journalscripts::JournalScripts::new(
+                    block,
+                    journal,
+                    &starts.stake,
+                    &starts.regular,
+                    &view_scripts,
+                );
+                spec.verify(block, &scripts)
+            }
+            None => {
+                struct ViewInputScripts<'a>(&'a crate::utxoview::UtxoView);
+                impl dcroxide_gcs::blockcf2::InputScripts for ViewInputScripts<'_> {
+                    fn input_script(
+                        &self,
+                        _: i8,
+                        _: usize,
+                        _: usize,
+                        prev_out: &OutPoint,
+                    ) -> Option<(u16, &[u8])> {
+                        let e = self.0.lookup_entry(prev_out)?;
+                        Some((e.script_version(), e.pk_script()))
+                    }
+                }
+                spec.verify(block, &ViewInputScripts(view))
+            }
+        };
+        if matched {
+            let filter = spec.filter().clone();
+            let filter_hash = spec.filter_hash();
+            #[cfg(debug_assertions)]
+            {
+                let ref_filter = connected_block_filter(block, stake_types, view, journal)
+                    .expect("verified speculative filter must match connected_block_filter");
+                debug_assert_eq!(
+                    filter, ref_filter,
+                    "speculative filter disagreed with fresh build"
+                );
+                debug_assert_eq!(
+                    filter_hash,
+                    ref_filter.hash(),
+                    "speculative filter hash disagreed with fresh build"
+                );
+            }
+            return Ok((filter, filter_hash));
+        }
+    }
+    let filter = connected_block_filter(block, stake_types, view, journal)?;
+    let filter_hash = filter.hash();
+    Ok((filter, filter_hash))
+}
+
 pub(crate) fn connected_block_filter(
     block: &MsgBlock,
     stake_types: &[dcroxide_stake::TxType],
@@ -6948,6 +7610,8 @@ pub fn check_connect_block<SP: dcroxide_standalone::SubsidyParams>(
         block,
         &tx_hashes,
         &tx_types,
+        None,
+        None,
         parent,
         parent_stxos,
         view,
@@ -6958,6 +7622,7 @@ pub fn check_connect_block<SP: dcroxide_standalone::SubsidyParams>(
         full_tspend_checks,
         params,
     )
+    .map(|(filter, _)| filter)
 }
 
 /// [`check_connect_block`] given the hashes of the block's transactions
@@ -6981,6 +7646,8 @@ pub(crate) fn check_connect_block_with_hashes<SP: dcroxide_standalone::SubsidyPa
     block: &MsgBlock,
     tx_hashes: &crate::blockhashes::BlockTxHashes,
     tx_types: &crate::blockhashes::BlockTxTypes,
+    sig_ops: Option<&crate::blockhashes::BlockSigOps>,
+    speculative_filter: Option<&crate::blockhashes::SpeculativeFilter>,
     parent: &MsgBlock,
     parent_stxos: impl FnOnce(bool) -> Result<Vec<crate::chainio::SpentTxOut>, RuleError>,
     view: &mut crate::utxoview::UtxoView,
@@ -6990,7 +7657,7 @@ pub(crate) fn check_connect_block_with_hashes<SP: dcroxide_standalone::SubsidyPa
     script_runner: ScriptRunner<'_>,
     full_tspend_checks: FullTspendChecks<'_>,
     params: &Params,
-) -> Result<dcroxide_gcs::FilterV2, RuleError> {
+) -> Result<(dcroxide_gcs::FilterV2, Hash), RuleError> {
     #[allow(
         clippy::arithmetic_side_effects,
         reason = "node_height is a u32 header height widened to i64, so - 1 cannot overflow"
@@ -7104,6 +7771,8 @@ pub(crate) fn check_connect_block_with_hashes<SP: dcroxide_standalone::SubsidyPa
     // carried forward into the regular tree (dcrd 2.2 folded
     // getStakeTreeFees into this return).
     let prev_header = &parent.header;
+    let stake_pre_sig_ops = sig_ops.and_then(|s| s.for_tree(true, is_treasury_enabled));
+    let reg_pre_sig_ops = sig_ops.and_then(|s| s.for_tree(false, is_treasury_enabled));
     let stake_tree_fees = check_transactions_and_connect_typed(
         subsidy_cache,
         0,
@@ -7114,6 +7783,7 @@ pub(crate) fn check_connect_block_with_hashes<SP: dcroxide_standalone::SubsidyPa
         &block.stransactions,
         stake_tx_hashes,
         tx_types.stake(),
+        stake_pre_sig_ops,
         view,
         stxos.as_deref_mut(),
         Some(&mut journal_starts.stake),
@@ -7141,12 +7811,28 @@ pub(crate) fn check_connect_block_with_hashes<SP: dcroxide_standalone::SubsidyPa
             &crate::sequencelock::AsVersionView(view_chain),
             prev_height,
         );
-        for stx in &block.stransactions {
-            let lock = crate::sequencelock::calc_sequence_lock(
+        let stake_journal = stxos.as_deref().map(Vec::as_slice);
+        for (tx_idx, stx) in block.stransactions.iter().enumerate() {
+            let lock = crate::sequencelock::calc_sequence_lock_indexed(
                 view_chain,
                 node_height,
                 stx,
-                |op| Some(view.lookup_entry(op)?.block_height()),
+                Some(tx_types.stake()[tx_idx]),
+                is_treasury_enabled,
+                |tx_in_idx, op| {
+                    if let Some(j) = stake_journal
+                        && let Some(stxo) = journal_starts
+                            .stake
+                            .stxo_for_input(j, stx, tx_idx, tx_in_idx)
+                    {
+                        debug_assert_eq!(
+                            view.lookup_entry(op).map(|e| e.block_height()),
+                            Some(i64::from(stxo.block_height))
+                        );
+                        return Some(i64::from(stxo.block_height));
+                    }
+                    Some(view.lookup_entry(op)?.block_height())
+                },
                 true,
                 params,
             )?;
@@ -7161,10 +7847,13 @@ pub(crate) fn check_connect_block_with_hashes<SP: dcroxide_standalone::SubsidyPa
     }
 
     if run_scripts {
-        check_block_scripts_with_hashes(
+        check_block_scripts_with_journal(
             block,
             tx_hashes,
             view,
+            stxos
+                .as_deref()
+                .map(|j| (j.as_slice(), &journal_starts.stake)),
             false,
             script_flags,
             script_runner,
@@ -7186,6 +7875,7 @@ pub(crate) fn check_connect_block_with_hashes<SP: dcroxide_standalone::SubsidyPa
         &block.transactions,
         regular_tx_hashes,
         tx_types.regular(),
+        reg_pre_sig_ops,
         view,
         stxos.as_deref_mut(),
         Some(&mut journal_starts.regular),
@@ -7197,15 +7887,28 @@ pub(crate) fn check_connect_block_with_hashes<SP: dcroxide_standalone::SubsidyPa
     )?;
 
     if ln_features_active {
-        // Every input is spent in the view by now; the lookup still
-        // reports its height, as dcrd's `utxo == nil` check does (see
-        // `calc_sequence_lock`).
-        for tx in &block.transactions[1..] {
-            let lock = crate::sequencelock::calc_sequence_lock(
+        let reg_journal = stxos.as_deref().map(Vec::as_slice);
+        for (tx_idx, tx) in block.transactions.iter().enumerate().skip(1) {
+            let lock = crate::sequencelock::calc_sequence_lock_indexed(
                 view_chain,
                 node_height,
                 tx,
-                |op| Some(view.lookup_entry(op)?.block_height()),
+                Some(tx_types.regular()[tx_idx]),
+                is_treasury_enabled,
+                |tx_in_idx, op| {
+                    if let Some(j) = reg_journal
+                        && let Some(stxo) = journal_starts
+                            .regular
+                            .stxo_for_input(j, tx, tx_idx, tx_in_idx)
+                    {
+                        debug_assert_eq!(
+                            view.lookup_entry(op).map(|e| e.block_height()),
+                            Some(i64::from(stxo.block_height))
+                        );
+                        return Some(i64::from(stxo.block_height));
+                    }
+                    Some(view.lookup_entry(op)?.block_height())
+                },
                 true,
                 params,
             )?;
@@ -7218,27 +7921,16 @@ pub(crate) fn check_connect_block_with_hashes<SP: dcroxide_standalone::SubsidyPa
         }
     }
 
-    // Build the version 2 committed filter and validate the header
-    // commitment to it once the agenda is active.  The filter needs
-    // the post-connect view (some referenced scripts are outputs of
-    // earlier transactions in this block), so it is built here once
-    // and returned for the caller to store rather than rebuilt there
-    // (dcrd sets it into the caller's `hdrCommitments`).
-    // dcrd returns `ruleError(ErrMissingTxOut, err.Error())`
-    // (`validate.go:4580-4583`): for a missing script that is
-    // blockcf2's `PrevScriptError` text, which prints the tree too.  With
-    // a journal the previous scripts are read from it where it can place
-    // them (`connected_block_filter`).
-    let filter = connected_block_filter(
+    let (filter, filter_hash) = connected_block_filter_with_speculative(
         block,
         tx_types.stake(),
         view,
         stxos
             .as_deref()
             .map(|journal| (journal.as_slice(), &journal_starts)),
+        speculative_filter,
     )
     .map_err(|e| rule_error(RuleErrorKind::MissingTxOut, format!("{e}")))?;
-    let filter_hash = filter.hash();
 
     let hdr_commitments_active =
         crate::agendas::is_header_commitments_agenda_active(view_chain, Some(prev_height), params)?;
@@ -7257,10 +7949,13 @@ pub(crate) fn check_connect_block_with_hashes<SP: dcroxide_standalone::SubsidyPa
     }
 
     if run_scripts {
-        check_block_scripts_with_hashes(
+        check_block_scripts_with_journal(
             block,
             tx_hashes,
             view,
+            stxos
+                .as_deref()
+                .map(|j| (j.as_slice(), &journal_starts.regular)),
             true,
             script_flags,
             script_runner,
@@ -7274,7 +7969,7 @@ pub(crate) fn check_connect_block_with_hashes<SP: dcroxide_standalone::SubsidyPa
     }
 
     view.set_best_hash(node_hash);
-    Ok(filter)
+    Ok((filter, filter_hash))
 }
 
 /// Validate the scripts for all of a transaction's inputs against the
@@ -9274,7 +9969,7 @@ mod tests {
         }
 
         // One transaction of `n` signed inputs in each tree.
-        for n in [3usize, 4, 5, 15, 16, 17] {
+        for n in [3usize, 4, 7, 8, 9, 15, 16, 17] {
             let mut view = UtxoView::new();
             let locks: Vec<(Lock, u8)> = (0..n as u8)
                 .map(|i| (Lock::PubKeyHash(0x40 + i, None), 0x01))

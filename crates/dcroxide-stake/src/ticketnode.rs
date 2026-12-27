@@ -297,16 +297,16 @@ pub struct InPlaceRefusal {
     pub parent: Node,
 }
 
-/// The winning ticket keys for the given indexes (dcrd lottery.go
-/// `fetchWinners`).
-pub fn fetch_winners(idxs: &[usize], t: &Immutable) -> Result<Vec<Key>, RuleError> {
+/// Zero-allocation version of [`fetch_winners`], writing the winning keys
+/// directly into `out` via interleaved lockstep treap lookup.
+pub fn fetch_winners_into(idxs: &[usize], t: &Immutable, out: &mut [Key]) -> Result<(), RuleError> {
+    assert_eq!(idxs.len(), out.len());
     if t.is_empty() {
         return Err(stake_rule_error(
             ErrorKind::MemoryCorruption,
             "missing or empty treap",
         ));
     }
-    let mut winners = Vec::with_capacity(idxs.len());
     for &idx in idxs {
         if idx >= t.len() {
             return Err(stake_rule_error(
@@ -314,9 +314,16 @@ pub fn fetch_winners(idxs: &[usize], t: &Immutable) -> Result<Vec<Key>, RuleErro
                 format!("idx {idx} out of bounds"),
             ));
         }
-        let (k, _) = t.get_by_index(idx);
-        winners.push(k);
     }
+    t.get_keys_by_indices(idxs, out);
+    Ok(())
+}
+
+/// The winning ticket keys for the given indexes (dcrd lottery.go
+/// `fetchWinners`).
+pub fn fetch_winners(idxs: &[usize], t: &Immutable) -> Result<Vec<Key>, RuleError> {
+    let mut winners = alloc::vec![[0u8; 32]; idxs.len()];
+    fetch_winners_into(idxs, t, &mut winners)?;
     Ok(winners)
 }
 
@@ -768,13 +775,24 @@ impl Node {
         // Iterate the spent and missed tickets and expire live tickets
         // once the stake enable height is reached.
         if self.height >= self.params.stake_enable_height as u32 {
-            // Each voted ticket must be a winner from the parent.
+            // Each voted ticket must be a winner from the parent; record a
+            // bitmask for <= 16 winners so the loop below skips a second
+            // linear scan of `tickets_voted`.
+            let use_mask = parent_winners.len() <= 16;
+            let mut voted_mask: u16 = 0;
             for voted in tickets_voted {
-                if !hash_in_slice(voted, parent_winners) {
-                    return Err(stake_rule_error(
-                        ErrorKind::UnknownTicketSpent,
-                        format!("unknown ticket {voted} spent in block"),
-                    ));
+                match parent_winners.iter().position(|w| w == voted) {
+                    Some(pos) => {
+                        if use_mask {
+                            voted_mask |= 1u16 << pos;
+                        }
+                    }
+                    None => {
+                        return Err(stake_rule_error(
+                            ErrorKind::UnknownTicketSpent,
+                            format!("unknown ticket {voted} spent in block"),
+                        ));
+                    }
                 }
             }
 
@@ -788,13 +806,18 @@ impl Node {
             let moved = parent_winners.len() + revoked_tickets.len() + new_tickets.len();
             self.database_undo_update.reserve_exact(moved);
 
-            for ticket in parent_winners {
+            for (pos, ticket) in parent_winners.iter().enumerate() {
                 let k = ticket.0;
                 // A winner leaves the live set whether it voted or
                 // not, so the lookup and the removal are one step.
                 let before = take_ticket(&mut self.live_tickets, &k)?;
                 let mut v = before;
-                let kind = if hash_in_slice(ticket, tickets_voted) {
+                let was_voted = if use_mask {
+                    (voted_mask & (1u16 << pos)) != 0
+                } else {
+                    hash_in_slice(ticket, tickets_voted)
+                };
+                let kind = if was_voted {
                     v.spent = true;
                     v.missed = false;
                     Move::Spent
@@ -810,7 +833,8 @@ impl Node {
                 self.database_undo_update.push(undo_entry(*ticket, v));
             }
 
-            // Expire live tickets at the expiry boundary.
+            // Expire live tickets at the expiry boundary (O(1) root-height
+            // skip + stack buffer for <= 32 expiring tickets).
             let mut to_expire_height: u32 = 0;
             #[allow(
                 clippy::arithmetic_side_effects,
@@ -819,22 +843,38 @@ impl Node {
             if self.height > self.params.ticket_expiry_blocks {
                 to_expire_height = self.height - self.params.ticket_expiry_blocks;
             }
-            let mut expiring: Vec<(Key, Value)> = Vec::new();
-            self.live_tickets
-                .for_each_by_height(to_expire_height.wrapping_add(1), |k, v| {
-                    expiring.push((*k, *v));
+            let expire_lt = to_expire_height.wrapping_add(1);
+            if self
+                .live_tickets
+                .min_height()
+                .is_some_and(|mh| mh < expire_lt)
+            {
+                let mut stack_exp = [([0u8; 32], Value::new(0)); 32];
+                let mut stack_len = 0usize;
+                let mut overflow_exp: Vec<(Key, Value)> = Vec::new();
+                self.live_tickets.for_each_by_height(expire_lt, |k, v| {
+                    if stack_len < stack_exp.len() {
+                        stack_exp[stack_len] = (*k, *v);
+                        #[allow(clippy::arithmetic_side_effects, reason = "stack_len < 32")]
+                        {
+                            stack_len += 1;
+                        }
+                    } else {
+                        overflow_exp.push((*k, *v));
+                    }
                     true
                 });
-            for (k, before) in expiring {
-                let mut v = before;
-                v.missed = true;
-                v.expired = true;
-                delete_ticket(&mut self.live_tickets, &k)?;
-                if let Err(refusal) = put_ticket(&mut self.missed_tickets, k, v) {
-                    return Err(put_back(&mut self.live_tickets, k, before, refusal));
+                for (k, before) in stack_exp[..stack_len].iter().copied().chain(overflow_exp) {
+                    let mut v = before;
+                    v.missed = true;
+                    v.expired = true;
+                    delete_ticket(&mut self.live_tickets, &k)?;
+                    if let Err(refusal) = put_ticket(&mut self.missed_tickets, k, v) {
+                        return Err(put_back(&mut self.live_tickets, k, before, refusal));
+                    }
+                    record(&mut moves, Move::Missed, k, before);
+                    self.database_undo_update.push(undo_entry(Hash(k), v));
                 }
-                record(&mut moves, Move::Missed, k, before);
-                self.database_undo_update.push(undo_entry(Hash(k), v));
             }
 
             // Process the revocations.
@@ -864,29 +904,57 @@ impl Node {
         // validation is one block away.
         if self.height >= self.params.stake_validation_begin_height.wrapping_sub(1) as u32 {
             let mut prng = Hash256Prng::from_iv(lottery_iv);
-            let idxs = find_ticket_idxs(
-                self.live_tickets.len(),
-                self.params.votes_per_block,
-                &mut prng,
-            )?;
-            #[allow(
-                clippy::arithmetic_side_effects,
-                reason = "votes_per_block is a u16, so at most (65535 + 1) * 32"
-            )]
-            let mut state_buffer =
-                Vec::with_capacity((self.params.votes_per_block as usize + 1) * 32);
-            let next_winner_keys = fetch_winners(&idxs, &self.live_tickets)?;
-            // The winners are as many as the keys.
-            self.next_winners.reserve_exact(next_winner_keys.len());
-            for key in next_winner_keys {
-                let ticket_hash = Hash(key);
-                self.next_winners.push(ticket_hash);
-                state_buffer.extend_from_slice(&ticket_hash.0);
+            let n = usize::from(self.params.votes_per_block);
+            if n <= 16 {
+                let mut idxs = [0usize; 16];
+                crate::lottery::find_ticket_idxs_into(
+                    self.live_tickets.len(),
+                    &mut prng,
+                    &mut idxs[..n],
+                )?;
+                let mut keys = [[0u8; 32]; 16];
+                fetch_winners_into(&idxs[..n], &self.live_tickets, &mut keys[..n])?;
+                let mut state_buffer = [0u8; 17 * 32];
+                self.next_winners.reserve_exact(n);
+                #[allow(clippy::arithmetic_side_effects, reason = "i < n <= 16")]
+                for (i, &key) in keys[..n].iter().enumerate() {
+                    self.next_winners.push(Hash(key));
+                    state_buffer[i * 32..(i + 1) * 32].copy_from_slice(&key);
+                }
+                let last_hash = prng.state_hash();
+                #[allow(
+                    clippy::arithmetic_side_effects,
+                    reason = "n <= 16, so (n + 1) * 32 <= 544"
+                )]
+                {
+                    state_buffer[n * 32..(n + 1) * 32].copy_from_slice(&last_hash.0);
+                    self.final_state
+                        .copy_from_slice(&hash_b(&state_buffer[..(n + 1) * 32])[0..6]);
+                }
+            } else {
+                let idxs = find_ticket_idxs(
+                    self.live_tickets.len(),
+                    self.params.votes_per_block,
+                    &mut prng,
+                )?;
+                #[allow(
+                    clippy::arithmetic_side_effects,
+                    reason = "votes_per_block is a u16, so at most (65535 + 1) * 32"
+                )]
+                let mut state_buffer =
+                    Vec::with_capacity((self.params.votes_per_block as usize + 1) * 32);
+                let next_winner_keys = fetch_winners(&idxs, &self.live_tickets)?;
+                self.next_winners.reserve_exact(next_winner_keys.len());
+                for key in next_winner_keys {
+                    let ticket_hash = Hash(key);
+                    self.next_winners.push(ticket_hash);
+                    state_buffer.extend_from_slice(&ticket_hash.0);
+                }
+                let last_hash = prng.state_hash();
+                state_buffer.extend_from_slice(&last_hash.0);
+                self.final_state
+                    .copy_from_slice(&hash_b(&state_buffer)[0..6]);
             }
-            let last_hash = prng.state_hash();
-            state_buffer.extend_from_slice(&last_hash.0);
-            self.final_state
-                .copy_from_slice(&hash_b(&state_buffer)[0..6]);
         }
         Ok(())
     }

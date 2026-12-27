@@ -109,6 +109,231 @@ fn siphash(k0: u64, k1: u64, data: &[u8]) -> u64 {
     hasher.finish()
 }
 
+/// Read the final partial SipHash-2-4 block (tail bytes + `(len & 0xff) << 56`).
+#[inline(always)]
+#[allow(
+    clippy::arithmetic_side_effects,
+    reason = "rem = data.len() & 7 is in 0..=7, so tail indexing is in bounds"
+)]
+fn siphash_tail_word(data: &[u8]) -> u64 {
+    let len = data.len();
+    let full = len & !7;
+    let rem = len & 7;
+    let tail = &data[full..];
+    let mut b = ((len as u64) & 0xff) << 56;
+    if rem >= 4 {
+        b |= u64::from(u32::from_le_bytes([tail[0], tail[1], tail[2], tail[3]]));
+        if rem >= 6 {
+            b |= u64::from(u16::from_le_bytes([tail[4], tail[5]])) << 32;
+            if rem == 7 {
+                b |= u64::from(tail[6]) << 48;
+            }
+        } else if rem == 5 {
+            b |= u64::from(tail[4]) << 32;
+        }
+    } else {
+        if rem >= 2 {
+            b |= u64::from(u16::from_le_bytes([tail[0], tail[1]]));
+            if rem == 3 {
+                b |= u64::from(tail[2]) << 16;
+            }
+        } else if rem == 1 {
+            b |= u64::from(tail[0]);
+        }
+    }
+    b
+}
+
+#[inline(always)]
+fn add4_u64(a: [u64; 4], b: [u64; 4]) -> [u64; 4] {
+    [
+        a[0].wrapping_add(b[0]),
+        a[1].wrapping_add(b[1]),
+        a[2].wrapping_add(b[2]),
+        a[3].wrapping_add(b[3]),
+    ]
+}
+
+#[inline(always)]
+fn xor4_u64(a: [u64; 4], b: [u64; 4]) -> [u64; 4] {
+    [a[0] ^ b[0], a[1] ^ b[1], a[2] ^ b[2], a[3] ^ b[3]]
+}
+
+#[inline(always)]
+fn rotl4_u64<const N: u32>(a: [u64; 4]) -> [u64; 4] {
+    [
+        a[0].rotate_left(N),
+        a[1].rotate_left(N),
+        a[2].rotate_left(N),
+        a[3].rotate_left(N),
+    ]
+}
+
+macro_rules! sipround4 {
+    ($v0:ident, $v1:ident, $v2:ident, $v3:ident) => {
+        $v0 = add4_u64($v0, $v1);
+        $v1 = rotl4_u64::<13>($v1);
+        $v1 = xor4_u64($v1, $v0);
+        $v0 = rotl4_u64::<32>($v0);
+        $v2 = add4_u64($v2, $v3);
+        $v3 = rotl4_u64::<16>($v3);
+        $v3 = xor4_u64($v3, $v2);
+        $v0 = add4_u64($v0, $v3);
+        $v3 = rotl4_u64::<21>($v3);
+        $v3 = xor4_u64($v3, $v0);
+        $v2 = add4_u64($v2, $v1);
+        $v1 = rotl4_u64::<17>($v1);
+        $v1 = xor4_u64($v1, $v2);
+        $v2 = rotl4_u64::<32>($v2);
+    };
+}
+
+/// 4-lane safe-Rust auto-vectorized SipHash-2-4 over four slices sharing the
+/// same 128-bit key (`k0`, `k1`). Uses an unmasked equal-word fast path when
+/// all four slices have the same 8-byte word count (the common case for 25-byte
+/// P2PKH and 23-byte P2SH scripts).
+#[allow(
+    clippy::arithmetic_side_effects,
+    reason = "word indices are bounded by len / 8 < data.len() / 8"
+)]
+pub(crate) fn siphash_x4(k0: u64, k1: u64, inputs: [&[u8]; 4]) -> [u64; 4] {
+    let mut v0 = [k0 ^ 0x736f_6d65_7073_6575; 4];
+    let mut v1 = [k1 ^ 0x646f_7261_6e64_6f6d; 4];
+    let mut v2 = [k0 ^ 0x6c79_6765_6e65_7261; 4];
+    let mut v3 = [k1 ^ 0x7465_6462_7974_6573; 4];
+
+    let w0 = inputs[0].len() >> 3;
+    let w1 = inputs[1].len() >> 3;
+    let w2 = inputs[2].len() >> 3;
+    let w3 = inputs[3].len() >> 3;
+
+    if w0 == w1 && w0 == w2 && w0 == w3 {
+        for w in 0..w0 {
+            let off = w * 8;
+            let m = [
+                u64::from_le_bytes(inputs[0][off..off + 8].try_into().expect("8 bytes")),
+                u64::from_le_bytes(inputs[1][off..off + 8].try_into().expect("8 bytes")),
+                u64::from_le_bytes(inputs[2][off..off + 8].try_into().expect("8 bytes")),
+                u64::from_le_bytes(inputs[3][off..off + 8].try_into().expect("8 bytes")),
+            ];
+            v3 = xor4_u64(v3, m);
+            sipround4!(v0, v1, v2, v3);
+            sipround4!(v0, v1, v2, v3);
+            v0 = xor4_u64(v0, m);
+        }
+        let b = [
+            siphash_tail_word(inputs[0]),
+            siphash_tail_word(inputs[1]),
+            siphash_tail_word(inputs[2]),
+            siphash_tail_word(inputs[3]),
+        ];
+        v3 = xor4_u64(v3, b);
+        sipround4!(v0, v1, v2, v3);
+        sipround4!(v0, v1, v2, v3);
+        v0 = xor4_u64(v0, b);
+    } else {
+        let words = [w0, w1, w2, w3];
+        let max_w = w0.max(w1).max(w2).max(w3);
+        let tails = [
+            siphash_tail_word(inputs[0]),
+            siphash_tail_word(inputs[1]),
+            siphash_tail_word(inputs[2]),
+            siphash_tail_word(inputs[3]),
+        ];
+        let total_steps = max_w + 1;
+        for step in 0..total_steps {
+            let mut m = [0u64; 4];
+            let mut active = [0u64; 4];
+            for lane in 0..4 {
+                let lw = words[lane];
+                if step < lw {
+                    let off = step * 8;
+                    m[lane] =
+                        u64::from_le_bytes(inputs[lane][off..off + 8].try_into().expect("8 bytes"));
+                    active[lane] = u64::MAX;
+                } else if step == lw {
+                    m[lane] = tails[lane];
+                    active[lane] = u64::MAX;
+                }
+            }
+            let (s0, s1, s2, s3) = (v0, v1, v2, v3);
+            v3 = xor4_u64(v3, m);
+            sipround4!(v0, v1, v2, v3);
+            sipround4!(v0, v1, v2, v3);
+            v0 = xor4_u64(v0, m);
+            for lane in 0..4 {
+                let mask = active[lane];
+                v0[lane] = (v0[lane] & mask) | (s0[lane] & !mask);
+                v1[lane] = (v1[lane] & mask) | (s1[lane] & !mask);
+                v2[lane] = (v2[lane] & mask) | (s2[lane] & !mask);
+                v3[lane] = (v3[lane] & mask) | (s3[lane] & !mask);
+            }
+        }
+    }
+
+    v2 = xor4_u64(v2, [0xff; 4]);
+    sipround4!(v0, v1, v2, v3);
+    sipround4!(v0, v1, v2, v3);
+    sipround4!(v0, v1, v2, v3);
+    sipround4!(v0, v1, v2, v3);
+    xor4_u64(xor4_u64(v0, v1), xor4_u64(v2, v3))
+}
+
+/// Hybrid 8-bit MSD radix sort for uniformly distributed `u64` SipHash-2-4
+/// values: splits into 256 buckets on the top byte (`>> 56`), then finishes
+/// each small bucket with `sort_unstable`.
+#[allow(
+    clippy::arithmetic_side_effects,
+    reason = "bucket counts sum to values.len() <= isize::MAX, and byte indices are in 0..256"
+)]
+fn sort_u64_hashes(values: &mut [u64]) {
+    let n = values.len();
+    if n < 128 {
+        values.sort_unstable();
+        return;
+    }
+
+    let mut counts = [0usize; 256];
+    for &v in values.iter() {
+        counts[(v >> 56) as usize] += 1;
+    }
+    let mut offsets = [0usize; 256];
+    let mut sum = 0usize;
+    for b in 0..256 {
+        offsets[b] = sum;
+        sum += counts[b];
+    }
+
+    let mut write_pos = offsets;
+    if n <= 2048 {
+        let mut scratch = [0u64; 2048];
+        for &v in values.iter() {
+            let b = (v >> 56) as usize;
+            let dst = write_pos[b];
+            scratch[dst] = v;
+            write_pos[b] = dst + 1;
+        }
+        values.copy_from_slice(&scratch[..n]);
+    } else {
+        let mut scratch = alloc::vec![0u64; n];
+        for &v in values.iter() {
+            let b = (v >> 56) as usize;
+            let dst = write_pos[b];
+            scratch[dst] = v;
+            write_pos[b] = dst + 1;
+        }
+        values.copy_from_slice(&scratch);
+    }
+
+    for b in 0..256 {
+        let c = counts[b];
+        if c > 1 {
+            let start = offsets[b];
+            values[start..start + c].sort_unstable();
+        }
+    }
+}
+
 /// The version 1 reduction: plain modulo (dcrd `modReduceV1`).
 #[allow(
     clippy::arithmetic_side_effects,
@@ -147,22 +372,48 @@ fn reduce(version: u16, x: u64, n: u64) -> u64 {
 /// dcrd's, with no set and no second sort on the per-block filter
 /// build.  Version 1 keeps every entry and its modulo reduction is not
 /// monotone, so it reduces and then sorts as dcrd does.
-fn sorted_values(version: u16, m: u64, k0: u64, k1: u64, data: &[&[u8]]) -> (u64, Vec<u64>) {
+/// Hash and deduplicate non-empty version 2 entries into sorted raw
+/// SipHash-2-4 digests (ready for fused `fast_reduce` + Golomb-Rice coding).
+fn sorted_v2_raw_hashes(k0: u64, k1: u64, data: &[&[u8]]) -> Vec<u64> {
     let mut values: Vec<u64> = Vec::with_capacity(data.len());
-    if version == 1 {
-        for d in data {
-            values.push(siphash(k0, k1, d));
+    let mut batch: [&[u8]; 4] = [&[]; 4];
+    let mut b_len = 0usize;
+    for &d in data {
+        if d.is_empty() {
+            continue;
         }
-    } else {
-        for d in data {
-            if d.is_empty() {
-                continue;
-            }
-            values.push(siphash(k0, k1, d));
+        batch[b_len] = d;
+        #[allow(clippy::arithmetic_side_effects, reason = "b_len < 4")]
+        {
+            b_len += 1;
         }
-        values.sort_unstable();
-        values.dedup();
+        if b_len == 4 {
+            values.extend_from_slice(&siphash_x4(k0, k1, batch));
+            b_len = 0;
+        }
     }
+    for &d in &batch[..b_len] {
+        values.push(siphash(k0, k1, d));
+    }
+    sort_u64_hashes(&mut values);
+    values.dedup();
+    values
+}
+
+fn sorted_values(version: u16, m: u64, k0: u64, k1: u64, data: &[&[u8]]) -> (u64, Vec<u64>) {
+    let mut values: Vec<u64> = if version == 1 {
+        let mut v = Vec::with_capacity(data.len());
+        let (chunks, rem) = data.as_chunks::<4>();
+        for chunk in chunks {
+            v.extend_from_slice(&siphash_x4(k0, k1, *chunk));
+        }
+        for d in rem {
+            v.push(siphash(k0, k1, d));
+        }
+        v
+    } else {
+        sorted_v2_raw_hashes(k0, k1, data)
+    };
 
     // The modulus wraps on overflow exactly like Go's uint64 multiply.
     let modulus_nm = (values.len() as u64).wrapping_mul(m);
@@ -170,7 +421,7 @@ fn sorted_values(version: u16, m: u64, k0: u64, k1: u64, data: &[&[u8]]) -> (u64
         *v = reduce(version, *v, modulus_nm);
     }
     if version == 1 {
-        values.sort_unstable();
+        sort_u64_hashes(&mut values);
     }
     (modulus_nm, values)
 }
@@ -219,8 +470,69 @@ impl Filter {
         let k0 = u64::from_le_bytes(key[0..8].try_into().expect("8 bytes"));
         let k1 = u64::from_le_bytes(key[8..16].try_into().expect("8 bytes"));
 
-        let (modulus_nm, values) = sorted_values(version, m, k0, k1, data);
-        Ok(Filter::from_sorted_values(version, b, modulus_nm, &values))
+        if version == 2 {
+            let raw = sorted_v2_raw_hashes(k0, k1, data);
+            let modulus_nm = (raw.len() as u64).wrapping_mul(m);
+            Ok(Filter::from_sorted_v2_raw_hashes(b, modulus_nm, &raw))
+        } else {
+            let (modulus_nm, values) = sorted_values(version, m, k0, k1, data);
+            Ok(Filter::from_sorted_values(version, b, modulus_nm, &values))
+        }
+    }
+
+    /// Encode already-sorted, deduplicated raw SipHash-2-4 values for a
+    /// version 2 filter, fusing monotonic `fast_reduce` into the single
+    /// Golomb-Rice encoding pass.
+    fn from_sorted_v2_raw_hashes(b: u8, modulus_nm: u64, raw_hashes: &[u64]) -> Filter {
+        let num_entries = raw_hashes.len() as u64;
+        #[allow(
+            clippy::arithmetic_side_effects,
+            reason = "b <= 32 is asserted by every caller, so 1 << b >= 1"
+        )]
+        let mod_b_mask = (1u64 << b) - 1;
+        let mut f = Filter {
+            version: 2,
+            n: num_entries as u32,
+            b,
+            modulus_nm,
+            filter_n_data: Vec::new(),
+            data_offset: 0,
+        };
+        if raw_hashes.is_empty() {
+            return f;
+        }
+        #[allow(
+            clippy::arithmetic_side_effects,
+            reason = "num_entries <= i32::MAX (checked by every caller) and b <= 32, so the sum is below 2^37"
+        )]
+        let size_hint = (num_entries * u64::from(b) + num_entries + ((3 * num_entries) >> 1)) >> 3;
+        let n_size = var_int_serialize_size(u64::from(f.n));
+        #[allow(
+            clippy::arithmetic_side_effects,
+            reason = "n_size <= 9 and size_hint < 2^34, a capacity hint"
+        )]
+        let mut ndata = Vec::with_capacity(n_size + size_hint as usize);
+        write_var_int(&mut ndata, u64::from(f.n));
+
+        let mut w = BitWriter::after(ndata);
+        let mut prev: u64 = 0;
+        let b_u32 = u32::from(f.b);
+        for &raw in raw_hashes {
+            let v = fast_reduce(raw, modulus_nm);
+            #[allow(
+                clippy::arithmetic_side_effects,
+                reason = "raw_hashes is sorted ascending and fast_reduce is monotone non-decreasing, so v >= prev"
+            )]
+            let delta = v - prev;
+            prev = v;
+            let remainder = delta & mod_b_mask;
+            let quotient = delta >> f.b;
+            w.write_golomb_rice(quotient, remainder, b_u32);
+        }
+
+        f.filter_n_data = w.finish();
+        f.data_offset = n_size;
+        f
     }
 
     /// Encode already-sorted, reduced filter values into a serialized
@@ -276,22 +588,18 @@ impl Filter {
         // (dcrd writes its one bits and the zero after them a bit at a
         // time), then the B remainder bits.
         let mut w = BitWriter::after(ndata);
-        for (i, v) in values.iter().enumerate() {
-            #[allow(clippy::arithmetic_side_effects, reason = "i > 0 in the else arm")]
-            let prev = if i == 0 { 0 } else { values[i - 1] };
+        let mut prev: u64 = 0;
+        let b_u32 = u32::from(f.b);
+        for &v in values {
             #[allow(
                 clippy::arithmetic_side_effects,
                 reason = "values is sorted ascending, so v >= prev"
             )]
             let delta = v - prev;
+            prev = v;
             let remainder = delta & mod_b_mask;
-            #[allow(
-                clippy::arithmetic_side_effects,
-                reason = "remainder = delta & mod_b_mask <= delta"
-            )]
-            let quotient = (delta - remainder) >> f.b;
-            w.write_unary(quotient);
-            w.write_n_bits(remainder, u32::from(f.b));
+            let quotient = delta >> f.b;
+            w.write_golomb_rice(quotient, remainder, b_u32);
         }
 
         f.filter_n_data = w.finish();
@@ -358,16 +666,32 @@ impl Filter {
         let k0 = u64::from_le_bytes(key[0..8].try_into().expect("8 bytes"));
         let k1 = u64::from_le_bytes(key[8..16].try_into().expect("8 bytes"));
         let mut values: Vec<u64> = Vec::with_capacity(data.len());
-        for d in data {
+        let mut batch: [&[u8]; 4] = [&[]; 4];
+        let mut b_len = 0usize;
+        for &d in data {
             if d.is_empty() {
                 continue;
             }
+            batch[b_len] = d;
+            #[allow(clippy::arithmetic_side_effects, reason = "b_len < 4")]
+            {
+                b_len += 1;
+            }
+            if b_len == 4 {
+                let hashes = siphash_x4(k0, k1, batch);
+                for h in hashes {
+                    values.push(reduce(self.version, h, self.modulus_nm));
+                }
+                b_len = 0;
+            }
+        }
+        for &d in &batch[..b_len] {
             values.push(reduce(self.version, siphash(k0, k1, d), self.modulus_nm));
         }
         if values.is_empty() {
             return false;
         }
-        values.sort_unstable();
+        sort_u64_hashes(&mut values);
 
         // Zip down the filter values and the sorted search values.
         let mut r = BitReader::new(self.filter_data());
@@ -539,14 +863,11 @@ impl FilterV2 {
                 ),
             ));
         }
-        raw_hashes.sort_unstable();
+        sort_u64_hashes(&mut raw_hashes);
         raw_hashes.dedup();
         let modulus_nm = (raw_hashes.len() as u64).wrapping_mul(m);
-        for v in raw_hashes.iter_mut() {
-            *v = reduce(2, *v, modulus_nm);
-        }
         Ok(FilterV2 {
-            filter: Filter::from_sorted_values(2, b, modulus_nm, &raw_hashes),
+            filter: Filter::from_sorted_v2_raw_hashes(b, modulus_nm, &raw_hashes),
         })
     }
 
@@ -808,6 +1129,52 @@ mod tests {
                 bit_at_a_time_filter(version, b, m, key, &refs),
                 "round {round}: version {version}, B {b}, M {m}, {n} entries"
             );
+        }
+    }
+
+    #[test]
+    fn siphash_x4_and_radix_sort_match_reference() {
+        let k0 = 0x0706_0504_0302_0100u64;
+        let k1 = 0x0f0e_0d0c_0b0a_0908u64;
+        let bufs: Vec<Vec<u8>> = (0usize..=80)
+            .map(|len| {
+                (0usize..len)
+                    .map(|i| (i.wrapping_mul(13).wrapping_add(len * 7)) as u8)
+                    .collect()
+            })
+            .collect();
+        // Equal-length fast path
+        for (len, buf) in bufs.iter().enumerate() {
+            let s = buf.as_slice();
+            let got = siphash_x4(k0, k1, [s, s, s, s]);
+            let want = siphash(k0, k1, s);
+            assert_eq!(got, [want; 4], "equal len {len}");
+        }
+        // Mixed-length path across all mod-8 residues
+        for base in 0..77 {
+            let inputs = [
+                bufs[base].as_slice(),
+                bufs[base + 1].as_slice(),
+                bufs[(base * 3) % 81].as_slice(),
+                bufs[(base * 7 + 5) % 81].as_slice(),
+            ];
+            let got = siphash_x4(k0, k1, inputs);
+            for i in 0..4 {
+                assert_eq!(
+                    got[i],
+                    siphash(k0, k1, inputs[i]),
+                    "mixed base={base} lane={i}"
+                );
+            }
+        }
+        // Hybrid radix sort across small, stack-scratch, and heap-scratch sizes
+        let mut rng = SplitMix64::from_entropy("gcs_radix_sort");
+        for n in [0usize, 1, 127, 128, 512, 2048, 2049, 4096] {
+            let mut a: Vec<u64> = (0..n).map(|_| rng.next_u64()).collect();
+            let mut b = a.clone();
+            sort_u64_hashes(&mut a);
+            b.sort_unstable();
+            assert_eq!(a, b, "sort n={n}");
         }
     }
 }

@@ -444,6 +444,53 @@ impl Fe {
         Some(r)
     }
 
+    /// Montgomery batch inversion over `xs`, writing `1 / xs[i]` (or `0` for
+    /// `0`) into `out[i]` using a single [`Self::inv_var`]. Returns `None`
+    /// only if the single inversion declines past its cap.
+    ///
+    /// # Panics
+    ///
+    /// If `xs.len() != out.len()`.
+    #[allow(
+        clippy::arithmetic_side_effects,
+        reason = "i walks backwards while i > 0 and stays within xs.len()"
+    )]
+    #[must_use]
+    pub fn batch_inv_var(xs: &[Self], out: &mut [Self]) -> Option<()> {
+        assert_eq!(xs.len(), out.len());
+        let len = xs.len();
+        let mut last = usize::MAX;
+        for i in 0..len {
+            xs[i].verify();
+            if xs[i].normalizes_to_zero_var() {
+                out[i] = Self::ZERO;
+            } else {
+                out[i] = if last == usize::MAX {
+                    xs[i]
+                } else {
+                    out[last].mul(&xs[i])
+                };
+                last = i;
+            }
+        }
+        if last == usize::MAX {
+            return Some(());
+        }
+        let mut inv = out[last].inv_var()?;
+        let mut i = last;
+        while i > 0 {
+            i -= 1;
+            if !xs[i].normalizes_to_zero_var() {
+                let prev = out[i];
+                out[last] = prev.mul(&inv);
+                inv = inv.mul(&xs[last]);
+                last = i;
+            }
+        }
+        out[last] = inv;
+        Some(())
+    }
+
     /// `fe_equal` (field_impl.h:25-35): magnitude(self) <= 1,
     /// magnitude(b) <= 30.
     #[inline]

@@ -1333,7 +1333,7 @@ fn shutdown_with_blocks_queued_ends_the_connection_without_handling_them() {
     // The read-ahead's bound (`READ_AHEAD_MAX_ITEMS`, private to the
     // crate), so that the blocks behind the held one fill the queue and
     // the reader waits for room when the shutdown comes.
-    const DEPTH: u32 = 16;
+    const DEPTH: u32 = 64;
     let handled = Arc::new(Mutex::new(Vec::new()));
     let seen = Arc::clone(&handled);
     let (entered_tx, entered) = mpsc::channel();

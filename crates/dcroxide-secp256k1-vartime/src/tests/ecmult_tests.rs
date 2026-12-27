@@ -1042,3 +1042,77 @@ fn ecmult_digest_is_pinned() {
 
 /// The digest's value, recorded from the first run.
 const ECMULT_DIGEST: u64 = 0x77d7_af8c_ac8c_a190;
+
+#[test]
+fn batch_inv_ecmult_batch_and_affine_y_is_odd_match_scalar_paths() {
+    let mut r = SplitMix64(0xba7c_4100);
+    let mut walk = Walk::new(&mut r);
+
+    // Scalar::batch_inv_var (including zeros at start, middle, and end).
+    let mut xs = [Scalar::ZERO; 16];
+    let mut invs = [Scalar::ZERO; 16];
+    for (i, x) in xs.iter_mut().enumerate() {
+        *x = if i == 0 || i == 7 || i == 15 {
+            Scalar::ZERO
+        } else {
+            rand_scalar(&mut r)
+        };
+    }
+    Scalar::batch_inv_var(&xs, &mut invs).expect("batch scalar inv");
+    for i in 0..16 {
+        let want = xs[i].try_inverse_var().expect("inv");
+        assert_eq!(invs[i], want, "scalar batch inv {i}");
+    }
+
+    // Fe::batch_inv_var (including zeros).
+    let mut fxs = [Fe::ZERO; 12];
+    let mut finvs = [Fe::ZERO; 12];
+    for (i, f) in fxs.iter_mut().enumerate() {
+        *f = if i == 0 || i == 5 || i == 11 {
+            Fe::ZERO
+        } else {
+            let p = ge_from_k(&walk.next(&mut r));
+            p.x
+        };
+    }
+    Fe::batch_inv_var(&fxs, &mut finvs).expect("batch fe inv");
+    for i in 0..12 {
+        let want = fxs[i].inv_var().expect("fe inv");
+        assert!(finvs[i].equal(&want), "fe batch inv {i}");
+    }
+
+    // ecmult_batch_var & Point::affine_y_is_odd_var across batch sizes 0..=32.
+    for count in [0usize, 1, 2, 4, 8, 16, 32] {
+        let mut pts = Vec::with_capacity(count);
+        let mut scs = Vec::with_capacity(count);
+        let ng = rand_scalar(&mut r);
+        let mut expected = ProjectivePoint::GENERATOR * to_k(&ng);
+        for k in 0..count {
+            let kp = walk.next(&mut r);
+            let s = if k == 3 {
+                Scalar::ZERO
+            } else {
+                rand_scalar(&mut r)
+            };
+            expected += ProjectivePoint::from(kp) * to_k(&s);
+            let (bx, by) = {
+                let g = ge_from_k(&kp);
+                (g.x.get_b32(), g.y.get_b32())
+            };
+            pts.push(crate::Affine::from_be_coordinates(&bx, &by).expect("affine"));
+            scs.push(s);
+        }
+        let got = crate::ecmult_batch_var(&pts, &scs, &ng).expect("batch ecmult");
+        let got_aff = got.to_affine_var().expect("to_affine");
+        let got_odd = got.affine_y_is_odd_var().expect("affine_y_is_odd");
+        let want_bytes = kp_bytes(&expected);
+        match (got_aff, want_bytes) {
+            (None, None) => assert_eq!(got_odd, None),
+            (Some(a), Some((wx, wy))) => {
+                assert_eq!(a.to_be_bytes(), (wx, wy), "batch count={count}");
+                assert_eq!(got_odd, Some(a.y_is_odd()), "y_is_odd count={count}");
+            }
+            _ => panic!("infinity mismatch at count={count}"),
+        }
+    }
+}

@@ -338,6 +338,23 @@ pub struct WireTransport<S> {
     /// read: one that failed, one that gave another message, and every
     /// read the input thread makes itself.
     block_frame: Option<BlockFrame>,
+    /// Lazy 256 KiB user-space read buffer coalescing header and small
+    /// payload `recv(2)` syscalls during IBD.
+    rx: ReadBuf,
+}
+
+/// Capacity of [`WireTransport`]'s lazy user-space read buffer.
+const READ_BUF_CAPACITY: usize = 256 * 1024;
+
+/// Reads at or above this size bypass an empty read buffer to avoid copying
+/// large block payloads twice.
+const READ_BUF_BYPASS_THRESHOLD: usize = 64 * 1024;
+
+#[derive(Default)]
+struct ReadBuf {
+    buf: Vec<u8>,
+    pos: usize,
+    len: usize,
 }
 
 /// A `block` message as it came off the wire, kept by the read that
@@ -428,6 +445,7 @@ impl<S> WireTransport<S> {
             write_timeout_armed: false,
             decode_nanos: 0,
             block_frame: None,
+            rx: ReadBuf::default(),
         }
     }
 
@@ -691,6 +709,135 @@ fn read_exact_by_deadline<S: Read + SocketTimeout>(
     Ok(())
 }
 
+/// Buffered counterpart of [`read_exact_by_deadline`]: drains any previously
+/// coalesced bytes from `rx`, bypasses `rx` for large empty-buffer reads, and
+/// otherwise refills `rx` up to [`READ_BUF_CAPACITY`] bytes per syscall while
+/// preserving exact per-message byte accounting, cancellation, and deadline
+/// semantics.
+fn read_exact_buffered<S: Read + SocketTimeout>(
+    stream: &mut S,
+    rx: &mut ReadBuf,
+    buf: &mut [u8],
+    deadline: ReadDeadline<'_>,
+    cancel: Option<&Cancel>,
+    got: &mut usize,
+    armed: &mut Option<Duration>,
+) -> std::io::Result<()> {
+    if buf.is_empty() {
+        return Ok(());
+    }
+    let cancelled = || {
+        std::io::Error::new(
+            std::io::ErrorKind::ConnectionAborted,
+            "the connection was torn down locally",
+        )
+    };
+    let unexpected_eof = || {
+        std::io::Error::new(
+            std::io::ErrorKind::UnexpectedEof,
+            "failed to fill whole buffer",
+        )
+    };
+    if cancel.is_some_and(Cancel::is_cancelled) {
+        return Err(cancelled());
+    }
+
+    let mut filled = 0usize;
+    if rx.pos < rx.len {
+        let avail = rx.len.saturating_sub(rx.pos);
+        let take = avail.min(buf.len());
+        buf[..take].copy_from_slice(&rx.buf[rx.pos..rx.pos.saturating_add(take)]);
+        rx.pos = rx.pos.saturating_add(take);
+        if rx.pos == rx.len {
+            rx.pos = 0;
+            rx.len = 0;
+        }
+        filled = take;
+        *got = got.saturating_add(take);
+        if filled == buf.len() {
+            return Ok(());
+        }
+    }
+
+    // `rx` is now empty.  Bypass buffering for large reads to avoid an extra copy.
+    if buf.len().saturating_sub(filled) >= READ_BUF_BYPASS_THRESHOLD {
+        return read_exact_by_deadline(stream, &mut buf[filled..], deadline, cancel, got, armed);
+    }
+
+    if rx.buf.is_empty() {
+        rx.buf.resize(READ_BUF_CAPACITY, 0);
+    }
+
+    if matches!(deadline, ReadDeadline::Unbounded) {
+        if armed.take().is_some() {
+            stream.set_socket_read_timeout(None);
+        }
+        while filled < buf.len() {
+            if cancel.is_some_and(Cancel::is_cancelled) {
+                return Err(cancelled());
+            }
+            match stream.read(&mut rx.buf) {
+                Ok(0) => return Err(unexpected_eof()),
+                Ok(n) => {
+                    let need = buf.len().saturating_sub(filled);
+                    let take = n.min(need);
+                    buf[filled..filled.saturating_add(take)].copy_from_slice(&rx.buf[..take]);
+                    filled = filled.saturating_add(take);
+                    *got = got.saturating_add(take);
+                    if n > take {
+                        rx.pos = take;
+                        rx.len = n;
+                    }
+                }
+                Err(ref e) if e.kind() == std::io::ErrorKind::Interrupted => continue,
+                Err(e) => return Err(e),
+            }
+        }
+        return Ok(());
+    }
+
+    while filled < buf.len() {
+        if cancel.is_some_and(Cancel::is_cancelled) {
+            return Err(cancelled());
+        }
+        let remaining = deadline.remaining();
+        if remaining.is_zero() {
+            return Err(std::io::Error::new(
+                std::io::ErrorKind::TimedOut,
+                "read timed out",
+            ));
+        }
+        let slice = remaining.min(READ_POLL_INTERVAL);
+        if *armed != Some(slice) {
+            stream.set_socket_read_timeout(Some(slice));
+            *armed = Some(slice);
+        }
+        match stream.read(&mut rx.buf) {
+            Ok(0) => return Err(unexpected_eof()),
+            Ok(n) => {
+                let need = buf.len().saturating_sub(filled);
+                let take = n.min(need);
+                buf[filled..filled.saturating_add(take)].copy_from_slice(&rx.buf[..take]);
+                filled = filled.saturating_add(take);
+                *got = got.saturating_add(take);
+                if n > take {
+                    rx.pos = take;
+                    rx.len = n;
+                }
+            }
+            Err(ref e) if e.kind() == std::io::ErrorKind::Interrupted => continue,
+            Err(ref e)
+                if e.kind() == std::io::ErrorKind::WouldBlock
+                    || e.kind() == std::io::ErrorKind::TimedOut =>
+            {
+                continue;
+            }
+            Err(e) => return Err(e),
+        }
+    }
+    Ok(())
+}
+
 /// Write the whole buffer under an absolute deadline, re-arming the
 /// stream's write timeout with the remaining budget before every send;
 /// with no deadline the writes run under the stream's own settings.
@@ -794,8 +941,9 @@ impl<S: Read + Write + SocketTimeout> WireTransport<S> {
         // known before any payload allocation (dcrd `readMessageHeader`
         // then the payload read).
         let mut buf = vec![0u8; MESSAGE_HEADER_SIZE];
-        read_exact_by_deadline(
+        read_exact_buffered(
             &mut self.stream,
+            &mut self.rx,
             &mut buf,
             deadline,
             self.cancel.as_ref(),
@@ -834,8 +982,9 @@ impl<S: Read + Write + SocketTimeout> WireTransport<S> {
                 }
                 let start_off = buf.len();
                 buf.resize(start_off.saturating_add(take), 0);
-                read_exact_by_deadline(
+                read_exact_buffered(
                     &mut self.stream,
+                    &mut self.rx,
                     &mut buf[start_off..],
                     deadline,
                     self.cancel.as_ref(),
@@ -1536,7 +1685,11 @@ mod tests {
             assert_eq!(transport.read_message().expect("read"), msg);
         }
         let probe = transport.get_ref();
-        assert_eq!(probe.reads_under.len(), 21, "seven receives a message");
+        assert_eq!(
+            probe.reads_under.len(),
+            20,
+            "ceil(96 / 5) buffered receives across three 32-byte pings"
+        );
         assert!(
             probe
                 .reads_under
@@ -1552,8 +1705,8 @@ mod tests {
         let short = Duration::from_millis(500);
         transport.set_read_budget(Some(short));
         assert_eq!(transport.read_message().expect("read"), msg);
-        let clamped = &transport.get_ref().reads_under[21..];
-        assert_eq!(clamped.len(), 7);
+        let clamped = &transport.get_ref().reads_under[20..];
+        assert_eq!(clamped.len(), 6);
         assert!(
             clamped
                 .iter()
@@ -1564,7 +1717,7 @@ mod tests {
         // The next long budget raises the slice back to the interval.
         transport.set_read_budget(Some(Duration::from_secs(600)));
         assert_eq!(transport.read_message().expect("read"), msg);
-        let raised = &transport.get_ref().reads_under[28..];
+        let raised = &transport.get_ref().reads_under[26..];
         assert!(
             raised.iter().all(|t| *t == Some(READ_POLL_INTERVAL)),
             "{raised:?}"

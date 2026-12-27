@@ -301,10 +301,29 @@ fn manager(chain: WindowChain, window: BlockWindow) -> Manager {
     dcrd_manager(chain).with_block_window(window)
 }
 
-/// The budgeted window the daemon uses on the main network: 3,145,728
-/// bytes and 128 blocks.
+/// Fixed 3,145,728-byte / 128-block budgeted window used by the scenario
+/// tests below.
 fn main_net_window() -> BlockWindow {
-    BlockWindow::budget(MAX_BLOCK_SIZE as usize, BUDGET_WINDOW_BLOCKS)
+    BlockWindow::Budget {
+        max_bytes: 3_145_728,
+        max_blocks: 128,
+    }
+}
+
+#[test]
+fn default_budget_window_is_256_blocks_and_24_mib() {
+    let default = BlockWindow::budget(MAX_BLOCK_SIZE as usize, BUDGET_WINDOW_BLOCKS);
+    assert_eq!(
+        default,
+        BlockWindow::Budget {
+            max_bytes: 24 * 1024 * 1024,
+            max_blocks: 256,
+        }
+    );
+    let mut m = manager(WindowChain::new(&[1_000; 1_000]), default);
+    let first = one_get_data(&start_sync(&mut m), SYNC_PEER);
+    assert_eq!(first, hashes(&mut m, 0..256));
+    assert_eq!(m.requested_block_count(), 256);
 }
 
 /// The height of the best header of the manager's chain.
@@ -1337,7 +1356,7 @@ fn a_sync_peer_leaving_with_seventeen_requested_narrows() {
             BlockWindow::budget(MAX_BLOCK_SIZE as usize, 17),
             1_000,
             16,
-            1_572_864,
+            12_582_912,
         ),
         (
             BlockWindow::Budget {
@@ -1402,7 +1421,8 @@ fn only_the_sync_peers_requests_count_toward_a_narrowing() {
 /// window.
 #[test]
 fn a_narrowed_window_is_widened_after_sixteen_windows_of_blocks() {
-    assert_eq!(WINDOW_RECOVERY_WINDOWS * BUDGET_WINDOW_BLOCKS, 2_048);
+    assert_eq!(WINDOW_RECOVERY_WINDOWS * 128, 2_048);
+    assert_eq!(WINDOW_RECOVERY_WINDOWS * BUDGET_WINDOW_BLOCKS, 4_096);
     let mut m = manager(WindowChain::new(&[1_000; 2_500]), main_net_window());
     start_sync(&mut m);
     connect(&mut m, OTHER_PEER);
@@ -1572,7 +1592,7 @@ fn a_narrowed_window_outlasts_the_end_of_the_sync() {
     assert_eq!(
         m.block_window_in_force(),
         BlockWindow::Budget {
-            max_bytes: 1_572_864,
+            max_bytes: 12_582_912,
             max_blocks: 16,
         }
     );
@@ -1699,7 +1719,7 @@ fn halvings_are_undone_one_at_a_time() {
     assert_eq!(
         m.block_window_in_force(),
         BlockWindow::Budget {
-            max_bytes: 786_432,
+            max_bytes: 6_291_456,
             max_blocks: 16,
         }
     );

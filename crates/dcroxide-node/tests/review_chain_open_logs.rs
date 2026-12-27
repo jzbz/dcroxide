@@ -194,11 +194,11 @@ fn the_daemon_prints_the_chain_startup_lines_under_chan() {
     );
 
     // A restart at the defaults: the index is read back, the cache is
-    // dcrd's 150 MiB default, and the debug line stays below the level.
+    // the 450 MiB default, and the debug line stays below the level.
     let stdout = run_daemon_to_dump(appdata.path(), &[]);
     assert_chan_lines(
         &untimed_lines(&stdout),
-        &genesis_simnet_chan_lines(150, false),
+        &genesis_simnet_chan_lines(450, false),
         &stdout,
     );
 }

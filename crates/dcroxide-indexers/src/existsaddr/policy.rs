@@ -6,8 +6,10 @@
 //! so changing them changes the pages a flush writes but never what a
 //! lookup answers.
 
+#[cfg(test)]
 use core::hash::Hasher as _;
 
+#[cfg(test)]
 use siphasher::sip::SipHasher24;
 
 use super::Key;
@@ -62,6 +64,10 @@ pub struct Policy {
 
 impl Default for Policy {
     fn default() -> Policy {
+        // Tuned for layout-3 on redb's 1 GiB page cache (ADR-0011): raising
+        // `k0`/`u_max`/`budget_pages` beyond these ceilings pushes individual
+        // redb commits past the 1 GiB dirty-page cache and triggers multi-GB
+        // CoW write amplification and disk re-reads.
         Policy {
             k0: 2_000_000,
             k0_hard: 3_000_000,
@@ -161,6 +167,40 @@ pub(crate) struct Partitioner {
     k1: u64,
 }
 
+#[inline(always)]
+fn sipround(v0: &mut u64, v1: &mut u64, v2: &mut u64, v3: &mut u64) {
+    *v0 = v0.wrapping_add(*v1);
+    *v1 = v1.rotate_left(13);
+    *v1 ^= *v0;
+    *v0 = v0.rotate_left(32);
+    *v2 = v2.wrapping_add(*v3);
+    *v3 = v3.rotate_left(16);
+    *v3 ^= *v2;
+    *v0 = v0.wrapping_add(*v3);
+    *v3 = v3.rotate_left(21);
+    *v3 ^= *v0;
+    *v2 = v2.wrapping_add(*v1);
+    *v1 = v1.rotate_left(17);
+    *v1 ^= *v2;
+    *v2 = v2.rotate_left(32);
+}
+
+#[inline(always)]
+fn sipround_x4(v0: &mut [u64; 4], v1: &mut [u64; 4], v2: &mut [u64; 4], v3: &mut [u64; 4]) {
+    for i in 0..4 {
+        v0[i] = v0[i].wrapping_add(v1[i]);
+        v1[i] = v1[i].rotate_left(13) ^ v0[i];
+        v0[i] = v0[i].rotate_left(32);
+        v2[i] = v2[i].wrapping_add(v3[i]);
+        v3[i] = v3[i].rotate_left(16) ^ v2[i];
+        v0[i] = v0[i].wrapping_add(v3[i]);
+        v3[i] = v3[i].rotate_left(21) ^ v0[i];
+        v2[i] = v2[i].wrapping_add(v1[i]);
+        v1[i] = v1[i].rotate_left(17) ^ v2[i];
+        v2[i] = v2[i].rotate_left(32);
+    }
+}
+
 impl Partitioner {
     /// The partitioner keyed by `key`, split into two little-endian
     /// words as SipHash's reference code splits its 128-bit key.
@@ -175,16 +215,124 @@ impl Partitioner {
         }
     }
 
-    /// SipHash-2-4 of `data` under this key.
+    /// Reference SipHash-2-4 of arbitrary-length `data` under this key (tests).
+    #[cfg(test)]
     fn sip(&self, data: &[u8]) -> u64 {
         let mut hasher = SipHasher24::new_with_keys(self.k0, self.k1);
         hasher.write(data);
         hasher.finish()
     }
 
+    /// Fixed-21-byte unrolled SipHash-2-4 matching `SipHasher24` bit-for-bit.
+    #[inline]
+    fn sip21(&self, key: &Key) -> u64 {
+        let mut v0 = self.k0 ^ 0x736f_6d65_7073_6575;
+        let mut v1 = self.k1 ^ 0x646f_7261_6e64_6f6d;
+        let mut v2 = self.k0 ^ 0x6c79_6765_6e65_7261;
+        let mut v3 = self.k1 ^ 0x7465_6462_7974_6573;
+
+        let m0 = u64::from_le_bytes([
+            key[0], key[1], key[2], key[3], key[4], key[5], key[6], key[7],
+        ]);
+        v3 ^= m0;
+        sipround(&mut v0, &mut v1, &mut v2, &mut v3);
+        sipround(&mut v0, &mut v1, &mut v2, &mut v3);
+        v0 ^= m0;
+
+        let m1 = u64::from_le_bytes([
+            key[8], key[9], key[10], key[11], key[12], key[13], key[14], key[15],
+        ]);
+        v3 ^= m1;
+        sipround(&mut v0, &mut v1, &mut v2, &mut v3);
+        sipround(&mut v0, &mut v1, &mut v2, &mut v3);
+        v0 ^= m1;
+
+        let m2 = u64::from(key[16])
+            | (u64::from(key[17]) << 8)
+            | (u64::from(key[18]) << 16)
+            | (u64::from(key[19]) << 24)
+            | (u64::from(key[20]) << 32)
+            | (21u64 << 56);
+        v3 ^= m2;
+        sipround(&mut v0, &mut v1, &mut v2, &mut v3);
+        sipround(&mut v0, &mut v1, &mut v2, &mut v3);
+        v0 ^= m2;
+
+        v2 ^= 0xff;
+        sipround(&mut v0, &mut v1, &mut v2, &mut v3);
+        sipround(&mut v0, &mut v1, &mut v2, &mut v3);
+        sipround(&mut v0, &mut v1, &mut v2, &mut v3);
+        sipround(&mut v0, &mut v1, &mut v2, &mut v3);
+        v0 ^ v1 ^ v2 ^ v3
+    }
+
     /// The partition `key` belongs to.
+    #[inline]
     pub(crate) fn of(&self, key: &Key) -> u8 {
-        self.sip(key).to_be_bytes()[0]
+        (self.sip21(key) >> 56) as u8
+    }
+
+    /// 4-lane SIMD-friendly partition hash of four 21-byte keys at once.
+    #[inline]
+    pub(crate) fn of_x4(&self, keys: &[Key; 4]) -> [u8; 4] {
+        let mut v0 = [self.k0 ^ 0x736f_6d65_7073_6575; 4];
+        let mut v1 = [self.k1 ^ 0x646f_7261_6e64_6f6d; 4];
+        let mut v2 = [self.k0 ^ 0x6c79_6765_6e65_7261; 4];
+        let mut v3 = [self.k1 ^ 0x7465_6462_7974_6573; 4];
+
+        let m0: [u64; 4] = core::array::from_fn(|i| {
+            let k = &keys[i];
+            u64::from_le_bytes([k[0], k[1], k[2], k[3], k[4], k[5], k[6], k[7]])
+        });
+        for i in 0..4 {
+            v3[i] ^= m0[i];
+        }
+        sipround_x4(&mut v0, &mut v1, &mut v2, &mut v3);
+        sipround_x4(&mut v0, &mut v1, &mut v2, &mut v3);
+        for i in 0..4 {
+            v0[i] ^= m0[i];
+        }
+
+        let m1: [u64; 4] = core::array::from_fn(|i| {
+            let k = &keys[i];
+            u64::from_le_bytes([k[8], k[9], k[10], k[11], k[12], k[13], k[14], k[15]])
+        });
+        for i in 0..4 {
+            v3[i] ^= m1[i];
+        }
+        sipround_x4(&mut v0, &mut v1, &mut v2, &mut v3);
+        sipround_x4(&mut v0, &mut v1, &mut v2, &mut v3);
+        for i in 0..4 {
+            v0[i] ^= m1[i];
+        }
+
+        let m2: [u64; 4] = core::array::from_fn(|i| {
+            let k = &keys[i];
+            u64::from(k[16])
+                | (u64::from(k[17]) << 8)
+                | (u64::from(k[18]) << 16)
+                | (u64::from(k[19]) << 24)
+                | (u64::from(k[20]) << 32)
+                | (21u64 << 56)
+        });
+        for i in 0..4 {
+            v3[i] ^= m2[i];
+        }
+        sipround_x4(&mut v0, &mut v1, &mut v2, &mut v3);
+        sipround_x4(&mut v0, &mut v1, &mut v2, &mut v3);
+        for i in 0..4 {
+            v0[i] ^= m2[i];
+        }
+
+        for x in &mut v2 {
+            *x ^= 0xff;
+        }
+        sipround_x4(&mut v0, &mut v1, &mut v2, &mut v3);
+        sipround_x4(&mut v0, &mut v1, &mut v2, &mut v3);
+        sipround_x4(&mut v0, &mut v1, &mut v2, &mut v3);
+        sipround_x4(&mut v0, &mut v1, &mut v2, &mut v3);
+
+        core::array::from_fn(|i| ((v0[i] ^ v1[i] ^ v2[i] ^ v3[i]) >> 56) as u8)
     }
 }
 
@@ -244,7 +392,7 @@ mod tests {
     #[test]
     fn dcap_follows_the_formula() {
         let p = Policy::default();
-        let m = 4_000_000.0 / 257.0;
+        let m = 2.0 * p.k0 as f64 / 257.0;
         assert!((p.m_star() - m).abs() < 1e-9);
         assert_eq!(p.dcap(0, 0), m);
         let b = 260_000u64;
@@ -329,5 +477,30 @@ mod tests {
         let (min, max) = (*counts.iter().min().unwrap(), *counts.iter().max().unwrap());
         // 400 expected per partition, standard deviation 20.
         assert!(min > 300 && max < 500, "{min}..{max}");
+    }
+
+    #[test]
+    fn sip21_and_of_x4_match_siphasher24() {
+        let pkey: [u8; 16] = core::array::from_fn(|i| (i as u8).wrapping_mul(17).wrapping_add(3));
+        let part = Partitioner::new(&pkey);
+        let mut keys = Vec::with_capacity(1000);
+        for i in 0u32..1000 {
+            let mut k = [0u8; 21];
+            k[0] = (i % 5) as u8;
+            for (j, byte) in k[1..].iter_mut().enumerate() {
+                *byte = (i.wrapping_mul(31).wrapping_add(j as u32 * 13)) as u8;
+            }
+            let expected = part.sip(&k);
+            assert_eq!(part.sip21(&k), expected, "sip21 mismatch at {i}");
+            assert_eq!(part.of(&k), expected.to_be_bytes()[0], "of mismatch at {i}");
+            keys.push(k);
+        }
+        let (chunks, _) = keys.as_chunks::<4>();
+        for chunk in chunks {
+            let got = part.of_x4(chunk);
+            for (lane, k) in chunk.iter().enumerate() {
+                assert_eq!(got[lane], part.of(k), "of_x4 mismatch at lane {lane}");
+            }
+        }
     }
 }

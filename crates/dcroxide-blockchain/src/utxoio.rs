@@ -20,8 +20,8 @@ use dcroxide_chainhash::{HASH_SIZE, Hash};
 use dcroxide_wire::OutPoint;
 
 use crate::compress::{
-    compressed_tx_out_size, decode_compressed_tx_out_script, deserialize_vlq,
-    put_compressed_tx_out, put_vlq, serialize_size_vlq,
+    append_compressed_tx_out, append_vlq, decode_compressed_tx_out_amount_only,
+    decode_compressed_tx_out_script, deserialize_vlq, put_vlq, serialize_size_vlq,
 };
 use crate::error::{Error, deserialize_error};
 use crate::utxoentry::{UtxoEntry, is_ticket_submission_output};
@@ -111,10 +111,6 @@ pub fn decode_outpoint_key(serialized: &[u8]) -> Result<OutPoint, Error> {
 /// Serialize a UTXO entry into a caller-supplied reusable byte buffer,
 /// clearing any previous contents; returns `false` (leaving `out` empty)
 /// when the entry is spent.
-#[allow(
-    clippy::arithmetic_side_effects,
-    reason = "size is at most 5 + 5 + 2 VLQ bytes plus compressed_tx_out_size (at most pk_script.len() + 23) plus the ticket outputs length, all lengths of live buffers; offset counts bytes written into out, so offset <= out.len()"
-)]
 pub fn serialize_utxo_entry_into(entry: &UtxoEntry, out: &mut Vec<u8>) -> bool {
     out.clear();
     if entry.is_spent() {
@@ -130,32 +126,18 @@ pub fn serialize_utxo_entry_into(entry: &UtxoEntry, out: &mut Vec<u8>) -> bool {
         flags |= 1 << 1;
     }
 
-    let mut size = serialize_size_vlq(u64::from(entry.block_height))
-        + serialize_size_vlq(u64::from(entry.block_index))
-        + serialize_size_vlq(u64::from(flags))
-        + compressed_tx_out_size(
-            entry.amount as u64,
-            entry.script_version,
-            &entry.pk_script,
-            HAS_AMOUNT,
-        );
-    if let Some(min_outs) = &entry.ticket_min_outs {
-        size += min_outs.len();
-    }
-
-    out.resize(size, 0);
-    let mut offset = put_vlq(out, u64::from(entry.block_height));
-    offset += put_vlq(&mut out[offset..], u64::from(entry.block_index));
-    offset += put_vlq(&mut out[offset..], u64::from(flags));
-    offset += put_compressed_tx_out(
-        &mut out[offset..],
+    append_vlq(out, u64::from(entry.block_height));
+    append_vlq(out, u64::from(entry.block_index));
+    append_vlq(out, u64::from(flags));
+    append_compressed_tx_out(
+        out,
         entry.amount as u64,
         entry.script_version,
         &entry.pk_script,
         HAS_AMOUNT,
     );
-    if let Some(min_outs) = &entry.ticket_min_outs {
-        out[offset..].copy_from_slice(min_outs);
+    if let Some(min_outs) = entry.ticket_minimal_outputs_data() {
+        out.extend_from_slice(min_outs);
     }
     true
 }
@@ -284,10 +266,56 @@ pub fn deserialize_utxo_entry(serialized: &[u8], tx_out_index: u32) -> Result<Ut
         let sz = read_deserialize_size_of_minimal_outputs(&serialized[offset..]).map_err(|e| {
             deserialize_error(alloc::format!("unable to decode ticket outputs: {e}"))
         })?;
-        entry.ticket_min_outs = Some(serialized[offset..offset + sz].into());
+        entry.ticket_min_outs = Some(alloc::boxed::Box::new(
+            serialized[offset..offset + sz].into(),
+        ));
     }
 
     Ok(entry)
+}
+
+/// Validate a serialized UTXO entry and return only its output amount,
+/// avoiding `PkScript` and ticket-minimal-outputs heap allocations during
+/// full-set walks (`gettxoutsetinfo`).  Every corruption check matches
+/// [`deserialize_utxo_entry`] identically.
+#[allow(
+    clippy::arithmetic_side_effects,
+    reason = "offset counts bytes read from serialized, so offset <= serialized.len()"
+)]
+pub(crate) fn deserialize_utxo_entry_amount_only(
+    serialized: &[u8],
+    tx_out_index: u32,
+) -> Result<i64, Error> {
+    let (_block_height, bytes_read) = deserialize_vlq(serialized);
+    let mut offset = bytes_read;
+    if offset >= serialized.len() {
+        return Err(deserialize_error("unexpected end of data after height"));
+    }
+
+    let (_block_index, bytes_read) = deserialize_vlq(&serialized[offset..]);
+    offset += bytes_read;
+    if offset >= serialized.len() {
+        return Err(deserialize_error("unexpected end of data after index"));
+    }
+
+    let (flags, bytes_read) = deserialize_vlq(&serialized[offset..]);
+    offset += bytes_read;
+    if offset >= serialized.len() {
+        return Err(deserialize_error("unexpected end of data after flags"));
+    }
+    let (_, _, tx_type_bits) = crate::compress::decode_flags(flags as u8);
+
+    let (amount, bytes_read) = decode_compressed_tx_out_amount_only(&serialized[offset..])
+        .map_err(|e| deserialize_error(alloc::format!("unable to decode utxo: {e}")))?;
+    offset += bytes_read;
+
+    if is_ticket_submission_output(tx_type_bits, tx_out_index) {
+        let _sz = read_deserialize_size_of_minimal_outputs(&serialized[offset..]).map_err(|e| {
+            deserialize_error(alloc::format!("unable to decode ticket outputs: {e}"))
+        })?;
+    }
+
+    Ok(amount)
 }
 
 /// The UTXO set state: the block through which the set has been fully

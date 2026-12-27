@@ -15,7 +15,7 @@ use dcroxide_database::Transaction;
 use dcroxide_wire::MsgBlock;
 
 use crate::chaindb::{
-    ChainDbError, TREASURY_BUCKET_NAME, TREASURY_TSPEND_BUCKET_NAME, block_row_key,
+    ChainDbError, TREASURY_BUCKET_NAME, TREASURY_TSPEND_BUCKET_NAME, block_row_key_arr,
 };
 use crate::compress::{deserialize_vlq, put_vlq, serialize_size_vlq};
 
@@ -234,18 +234,48 @@ pub fn deserialize_tspend(data: &[u8]) -> Result<Vec<Hash>, String> {
 /// Store a block's treasury state row (dcrd `dbPutTreasuryBalance`),
 /// keyed by the block's height and hash (see
 /// [`crate::chaindb::block_row_key`]) where dcrd keys it by hash.
+#[allow(
+    clippy::arithmetic_side_effects,
+    reason = "stack path bounds check guarantees offset + 11 <= 128 before each VLQ write"
+)]
 pub fn db_put_treasury_balance(
     tx: &Transaction,
     hash: &Hash,
     height: u32,
     ts: &TreasuryState,
 ) -> Result<(), ChainDbError> {
-    let serialized = serialize_treasury_state(ts).map_err(ChainDbError::Corrupt)?;
     let meta = tx.metadata();
     let bucket = meta
         .bucket(TREASURY_BUCKET_NAME)
         .ok_or_else(|| ChainDbError::Corrupt("missing treasury bucket".into()))?;
-    Ok(bucket.put_owned(&block_row_key(hash, height), serialized)?)
+    let key = block_row_key_arr(hash, height);
+
+    // Fast path: 99.9% of blocks have 1 treasury value (~12 bytes total),
+    // fitting inside a 128-byte stack buffer with zero heap allocation.
+    if ts.balance >= 0 && ts.values.len() <= 8 {
+        let mut ok = true;
+        for value in &ts.values {
+            let want_negative = value.typ.is_debit();
+            let got_negative = value.amount < 0;
+            if value.amount != 0 && want_negative != got_negative {
+                ok = false;
+                break;
+            }
+        }
+        if ok {
+            let mut buf = [0u8; 128];
+            let mut offset = put_vlq(&mut buf, ts.balance as u64);
+            offset += put_vlq(&mut buf[offset..], ts.values.len() as u64);
+            for value in &ts.values {
+                offset += put_vlq(&mut buf[offset..], value.typ.to_flag());
+                offset += put_vlq(&mut buf[offset..], abs_i64(value.amount));
+            }
+            return Ok(bucket.put(&key, &buf[..offset])?);
+        }
+    }
+
+    let serialized = serialize_treasury_state(ts).map_err(ChainDbError::Corrupt)?;
+    Ok(bucket.put_owned(&key, serialized)?)
 }
 
 /// Fetch a block's treasury state row when present (dcrd
@@ -260,7 +290,8 @@ pub fn db_fetch_treasury_balance(
     let bucket = meta
         .bucket(TREASURY_BUCKET_NAME)
         .ok_or_else(|| ChainDbError::Corrupt("missing treasury bucket".into()))?;
-    match bucket.try_get(&block_row_key(hash, height))? {
+    let key = block_row_key_arr(hash, height);
+    match bucket.try_get(&key)? {
         None => Ok(None),
         Some(v) => Ok(Some(
             deserialize_treasury_state(&v).map_err(ChainDbError::Corrupt)?,

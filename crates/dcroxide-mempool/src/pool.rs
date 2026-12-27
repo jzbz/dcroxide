@@ -557,6 +557,13 @@ pub struct TxPool<C: PoolChain> {
     last_updated_unix: i64,
 
     pool: BTreeMap<[u8; 32], Arc<TxDesc>>,
+    /// Stake transactions (`SStx`, `SSGen`, `SSRtx`) currently in `pool` so
+    /// per-block stake pruning skips scanning regular transactions.
+    pool_stake_txs: BTreeSet<[u8; 32]>,
+    /// Transactions in `pool` with a nonzero `expiry`, ordered by
+    /// `(expiry, tx_hash)` so per-block expiry pruning is O(expired) instead
+    /// of cloning and scanning the whole mempool.
+    pool_expiring: BTreeSet<(u32, [u8; 32])>,
     /// Number of votes currently in `pool` spending each ticket outpoint.
     pool_votes_by_ticket: BTreeMap<OutKey, usize>,
     /// Number of revocations currently in `pool` spending each ticket outpoint.
@@ -570,6 +577,11 @@ pub struct TxPool<C: PoolChain> {
     orphans_by_prev: BTreeMap<OutKey, BTreeMap<[u8; 32], Arc<MsgTx>>>,
     outpoints: BTreeMap<OutKey, Arc<TxDesc>>,
     staged: BTreeMap<[u8; 32], Arc<TxDesc>>,
+    /// Stake transactions (`SStx`, `SSGen`, `SSRtx`) currently in `staged`.
+    staged_stake_txs: BTreeSet<[u8; 32]>,
+    /// Transactions in `staged` with a nonzero `expiry`, ordered by
+    /// `(expiry, tx_hash)`.
+    staged_expiring: BTreeSet<(u32, [u8; 32])>,
     staged_outpoints: BTreeMap<OutKey, Arc<TxDesc>>,
     transient: BTreeMap<[u8; 32], MsgTx>,
     mining_view: TxMiningView,
@@ -609,6 +621,8 @@ impl<C: PoolChain> TxPool<C> {
             subsidy_cache: SubsidyCache::new(params.clone()),
             last_updated_unix: 0,
             pool: BTreeMap::new(),
+            pool_stake_txs: BTreeSet::new(),
+            pool_expiring: BTreeSet::new(),
             pool_votes_by_ticket: BTreeMap::new(),
             pool_revocations_by_ticket: BTreeMap::new(),
             orphans: BTreeMap::new(),
@@ -616,6 +630,8 @@ impl<C: PoolChain> TxPool<C> {
             orphans_by_prev: BTreeMap::new(),
             outpoints: BTreeMap::new(),
             staged: BTreeMap::new(),
+            staged_stake_txs: BTreeSet::new(),
+            staged_expiring: BTreeSet::new(),
             staged_outpoints: BTreeMap::new(),
             transient: BTreeMap::new(),
             mining_view,
@@ -1149,7 +1165,23 @@ impl<C: PoolChain> TxPool<C> {
     /// Add the provided transaction to the stage pool (dcrd
     /// `stageTransaction`).
     fn stage_transaction(&mut self, tx_desc: Arc<TxDesc>) {
-        self.staged.insert(tx_desc.tx_hash.0, tx_desc.clone());
+        if let Some(replaced) = self.staged.insert(tx_desc.tx_hash.0, tx_desc.clone()) {
+            self.staged_stake_txs.remove(&replaced.tx_hash.0);
+            if replaced.tx.expiry != dcroxide_wire::NO_EXPIRY_VALUE {
+                self.staged_expiring
+                    .remove(&(replaced.tx.expiry, replaced.tx_hash.0));
+            }
+        }
+        if matches!(
+            tx_desc.tx_type,
+            TxType::SStx | TxType::SSGen | TxType::SSRtx
+        ) {
+            self.staged_stake_txs.insert(tx_desc.tx_hash.0);
+        }
+        if tx_desc.tx.expiry != dcroxide_wire::NO_EXPIRY_VALUE {
+            self.staged_expiring
+                .insert((tx_desc.tx.expiry, tx_desc.tx_hash.0));
+        }
         for tx_in in &tx_desc.tx.tx_in {
             self.staged_outpoints
                 .insert(out_key(&tx_in.previous_out_point), tx_desc.clone());
@@ -1159,7 +1191,13 @@ impl<C: PoolChain> TxPool<C> {
     /// Remove the provided transaction from the stage pool (dcrd
     /// `removeStagedTransaction`).
     fn remove_staged_transaction(&mut self, staged: &TxDesc) {
-        self.staged.remove(&staged.tx_hash.0);
+        if let Some(removed) = self.staged.remove(&staged.tx_hash.0) {
+            self.staged_stake_txs.remove(&removed.tx_hash.0);
+            if removed.tx.expiry != dcroxide_wire::NO_EXPIRY_VALUE {
+                self.staged_expiring
+                    .remove(&(removed.tx.expiry, removed.tx_hash.0));
+            }
+        }
         for tx_in in &staged.tx.tx_in {
             self.staged_outpoints
                 .remove(&out_key(&tx_in.previous_out_point));
@@ -1286,6 +1324,16 @@ impl<C: PoolChain> TxPool<C> {
     /// Record a vote or revocation's spent ticket outpoint in the secondary
     /// indices used by `maybe_accept_transaction`.
     fn index_pool_stake_tx(&mut self, tx_desc: &TxDesc) {
+        if matches!(
+            tx_desc.tx_type,
+            TxType::SStx | TxType::SSGen | TxType::SSRtx
+        ) {
+            self.pool_stake_txs.insert(tx_desc.tx_hash.0);
+        }
+        if tx_desc.tx.expiry != dcroxide_wire::NO_EXPIRY_VALUE {
+            self.pool_expiring
+                .insert((tx_desc.tx.expiry, tx_desc.tx_hash.0));
+        }
         match tx_desc.tx_type {
             TxType::SSGen => {
                 if let Some(ticket_in) = tx_desc.tx.tx_in.get(1) {
@@ -1312,6 +1360,11 @@ impl<C: PoolChain> TxPool<C> {
     /// Remove a vote or revocation's spent ticket outpoint from the secondary
     /// indices used by `maybe_accept_transaction`.
     fn unindex_pool_stake_tx(&mut self, tx_desc: &TxDesc) {
+        self.pool_stake_txs.remove(&tx_desc.tx_hash.0);
+        if tx_desc.tx.expiry != dcroxide_wire::NO_EXPIRY_VALUE {
+            self.pool_expiring
+                .remove(&(tx_desc.tx.expiry, tx_desc.tx_hash.0));
+        }
         match tx_desc.tx_type {
             TxType::SSGen => {
                 if let Some(ticket_in) = tx_desc.tx.tx_in.get(1) {
@@ -2837,59 +2890,75 @@ impl<C: PoolChain> TxPool<C> {
         height: i64,
         is_auto_revocations_enabled: bool,
     ) {
-        let pool_descs: Vec<Arc<TxDesc>> = self.pool.values().cloned().collect();
-        for tx_desc in pool_descs {
-            let tx_type = tx_desc.tx_type;
-            if tx_type == TxType::SStx && tx_desc.height + HEIGHT_DIFF_TO_PRUNE_TICKET < height {
-                self.remove_transaction(&tx_desc.tx, &tx_desc.tx_hash, true);
-                continue;
-            }
-            if tx_type == TxType::SStx && tx_desc.tx.tx_out[0].value < required_stake_difficulty {
-                self.remove_transaction(&tx_desc.tx, &tx_desc.tx_hash, true);
-                continue;
-            }
-            if (tx_type == TxType::SSRtx || tx_type == TxType::SSGen)
-                && tx_desc.height + HEIGHT_DIFF_TO_PRUNE_VOTES < height
-            {
-                self.remove_transaction(&tx_desc.tx, &tx_desc.tx_hash, true);
-                continue;
-            }
-            if is_auto_revocations_enabled && tx_type == TxType::SSRtx {
-                // When the automatic ticket revocations agenda is
-                // active, any revocations that remain in the mempool
-                // are no longer valid after a new block.
-                self.remove_transaction(&tx_desc.tx, &tx_desc.tx_hash, true);
-                continue;
+        if !self.pool_stake_txs.is_empty() {
+            let pool_descs: Vec<Arc<TxDesc>> = self
+                .pool_stake_txs
+                .iter()
+                .filter_map(|hash| self.pool.get(hash).cloned())
+                .collect();
+            for tx_desc in pool_descs {
+                let tx_type = tx_desc.tx_type;
+                if tx_type == TxType::SStx && tx_desc.height + HEIGHT_DIFF_TO_PRUNE_TICKET < height
+                {
+                    self.remove_transaction(&tx_desc.tx, &tx_desc.tx_hash, true);
+                    continue;
+                }
+                if tx_type == TxType::SStx && tx_desc.tx.tx_out[0].value < required_stake_difficulty
+                {
+                    self.remove_transaction(&tx_desc.tx, &tx_desc.tx_hash, true);
+                    continue;
+                }
+                if (tx_type == TxType::SSRtx || tx_type == TxType::SSGen)
+                    && tx_desc.height + HEIGHT_DIFF_TO_PRUNE_VOTES < height
+                {
+                    self.remove_transaction(&tx_desc.tx, &tx_desc.tx_hash, true);
+                    continue;
+                }
+                if is_auto_revocations_enabled && tx_type == TxType::SSRtx {
+                    // When the automatic ticket revocations agenda is
+                    // active, any revocations that remain in the mempool
+                    // are no longer valid after a new block.
+                    self.remove_transaction(&tx_desc.tx, &tx_desc.tx_hash, true);
+                    continue;
+                }
             }
         }
-        let staged_descs: Vec<Arc<TxDesc>> = self.staged.values().cloned().collect();
-        for tx_desc in staged_descs {
-            let tx_type = tx_desc.tx_type;
-            if tx_type == TxType::SStx && tx_desc.tx.tx_out[0].value < required_stake_difficulty {
-                debugf(
-                    self.logger.as_ref(),
-                    format_args!(
-                        "Pruning ticket {} with insufficient stake difficulty from stage pool",
-                        tx_desc.tx_hash
-                    ),
-                );
-                self.remove_staged_transaction(&tx_desc);
-                continue;
-            }
-            if tx_type == TxType::SStx && tx_desc.height + HEIGHT_DIFF_TO_PRUNE_TICKET < height {
-                debugf(
-                    self.logger.as_ref(),
-                    format_args!(
-                        "Pruning old ticket {} added at height {} from stage pool",
-                        tx_desc.tx_hash, tx_desc.height
-                    ),
-                );
-                self.remove_staged_transaction(&tx_desc);
-                continue;
-            }
-            if is_auto_revocations_enabled && tx_type == TxType::SSRtx {
-                self.remove_transaction(&tx_desc.tx, &tx_desc.tx_hash, true);
-                continue;
+        if !self.staged_stake_txs.is_empty() {
+            let staged_descs: Vec<Arc<TxDesc>> = self
+                .staged_stake_txs
+                .iter()
+                .filter_map(|hash| self.staged.get(hash).cloned())
+                .collect();
+            for tx_desc in staged_descs {
+                let tx_type = tx_desc.tx_type;
+                if tx_type == TxType::SStx && tx_desc.tx.tx_out[0].value < required_stake_difficulty
+                {
+                    debugf(
+                        self.logger.as_ref(),
+                        format_args!(
+                            "Pruning ticket {} with insufficient stake difficulty from stage pool",
+                            tx_desc.tx_hash
+                        ),
+                    );
+                    self.remove_staged_transaction(&tx_desc);
+                    continue;
+                }
+                if tx_type == TxType::SStx && tx_desc.height + HEIGHT_DIFF_TO_PRUNE_TICKET < height
+                {
+                    debugf(
+                        self.logger.as_ref(),
+                        format_args!(
+                            "Pruning old ticket {} added at height {} from stage pool",
+                            tx_desc.tx_hash, tx_desc.height
+                        ),
+                    );
+                    self.remove_staged_transaction(&tx_desc);
+                    continue;
+                }
+                if is_auto_revocations_enabled && tx_type == TxType::SSRtx {
+                    self.remove_transaction(&tx_desc.tx, &tx_desc.tx_hash, true);
+                    continue;
+                }
             }
         }
 
@@ -2936,38 +3005,68 @@ impl<C: PoolChain> TxPool<C> {
             reason = "height is the chain tip's height, a u32 header field widened to i64"
         )]
         let next_block_height = height + 1;
+        if next_block_height <= 0 {
+            return;
+        }
+        let limit = u32::try_from(next_block_height).unwrap_or(u32::MAX);
 
         // dcrd ranges over the map it removes from, which never yields
         // an entry removed before the range reaches it (the Go spec's
         // `for` statements), so one an earlier expiry took along as a
         // redeemer is neither logged nor removed again.
-        let pool_descs: Vec<Arc<TxDesc>> = self.pool.values().cloned().collect();
-        for tx_desc in pool_descs {
-            if is_expired_tx(&tx_desc.tx, next_block_height)
-                && self.is_transaction_in_pool(&tx_desc.tx_hash)
-            {
-                debugf(
-                    self.logger.as_ref(),
-                    format_args!(
-                        "Pruning expired transaction {} from the mempool",
-                        tx_desc.tx_hash
-                    ),
-                );
-                self.remove_transaction(&tx_desc.tx, &tx_desc.tx_hash, true);
+        if self
+            .pool_expiring
+            .first()
+            .is_some_and(|&(exp, _)| exp <= limit)
+        {
+            let mut expired_hashes: Vec<[u8; 32]> = self
+                .pool_expiring
+                .range(..=(limit, [0xff; 32]))
+                .map(|&(_, hash)| hash)
+                .collect();
+            expired_hashes.sort_unstable();
+            for hash in expired_hashes {
+                let Some(tx_desc) = self.pool.get(&hash).cloned() else {
+                    continue;
+                };
+                if is_expired_tx(&tx_desc.tx, next_block_height) {
+                    debugf(
+                        self.logger.as_ref(),
+                        format_args!(
+                            "Pruning expired transaction {} from the mempool",
+                            tx_desc.tx_hash
+                        ),
+                    );
+                    self.remove_transaction(&tx_desc.tx, &tx_desc.tx_hash, true);
+                }
             }
         }
 
-        let staged_descs: Vec<Arc<TxDesc>> = self.staged.values().cloned().collect();
-        for tx_desc in staged_descs {
-            if is_expired_tx(&tx_desc.tx, next_block_height) {
-                debugf(
-                    self.logger.as_ref(),
-                    format_args!(
-                        "Pruning expired transaction {} from the stage pool",
-                        tx_desc.tx_hash
-                    ),
-                );
-                self.remove_staged_transaction(&tx_desc);
+        if self
+            .staged_expiring
+            .first()
+            .is_some_and(|&(exp, _)| exp <= limit)
+        {
+            let mut expired_hashes: Vec<[u8; 32]> = self
+                .staged_expiring
+                .range(..=(limit, [0xff; 32]))
+                .map(|&(_, hash)| hash)
+                .collect();
+            expired_hashes.sort_unstable();
+            for hash in expired_hashes {
+                let Some(tx_desc) = self.staged.get(&hash).cloned() else {
+                    continue;
+                };
+                if is_expired_tx(&tx_desc.tx, next_block_height) {
+                    debugf(
+                        self.logger.as_ref(),
+                        format_args!(
+                            "Pruning expired transaction {} from the stage pool",
+                            tx_desc.tx_hash
+                        ),
+                    );
+                    self.remove_staged_transaction(&tx_desc);
+                }
             }
         }
     }

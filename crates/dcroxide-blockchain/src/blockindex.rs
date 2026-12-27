@@ -313,6 +313,19 @@ pub(crate) struct ActiveAnchor {
     pub(crate) descendant: core::cell::Cell<NodeId>,
 }
 
+/// Sliding-window exact count of blocks with `block_version >= min_ver` over
+/// the last `window_len <= 1024` ancestors ending at `tip` (inclusive), using
+/// a 1024-bit ring buffer indexed by `height & 1023` for O(1) advancement.
+#[derive(Copy, Clone)]
+pub(crate) struct BlockVerWindow {
+    pub(crate) tip: NodeId,
+    pub(crate) min_ver: i32,
+    pub(crate) window_len: u64,
+    pub(crate) window_actual: u64,
+    pub(crate) found: u64,
+    pub(crate) bits: [u64; 16],
+}
+
 /// The arena owning every block node, providing the node-level
 /// operations dcrd implements as `blockNode` methods.
 ///
@@ -345,22 +358,24 @@ pub struct NodeStore {
     pub(crate) stake_version_cache:
         core::cell::RefCell<alloc::collections::BTreeMap<[u8; 32], u32>>,
     /// dcrd's `cachedBlake3WorkDiffAnchor`: the DCP0011 anchor the
-    /// contextual difficulty calculation last found.  Unlike the
-    /// caches above it holds one node, which views only honour when
-    /// it is an ancestor of the node they ask about, exactly as dcrd
-    /// checks `IsAncestorOf` on every load.
-    pub(crate) blake3_work_diff_anchor: core::cell::Cell<Option<NodeId>>,
+    /// contextual difficulty calculation last found, paired with the most
+    /// recent proven descendant so sequential chain queries verify ancestry
+    /// in O(1) without walking the skip list.
+    pub(crate) blake3_work_diff_anchor: core::cell::Cell<Option<(NodeId, NodeId)>>,
     /// dcrd's `cachedBlake3WorkDiffCandidateAnchor`: the candidate
-    /// anchor the positional difficulty check last matched.
-    pub(crate) blake3_work_diff_candidate_anchor: core::cell::Cell<Option<NodeId>>,
-    /// dcrd's per-agenda `activeAnchor` (`agendas.go:420-429`): the
-    /// parent of the block at which each agenda activated, with the
-    /// winning choice ID, keyed by agenda ID.  An anchor is set from a
-    /// resolved historical activation or the first LockedIn to Active
-    /// boundary a tally computes, and like the BLAKE3 anchors above it
-    /// only counts for queries it is an ancestor of.
+    /// anchor the positional difficulty check last matched, paired with its
+    /// most recent proven descendant.
+    pub(crate) blake3_work_diff_candidate_anchor: core::cell::Cell<Option<(NodeId, NodeId)>>,
+    /// Fixed-array fast path for the 14 statically known consensus agendas'
+    /// activation anchors (avoids `BTreeMap<String, _>` lookup on every query).
+    pub(crate) known_agenda_anchors:
+        core::cell::RefCell<[Option<ActiveAnchor>; crate::agendas::KNOWN_AGENDA_COUNT]>,
+    /// Fallback activation anchors for any custom/test agenda IDs outside
+    /// `known_agenda_slot`.
     pub(crate) agenda_active_anchors:
         core::cell::RefCell<alloc::collections::BTreeMap<alloc::string::String, ActiveAnchor>>,
+    /// Four-slot O(1) sliding-window cache for `is_majority_block_version`.
+    pub(crate) block_ver_windows: core::cell::RefCell<[Option<BlockVerWindow>; 4]>,
     /// The node a branch view last served, with that branch's tip.  It
     /// is not a dcrd cache: dcrd's walks step `node.parent`, and a
     /// height-indexed view that resumes from this node does the same
@@ -502,7 +517,7 @@ impl NodeStore {
     /// `lotteryIV`).
     pub fn lottery_iv(&self, id: NodeId) -> Hash {
         let header = self.header(id);
-        dcroxide_stake::calc_hash256_prng_iv(&header.serialize())
+        dcroxide_stake::calc_hash256_prng_iv_180(&header.serialize())
     }
 
     /// Set the prunable ticket information (dcrd
@@ -614,12 +629,20 @@ struct ChainTipEntry {
     other_tips: Vec<NodeId>,
 }
 
+/// Hash-indexed block map: O(1) keyed `HashMap` under `std`, `BTreeMap` in
+/// `no_std` builds.
+#[cfg(feature = "std")]
+type BlockHashMap =
+    std::collections::HashMap<[u8; 32], NodeId, crate::utxoview::UtxoKeyBuildHasher>;
+#[cfg(not(feature = "std"))]
+type BlockHashMap = BTreeMap<[u8; 32], NodeId>;
+
 /// The in-memory index of the block tree (dcrd `blockIndex`).  The
 /// node arena is passed to each operation rather than owned so that
 /// views and the index share the same store, mirroring dcrd's
 /// freestanding node pointers.
 pub struct BlockIndex {
-    by_hash: BTreeMap<[u8; 32], NodeId>,
+    by_hash: BlockHashMap,
     chain_tips: BTreeMap<i64, ChainTipEntry>,
     total_tips: u64,
 
@@ -647,7 +670,7 @@ impl BlockIndex {
     /// are zero.
     pub fn new() -> BlockIndex {
         BlockIndex {
-            by_hash: BTreeMap::new(),
+            by_hash: BlockHashMap::default(),
             chain_tips: BTreeMap::new(),
             total_tips: 0,
             best_header: None,

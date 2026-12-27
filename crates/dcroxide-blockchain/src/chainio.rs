@@ -16,8 +16,9 @@ use dcroxide_uint256::Uint256;
 use dcroxide_wire::{BlockHeader, MAX_BLOCK_HEADER_PAYLOAD, MsgTx};
 
 use crate::compress::{
-    compress_tx_out_amount, compressed_tx_out_size, decode_compressed_tx_out_script, decode_flags,
-    decompress_tx_out_amount, deserialize_vlq, put_compressed_tx_out, put_vlq, serialize_size_vlq,
+    append_compressed_tx_out, append_vlq, compress_tx_out_amount, compressed_tx_out_size,
+    decode_compressed_tx_out_script, decode_flags, decompress_tx_out_amount, deserialize_vlq,
+    put_compressed_tx_out, put_vlq, serialize_size_vlq,
 };
 use crate::error::{Error, deserialize_error};
 use crate::pkscript::PkScript;
@@ -111,6 +112,55 @@ pub fn deserialize_to_minimal_outputs(serialized: &[u8]) -> (Vec<MinimalOutput>,
     (min_outs, offset)
 }
 
+/// Zero-copy borrowed view of one decoded ticket minimal output, used by
+/// vote and revocation input validation to avoid allocating a `Vec<u8>` per
+/// commitment script.
+#[derive(Clone, Copy, Debug)]
+pub(crate) struct MinimalOutputRef<'a> {
+    pub(crate) value: i64,
+    pub(crate) pk_script: &'a [u8],
+}
+
+/// Zero-copy decode of serialized minimal outputs into a caller-supplied
+/// slice buffer (or fallback `Vec` when a ticket has more than 32 outputs).
+#[allow(
+    clippy::arithmetic_side_effects,
+    reason = "offset <= serialized.len(): it grows only by bytes consumed from serialized[offset..]"
+)]
+pub(crate) fn deserialize_to_minimal_outputs_refs_into<'a>(
+    serialized: &'a [u8],
+    inline: &mut [MinimalOutputRef<'a>; 32],
+    overflow: &mut Vec<MinimalOutputRef<'a>>,
+) -> usize {
+    let (num_outputs, mut offset) = deserialize_vlq(serialized);
+    let count = num_outputs as usize;
+    overflow.clear();
+    if count > inline.len() {
+        overflow.reserve(count);
+    }
+    for i in 0..count {
+        let (amount_comp, bytes_read) = deserialize_vlq(&serialized[offset..]);
+        let amount = decompress_tx_out_amount(amount_comp);
+        offset += bytes_read;
+        let (_version, bytes_read) = deserialize_vlq(&serialized[offset..]);
+        offset += bytes_read;
+        let (script_size, bytes_read) = deserialize_vlq(&serialized[offset..]);
+        offset += bytes_read;
+        let pk_script = &serialized[offset..offset.wrapping_add(script_size as usize)];
+        offset += script_size as usize;
+        let item = MinimalOutputRef {
+            value: amount as i64,
+            pk_script,
+        };
+        if count <= inline.len() {
+            inline[i] = item;
+        } else {
+            overflow.push(item);
+        }
+    }
+    count
+}
+
 // ----------------------------------------------------------------------
 // Block index entries.
 // ----------------------------------------------------------------------
@@ -128,14 +178,21 @@ pub struct BlockIndexEntry {
     pub vote_info: Vec<(u32, u16)>,
 }
 
+/// Stack-allocated 36-byte block index / block row key: big-endian height
+/// followed by the 32-byte block hash.
+#[inline]
+pub(crate) fn block_index_key_arr(block_hash: &Hash, block_height: u32) -> [u8; HASH_SIZE + 4] {
+    let mut key = [0u8; HASH_SIZE + 4];
+    key[0..4].copy_from_slice(&block_height.to_be_bytes());
+    key[4..36].copy_from_slice(&block_hash.0);
+    key
+}
+
 /// The key for an entry in the block index bucket: big-endian height
 /// followed by the block hash, so entries iterate by height (dcrd
 /// `blockIndexKey`).
 pub fn block_index_key(block_hash: &Hash, block_height: u32) -> Vec<u8> {
-    let mut key = Vec::with_capacity(HASH_SIZE + 4);
-    key.extend_from_slice(&block_height.to_be_bytes());
-    key.extend_from_slice(&block_hash.0);
-    key
+    block_index_key_arr(block_hash, block_height).to_vec()
 }
 
 /// The serialized size of the block index entry (dcrd
@@ -402,26 +459,31 @@ pub fn decode_spent_tx_out(
     Ok((stxo, offset))
 }
 
+/// Serialize a spend journal entry in reverse order into a caller-supplied
+/// reusable buffer in a single pass, returning `false` when `stxos` is empty.
+pub(crate) fn serialize_spend_journal_entry_into(stxos: &[SpentTxOut], out: &mut Vec<u8>) -> bool {
+    out.clear();
+    if stxos.is_empty() {
+        return false;
+    }
+    const HAS_AMOUNT: bool = false;
+    for stxo in stxos.iter().rev() {
+        let flags = encoded_flags(stxo);
+        append_vlq(out, u64::from(flags));
+        append_compressed_tx_out(out, 0, stxo.script_version, &stxo.pk_script, HAS_AMOUNT);
+        if let Some(min_outs) = &stxo.ticket_min_outs {
+            out.extend_from_slice(min_outs);
+        }
+    }
+    true
+}
+
 /// Serialize a spend journal entry: all stxos serialized in reverse
 /// order (dcrd `serializeSpendJournalEntry`); empty input yields
 /// `None` (dcrd returns nil).
 pub fn serialize_spend_journal_entry(stxos: &[SpentTxOut]) -> Option<Vec<u8>> {
-    if stxos.is_empty() {
-        return None;
-    }
-
-    let size: usize = stxos.iter().map(spent_tx_out_serialize_size).sum();
-    let mut serialized = vec![0u8; size];
-    let mut offset = 0;
-    #[allow(
-        clippy::arithmetic_side_effects,
-        reason = "offset <= size: each put_spent_tx_out writes inside serialized[offset..]"
-    )]
-    for stxo in stxos.iter().rev() {
-        offset += put_spent_tx_out(&mut serialized[offset..], stxo);
-    }
-    debug_assert_eq!(offset, size);
-    Some(serialized)
+    let mut serialized = Vec::new();
+    serialize_spend_journal_entry_into(stxos, &mut serialized).then_some(serialized)
 }
 
 /// Decode a spend journal entry against the transactions it spends for

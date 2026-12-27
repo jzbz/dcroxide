@@ -236,14 +236,74 @@ pub fn hash_h(b: &[u8]) -> Hash {
     Hash(dcroxide_crypto::blake256::sum256(b))
 }
 
+/// BLAKE-256 of a fixed 36-byte input as a [`Hash`](struct@Hash).
+#[inline]
+pub fn hash_36(b: &[u8; 36]) -> Hash {
+    Hash(dcroxide_crypto::blake256::sum256_36(b))
+}
+
+/// BLAKE-256 of a fixed 64-byte input (merkle pair / `tx_hash_full`) as a [`Hash`](struct@Hash).
+#[inline]
+pub fn hash_64(b: &[u8; 64]) -> Hash {
+    Hash(dcroxide_crypto::blake256::sum256_64(b))
+}
+
+/// BLAKE-256 of a fixed 68-byte input (`SigHash` preimage) as raw bytes.
+#[inline]
+pub fn hash_b_68(b: &[u8; 68]) -> [u8; HASH_SIZE] {
+    dcroxide_crypto::blake256::sum256_68(b)
+}
+
+/// BLAKE-256 of a fixed 188-byte input (`Hash256PRNG` IV) as a [`Hash`](struct@Hash).
+#[inline]
+pub fn hash_188(b: &[u8; 188]) -> Hash {
+    Hash(dcroxide_crypto::blake256::sum256_188(b))
+}
+
+/// Number of 64-byte BLAKE-256 compression blocks required for an input of `len` bytes.
+#[inline]
+pub fn compression_blocks(len: usize) -> usize {
+    dcroxide_crypto::blake256::compression_blocks(len)
+}
+
 /// BLAKE-256 of eight fixed-size byte arrays simultaneously, returning eight [`struct@Hash`]es.
 pub fn hash_array_x8<const N: usize>(inputs: &[[u8; N]; 8]) -> [Hash; 8] {
     dcroxide_crypto::blake256::sum256_array_x8(inputs).map(Hash)
 }
 
+/// BLAKE-256 of four fixed-size byte arrays simultaneously, returning four [`struct@Hash`]es.
+pub fn hash_array_x4<const N: usize>(inputs: &[[u8; N]; 4]) -> [Hash; 4] {
+    dcroxide_crypto::blake256::sum256_array_x4(inputs).map(Hash)
+}
+
+/// BLAKE-256 of eight 64-byte pairs simultaneously without staging buffers.
+pub fn hash_pairs64_x8(inputs: &[[u8; 64]; 8]) -> [Hash; 8] {
+    dcroxide_crypto::blake256::sum256_pairs64_x8(inputs).map(Hash)
+}
+
+/// BLAKE-256 of four 64-byte pairs simultaneously without staging buffers.
+pub fn hash_pairs64_x4(inputs: &[[u8; 64]; 4]) -> [Hash; 4] {
+    dcroxide_crypto::blake256::sum256_pairs64_x4(inputs).map(Hash)
+}
+
+/// BLAKE-256 of eight slices that all require `num_blocks` compression blocks.
+pub fn hash_equal_blocks_x8(inputs: [&[u8]; 8], num_blocks: usize) -> [Hash; 8] {
+    dcroxide_crypto::blake256::sum256_equal_blocks_x8(inputs, num_blocks).map(Hash)
+}
+
+/// BLAKE-256 of four slices that all require `num_blocks` compression blocks.
+pub fn hash_equal_blocks_x4(inputs: [&[u8]; 4], num_blocks: usize) -> [Hash; 4] {
+    dcroxide_crypto::blake256::sum256_equal_blocks_x4(inputs, num_blocks).map(Hash)
+}
+
 /// BLAKE-256 of eight arbitrary-length byte slices simultaneously, returning eight [`struct@Hash`]es.
 pub fn hash_slices_x8(inputs: [&[u8]; 8]) -> [Hash; 8] {
     dcroxide_crypto::blake256::sum256_slices_x8(inputs).map(Hash)
+}
+
+/// BLAKE-256 of four arbitrary-length byte slices simultaneously, returning four [`struct@Hash`]es.
+pub fn hash_slices_x4(inputs: [&[u8]; 4]) -> [Hash; 4] {
+    dcroxide_crypto::blake256::sum256_slices_x4(inputs).map(Hash)
 }
 
 #[cfg(test)]

@@ -1302,22 +1302,95 @@ pub fn for_each_extracted_addr_hash(
         slice.try_into().expect("20-byte hash slice")
     }
 
-    if let Some(h) = extract_pub_key_hash_v0(pk_script) {
-        emit(ExtractedAddrHash::PubKeyHashEcdsaSecp256k1(to_20(h)));
-        return ScriptType::PubKeyHashEcdsaSecp256k1;
+    // Length-dispatched O(1) fast paths covering >99.9% of Decred outputs
+    // (P2PKH 25B, P2SH 23B, stake P2PKH / alt-sig P2PKH 26B, stake P2SH 24B,
+    // OP_RETURN / SStx commitments, TAdd 1B).
+    match pk_script.len() {
+        25 => {
+            if let Some(h) = extract_pub_key_hash_v0(pk_script) {
+                emit(ExtractedAddrHash::PubKeyHashEcdsaSecp256k1(to_20(h)));
+                return ScriptType::PubKeyHashEcdsaSecp256k1;
+            }
+        }
+        26 => {
+            if let Some(h) = extract_stake_gen_pub_key_hash_v0(pk_script) {
+                emit(ExtractedAddrHash::PubKeyHashEcdsaSecp256k1(to_20(h)));
+                return ScriptType::StakeGenPubKeyHash;
+            }
+            if let Some(h) = extract_stake_submission_pub_key_hash_v0(pk_script) {
+                emit(ExtractedAddrHash::PubKeyHashEcdsaSecp256k1(to_20(h)));
+                return ScriptType::StakeSubmissionPubKeyHash;
+            }
+            if let Some(h) = extract_stake_change_pub_key_hash_v0(pk_script) {
+                emit(ExtractedAddrHash::PubKeyHashEcdsaSecp256k1(to_20(h)));
+                return ScriptType::StakeChangePubKeyHash;
+            }
+            if let Some(h) = extract_stake_revocation_pub_key_hash_v0(pk_script) {
+                emit(ExtractedAddrHash::PubKeyHashEcdsaSecp256k1(to_20(h)));
+                return ScriptType::StakeRevocationPubKeyHash;
+            }
+            if let Some(h) = extract_pub_key_hash_schnorr_secp256k1_v0(pk_script) {
+                emit(ExtractedAddrHash::PubKeyHashSchnorrSecp256k1(to_20(h)));
+                return ScriptType::PubKeyHashSchnorrSecp256k1;
+            }
+            if let Some(h) = extract_pub_key_hash_ed25519_v0(pk_script) {
+                emit(ExtractedAddrHash::PubKeyHashEd25519(to_20(h)));
+                return ScriptType::PubKeyHashEd25519;
+            }
+            if let Some(h) = extract_treasury_gen_pub_key_hash_v0(pk_script) {
+                emit(ExtractedAddrHash::PubKeyHashEcdsaSecp256k1(to_20(h)));
+                return ScriptType::TreasuryGenPubKeyHash;
+            }
+        }
+        23 => {
+            if let Some(h) = extract_script_hash_v0(pk_script) {
+                emit(ExtractedAddrHash::ScriptHash(to_20(h)));
+                return ScriptType::ScriptHash;
+            }
+        }
+        24 => {
+            if let Some(h) = extract_stake_submission_script_hash_v0(pk_script) {
+                emit(ExtractedAddrHash::ScriptHash(to_20(h)));
+                return ScriptType::StakeSubmissionScriptHash;
+            }
+            if let Some(h) = extract_stake_gen_script_hash_v0(pk_script) {
+                emit(ExtractedAddrHash::ScriptHash(to_20(h)));
+                return ScriptType::StakeGenScriptHash;
+            }
+            if let Some(h) = extract_stake_change_script_hash_v0(pk_script) {
+                emit(ExtractedAddrHash::ScriptHash(to_20(h)));
+                return ScriptType::StakeChangeScriptHash;
+            }
+            if let Some(h) = extract_stake_revocation_script_hash_v0(pk_script) {
+                emit(ExtractedAddrHash::ScriptHash(to_20(h)));
+                return ScriptType::StakeRevocationScriptHash;
+            }
+            if let Some(h) = extract_treasury_gen_script_hash_v0(pk_script) {
+                emit(ExtractedAddrHash::ScriptHash(to_20(h)));
+                return ScriptType::TreasuryGenScriptHash;
+            }
+        }
+        1 => {
+            if pk_script[0] == OP_RETURN {
+                return ScriptType::NullData;
+            }
+            if pk_script[0] == OP_TADD {
+                return ScriptType::TreasuryAdd;
+            }
+            return ScriptType::NonStandard;
+        }
+        0 => return ScriptType::NonStandard,
+        _ => {
+            if pk_script[0] == OP_RETURN {
+                return if is_null_data_script_v0(pk_script) {
+                    ScriptType::NullData
+                } else {
+                    ScriptType::NonStandard
+                };
+            }
+        }
     }
-    if let Some(h) = extract_script_hash_v0(pk_script) {
-        emit(ExtractedAddrHash::ScriptHash(to_20(h)));
-        return ScriptType::ScriptHash;
-    }
-    if let Some(h) = extract_pub_key_hash_ed25519_v0(pk_script) {
-        emit(ExtractedAddrHash::PubKeyHashEd25519(to_20(h)));
-        return ScriptType::PubKeyHashEd25519;
-    }
-    if let Some(h) = extract_pub_key_hash_schnorr_secp256k1_v0(pk_script) {
-        emit(ExtractedAddrHash::PubKeyHashSchnorrSecp256k1(to_20(h)));
-        return ScriptType::PubKeyHashSchnorrSecp256k1;
-    }
+
     if let Some(data) = extract_compressed_pub_key_v0(pk_script) {
         if dcroxide_dcrec::secp256k1::PublicKey::is_valid_compressed(data) {
             emit(ExtractedAddrHash::PubKeyHashEcdsaSecp256k1(
@@ -1353,51 +1426,8 @@ pub fn for_each_extracted_addr_hash(
     }) {
         return ScriptType::MultiSig;
     }
-    if let Some(h) = extract_stake_submission_pub_key_hash_v0(pk_script) {
-        emit(ExtractedAddrHash::PubKeyHashEcdsaSecp256k1(to_20(h)));
-        return ScriptType::StakeSubmissionPubKeyHash;
-    }
-    if let Some(h) = extract_stake_submission_script_hash_v0(pk_script) {
-        emit(ExtractedAddrHash::ScriptHash(to_20(h)));
-        return ScriptType::StakeSubmissionScriptHash;
-    }
-    if let Some(h) = extract_stake_gen_pub_key_hash_v0(pk_script) {
-        emit(ExtractedAddrHash::PubKeyHashEcdsaSecp256k1(to_20(h)));
-        return ScriptType::StakeGenPubKeyHash;
-    }
-    if let Some(h) = extract_stake_gen_script_hash_v0(pk_script) {
-        emit(ExtractedAddrHash::ScriptHash(to_20(h)));
-        return ScriptType::StakeGenScriptHash;
-    }
-    if let Some(h) = extract_stake_revocation_pub_key_hash_v0(pk_script) {
-        emit(ExtractedAddrHash::PubKeyHashEcdsaSecp256k1(to_20(h)));
-        return ScriptType::StakeRevocationPubKeyHash;
-    }
-    if let Some(h) = extract_stake_revocation_script_hash_v0(pk_script) {
-        emit(ExtractedAddrHash::ScriptHash(to_20(h)));
-        return ScriptType::StakeRevocationScriptHash;
-    }
-    if let Some(h) = extract_stake_change_pub_key_hash_v0(pk_script) {
-        emit(ExtractedAddrHash::PubKeyHashEcdsaSecp256k1(to_20(h)));
-        return ScriptType::StakeChangePubKeyHash;
-    }
-    if let Some(h) = extract_stake_change_script_hash_v0(pk_script) {
-        emit(ExtractedAddrHash::ScriptHash(to_20(h)));
-        return ScriptType::StakeChangeScriptHash;
-    }
     if is_null_data_script_v0(pk_script) {
         return ScriptType::NullData;
-    }
-    if is_treasury_add_script_v0(pk_script) {
-        return ScriptType::TreasuryAdd;
-    }
-    if let Some(h) = extract_treasury_gen_pub_key_hash_v0(pk_script) {
-        emit(ExtractedAddrHash::PubKeyHashEcdsaSecp256k1(to_20(h)));
-        return ScriptType::TreasuryGenPubKeyHash;
-    }
-    if let Some(h) = extract_treasury_gen_script_hash_v0(pk_script) {
-        emit(ExtractedAddrHash::ScriptHash(to_20(h)));
-        return ScriptType::TreasuryGenScriptHash;
     }
     ScriptType::NonStandard
 }

@@ -94,6 +94,29 @@ impl BitWriter {
         self.put(data & (u64::MAX >> (64 - n)), n);
     }
 
+    /// Append a Golomb-Rice coded value (`quotient` ones, a zero bit,
+    /// then the `b` low bits of `remainder`) in a single shift+OR when the
+    /// entire symbol fits in one 64-bit word.
+    #[inline]
+    #[allow(
+        clippy::arithmetic_side_effects,
+        reason = "b <= 32 is asserted by callers; quotient + 1 + b <= 64 guarantees (1u64 << quotient) does not overflow and total_bits is in 1..=64"
+    )]
+    pub(crate) fn write_golomb_rice(&mut self, quotient: u64, remainder: u64, b: u32) {
+        debug_assert!(b <= 32);
+        let q_bits = quotient.saturating_add(1);
+        let total = q_bits.saturating_add(u64::from(b));
+        if total <= 64 {
+            let total_u32 = total as u32;
+            let ones = (1u64 << quotient) - 1;
+            let combined = (ones << (b + 1)) | remainder;
+            self.put(combined, total_u32);
+        } else {
+            self.write_unary(quotient);
+            self.write_n_bits(remainder, b);
+        }
+    }
+
     /// The bytes the writer was made with followed by the bitstream,
     /// its final byte padded with zero bits.
     pub(crate) fn finish(mut self) -> Vec<u8> {
@@ -125,27 +148,67 @@ impl<'a> BitReader<'a> {
 
     /// Read a unary-encoded quantity: the count of one bits before the
     /// terminating zero bit (dcrd `readUnary`).
+    #[inline]
+    #[allow(
+        clippy::arithmetic_side_effects,
+        reason = "value counts one bits of an in-memory byte slice; leading_zeros on a u8 is <= 8; bit positions stay within 0..8"
+    )]
     pub(crate) fn read_unary(&mut self) -> Result<u64, ()> {
         let mut value: u64 = 0;
-        loop {
-            if self.bytes.is_empty() {
-                return Err(());
-            }
-            #[allow(
-                clippy::arithmetic_side_effects,
-                reason = "value counts one bits of an in-memory byte slice: reaching u64::MAX would take 2^61 bytes (2 EiB), beyond any address space"
-            )]
-            while self.next != 0 {
-                let bit = self.bytes[0] & self.next;
-                self.next >>= 1;
-                if bit == 0 {
+        if self.bytes.is_empty() {
+            return Err(());
+        }
+        // Fast path for byte-aligned reads (skip 0xFF runs and use CLZ).
+        if self.next == 1 << 7 {
+            while let Some(&b) = self.bytes.first() {
+                if b == 0xff {
+                    value += 8;
+                    self.bytes = &self.bytes[1..];
+                } else {
+                    let ones = (!b).leading_zeros();
+                    value += u64::from(ones);
+                    let consumed = ones + 1; // include terminating zero bit
+                    if consumed == 8 {
+                        self.bytes = &self.bytes[1..];
+                        self.next = 1 << 7;
+                    } else {
+                        self.next = 1u8 << (7 - consumed);
+                    }
                     return Ok(value);
                 }
-                value += 1;
             }
-            self.bytes = &self.bytes[1..];
-            self.next = 1 << 7;
+            return Err(());
         }
+        // Partial leading byte.
+        while self.next != 0 {
+            let bit = self.bytes[0] & self.next;
+            self.next >>= 1;
+            if bit == 0 {
+                return Ok(value);
+            }
+            value += 1;
+        }
+        self.bytes = &self.bytes[1..];
+        self.next = 1 << 7;
+        // Finish with byte-aligned CLZ loop.
+        while let Some(&b) = self.bytes.first() {
+            if b == 0xff {
+                value += 8;
+                self.bytes = &self.bytes[1..];
+            } else {
+                let ones = (!b).leading_zeros();
+                value += u64::from(ones);
+                let consumed = ones + 1;
+                if consumed == 8 {
+                    self.bytes = &self.bytes[1..];
+                    self.next = 1 << 7;
+                } else {
+                    self.next = 1u8 << (7 - consumed);
+                }
+                return Ok(value);
+            }
+        }
+        Err(())
     }
 
     /// Read n bits as an unsigned integer, most significant bit first

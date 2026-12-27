@@ -4,7 +4,7 @@
 
 use alloc::vec::Vec;
 
-use dcroxide_chainhash::{HASH_SIZE, Hash, hash_h};
+use dcroxide_chainhash::{HASH_SIZE, Hash, hash_64};
 
 /// Masks used to calculate floor(log2(x)) of a u32 in five constant
 /// steps, derived from `(2^(2^x) - 1) * (2^(2^x))` for x in 4..0 (dcrd
@@ -104,7 +104,7 @@ pub fn generate_inclusion_proof(leaves: &[Hash], mut leaf_index: u32) -> Vec<Has
             }
             buf[..HASH_SIZE].copy_from_slice(&left_leaf.0);
             buf[HASH_SIZE..].copy_from_slice(&right_leaf.0);
-            leaves[i as usize] = hash_h(&buf);
+            leaves[i as usize] = hash_64(&buf);
         }
         len >>= 1;
         leaf_index = half_leaf_index;
@@ -148,7 +148,7 @@ pub fn verify_inclusion_proof(
             buf[..HASH_SIZE].copy_from_slice(&intermediate.0);
             buf[HASH_SIZE..].copy_from_slice(&sibling.0);
         }
-        intermediate = hash_h(&buf);
+        intermediate = hash_64(&buf);
 
         leaf_index >>= 1;
     }

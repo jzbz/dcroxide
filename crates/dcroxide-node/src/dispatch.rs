@@ -2910,6 +2910,9 @@ impl ServerPeerHandler {
             actions
         });
         self.read_ahead_wanted = wanted;
+        if let ArrivedBlock::Hashed(hashed) = block {
+            dcroxide_blockchain::retire_hashed_block(hashed);
+        }
         ServeSignal::Continue
     }
 
@@ -3086,6 +3089,26 @@ impl ServerPeerHandler {
             }
             Message::Inv(inv) => self.on_inv(inv),
             Message::Headers(headers) => {
+                // Stage-0 header sync pipelining: when a full 2,000-header
+                // batch arrives from the sync peer before headers are synced,
+                // dispatch the next `getheaders` immediately so network RTT
+                // overlaps local PoW validation and block-index persistence.
+                if let Some(id) = self.sync_peer_id {
+                    let spec_msg = {
+                        let mut manager =
+                            self.ctx.sync_manager.lock().expect("sync manager poisoned");
+                        manager.speculative_next_getheaders(id, headers)
+                    };
+                    if let Some(msg) = spec_msg
+                        && !outbound.try_queue(msg.clone())
+                    {
+                        let mut exclude = std::collections::BTreeSet::new();
+                        exclude.insert(id);
+                        let mut manager =
+                            self.ctx.sync_manager.lock().expect("sync manager poisoned");
+                        let _ = manager.on_request_not_sent(id, &msg, &exclude);
+                    }
+                }
                 self.drive_sync(|manager, id| manager.on_headers(id, headers));
                 ServeSignal::Continue
             }

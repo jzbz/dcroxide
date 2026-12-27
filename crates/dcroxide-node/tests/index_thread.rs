@@ -228,7 +228,10 @@ fn a_key_the_pool_adds_after_a_connect_is_queued_waits_for_the_next_connect() {
 /// height that skips one, so the tip reaches three only that way.
 #[test]
 fn a_full_queue_blocks_the_sender_until_the_index_thread_catches_up() {
-    assert_eq!(INDEX_NTFN_BUFFER_SIZE, 128, "dcrd's bufferSize");
+    assert_eq!(
+        INDEX_NTFN_BUFFER_SIZE, 512,
+        "index notification buffer size"
+    );
 
     let rig = rig(1);
     let notifier = rig.thread.notifier();

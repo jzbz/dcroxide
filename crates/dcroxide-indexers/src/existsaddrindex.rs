@@ -698,12 +698,22 @@ impl ExistsAddrIndex {
         used_addrs.sort_unstable();
         used_addrs.dedup();
         let part = self.store.partitioner();
+        // Partition keys 4 at a time via SIMD SipHash-2-4, then filter.
+        let mut tagged: Vec<(u8, [u8; ADDR_KEY_SIZE])> = Vec::with_capacity(used_addrs.len());
+        let (chunks, rem) = used_addrs.as_chunks::<4>();
+        for chunk in chunks {
+            let ps = part.of_x4(chunk);
+            for (p, k) in ps.into_iter().zip(*chunk) {
+                tagged.push((p, k));
+            }
+        }
+        for &k in rem {
+            tagged.push((part.of(&k), k));
+        }
         // Sorted by partition, so the hook takes each partition's lock
         // once and hashes nothing under the writer semaphore; and with the
         // versions, so it searches only the partitions changed since.
-        self.store
-            .mem
-            .filter(used_addrs.into_iter().map(|k| (part.of(&k), k)))
+        self.store.mem.filter(tagged)
     }
 
     /// A connect's work for `block` that needs no transaction, with

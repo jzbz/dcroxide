@@ -53,6 +53,33 @@ pub use dcroxide_chaincfg::{
     VOTE_ID_TREASURY,
 };
 
+/// Number of statically known consensus agenda IDs backed by fixed array
+/// slots on `NodeStore`.
+pub(crate) const KNOWN_AGENDA_COUNT: usize = 14;
+
+/// Map a statically known consensus agenda vote ID to its fixed array slot in
+/// `0..KNOWN_AGENDA_COUNT`, or `None` for custom/test agenda IDs.
+#[inline]
+pub(crate) fn known_agenda_slot(id: &str) -> Option<usize> {
+    match id {
+        VOTE_ID_MAX_BLOCK_SIZE => Some(0),
+        VOTE_ID_SDIFF_ALGORITHM => Some(1),
+        VOTE_ID_LN_SUPPORT => Some(2),
+        VOTE_ID_LN_FEATURES => Some(3),
+        VOTE_ID_FIX_LN_SEQ_LOCKS => Some(4),
+        VOTE_ID_HEADER_COMMITMENTS => Some(5),
+        VOTE_ID_TREASURY => Some(6),
+        VOTE_ID_REVERT_TREASURY_POLICY => Some(7),
+        VOTE_ID_EXPLICIT_VERSION_UPGRADES => Some(8),
+        VOTE_ID_AUTO_REVOCATIONS => Some(9),
+        VOTE_ID_CHANGE_SUBSIDY_SPLIT => Some(10),
+        VOTE_ID_BLAKE3_POW => Some(11),
+        VOTE_ID_CHANGE_SUBSIDY_SPLIT_R2 => Some(12),
+        VOTE_ID_MAX_TREASURY_SPEND => Some(13),
+        _ => None,
+    }
+}
+
 /// The IDs of every agenda that influences consensus behavior, in the
 /// order dcrd lists them (dcrd `requiredAgendaIDs`, `agendas.go:35-49`).
 ///

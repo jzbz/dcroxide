@@ -31,6 +31,7 @@
 extern crate std;
 
 pub mod blake256;
+pub mod blake3_header;
 #[cfg(feature = "rand")]
 pub mod rand;
 pub mod ripemd160;

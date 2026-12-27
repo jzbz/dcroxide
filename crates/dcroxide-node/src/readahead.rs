@@ -281,7 +281,11 @@ impl<T: MsgTransport> MsgSource for InlineSource<'_, T> {
 /// else, so this bound is the bound on them too.  While the reader
 /// checks a frame it also holds that one block's serialization, which
 /// it lets go of before the block is queued.
-pub(crate) const READ_AHEAD_MAX_ITEMS: usize = 16;
+pub(crate) const READ_AHEAD_MAX_ITEMS: usize = 64;
+
+/// Maximum buffered wire bytes held across queued frames in [`Shared`] so a
+/// deeper item window stays memory-bounded even on maximum-size blocks.
+const READ_AHEAD_MAX_BYTES: u64 = 96 * 1024 * 1024;
 
 /// What the reader and the handler of one connection share.
 ///
@@ -311,9 +315,13 @@ pub(crate) struct Shared {
     ahead_guard: Option<Arc<dyn Fn() -> bool + Send + Sync>>,
 }
 
-/// Number of scoped worker threads decoding and hashing raw `block` frames in
-/// parallel while read-ahead is active.
-const BLOCK_HASH_WORKERS: usize = 3;
+/// Number of scoped worker threads decoding, hashing, and speculatively
+/// building filters for raw `block` frames in parallel while read-ahead is
+/// active.
+fn block_hash_workers() -> usize {
+    let cpus = std::thread::available_parallelism().map_or(4, |n| n.get());
+    (cpus / 4).clamp(3, 8)
+}
 
 /// One slot in [`State::queue`], ordered strictly by wire arrival sequence.
 enum Slot {
@@ -342,6 +350,8 @@ struct State {
     /// The frames read and not yet taken, oldest first (in-flight worker
     /// slots included so `queue.len() <= READ_AHEAD_MAX_ITEMS` always holds).
     queue: VecDeque<Slot>,
+    /// Approximate wire bytes currently held across `queue` slots.
+    queued_bytes: u64,
     /// Wire sequence number of `queue[0]`.
     head_seq: u64,
     /// Next sequence number to promote to [`Slot::Ready`].
@@ -412,6 +422,7 @@ impl Shared {
         Shared {
             state: Mutex::new(State {
                 queue: VecDeque::with_capacity(READ_AHEAD_MAX_ITEMS),
+                queued_bytes: 0,
                 head_seq: 0,
                 submit_seq: 0,
                 next_seq: 0,
@@ -479,7 +490,10 @@ impl Shared {
             }
             let ahead = self.refresh_ahead(&mut state);
             let early = ahead && after_block;
-            if early && state.queue.len() < READ_AHEAD_MAX_ITEMS {
+            if early
+                && state.queue.len() < READ_AHEAD_MAX_ITEMS
+                && state.queued_bytes < READ_AHEAD_MAX_BYTES
+            {
                 return Some(true);
             }
             if state.waiting_since.is_some() && state.queue.is_empty() {
@@ -527,7 +541,7 @@ impl Shared {
 
     /// Reserve an ordered [`Slot::Pending`] slot for a raw `"block"` frame
     /// about to be dispatched to a worker thread.
-    fn reserve_pending(&self) -> Option<u64> {
+    fn reserve_pending(&self, read_delta: u64) -> Option<u64> {
         let mut state = self.lock();
         if state.handler_gone || state.failed_seq.is_some() {
             return None;
@@ -536,6 +550,7 @@ impl Shared {
         let seq = state.next_seq;
         state.next_seq = state.next_seq.wrapping_add(1);
         state.queue.push_back(Slot::Pending);
+        state.queued_bytes = state.queued_bytes.saturating_add(read_delta);
         debug_assert!(state.queue.len() <= READ_AHEAD_MAX_ITEMS);
         state.note_queued();
         Some(seq)
@@ -701,6 +716,7 @@ impl Shared {
             let seq = state.next_seq;
             state.next_seq = seq.wrapping_add(1);
             state.submit_seq = state.next_seq;
+            state.queued_bytes = state.queued_bytes.saturating_add(item.read_delta);
             state.queue.push_back(Slot::Ready {
                 item,
                 ticket,
@@ -722,6 +738,7 @@ impl Shared {
             debug_assert!(!state.reader_done, "a frame behind the reader's last item");
             state.next_seq = state.next_seq.wrapping_add(1);
             let read_delta = item.read_delta;
+            state.queued_bytes = state.queued_bytes.saturating_add(read_delta);
             match item.result {
                 Ok(Received::Block(hashed)) => {
                     state
@@ -836,6 +853,10 @@ impl Shared {
                     unreachable!("checked Ready");
                 };
                 state.head_seq = state.head_seq.wrapping_add(1);
+                state.queued_bytes = state.queued_bytes.saturating_sub(item.read_delta);
+                if state.queue.is_empty() {
+                    state.queued_bytes = 0;
+                }
                 if ends_stream {
                     state.stream_ended = true;
                 }
@@ -1001,6 +1022,7 @@ impl Drop for ReaderExit<'_> {
 fn hash_decoded_block(
     block: dcroxide_wire::MsgBlock,
     frame: Option<BlockFrame>,
+    trusted_wire_bytes: bool,
     read_delta: u64,
     data_sanity: Option<DataSanityParams>,
     stats: &Stats,
@@ -1012,7 +1034,11 @@ fn hash_decoded_block(
     stats.block_bytes.fetch_add(read_delta, Ordering::Relaxed);
     if let Some(frame) = frame {
         let began = Instant::now();
-        let kept = hashed.keep_wire_bytes(frame.buf, frame.payload_at, frame.net.0);
+        let kept = if trusted_wire_bytes {
+            hashed.keep_decoded_wire_bytes(frame.buf, frame.payload_at, frame.net.0)
+        } else {
+            hashed.keep_wire_bytes(frame.buf, frame.payload_at, frame.net.0)
+        };
         add_nanos(&stats.record_nanos, began.elapsed());
         if kept {
             stats.records.fetch_add(1, Ordering::Relaxed);
@@ -1023,6 +1049,7 @@ fn hash_decoded_block(
         hashed.check_data_sanity(params);
         add_nanos(&stats.hash_nanos, began.elapsed());
     }
+    hashed.build_speculative_filter();
     hashed
 }
 
@@ -1052,6 +1079,7 @@ fn run_raw_block_job(job: RawBlockJob, shared: &Shared, stats: &Stats) {
             Ok(hash_decoded_block(
                 block,
                 Some(frame),
+                true,
                 job.read_delta,
                 shared.data_sanity,
                 stats,
@@ -1103,7 +1131,7 @@ fn reader_loop<R: FrameReader>(mut reader: R, shared: &Shared, stats: &Stats) {
                     break;
                 }
                 Ok(ReadFrame::RawBlock(raw)) => {
-                    let Some(seq) = shared.reserve_pending() else {
+                    let Some(seq) = shared.reserve_pending(read_delta) else {
                         break;
                     };
                     let job = RawBlockJob {
@@ -1116,10 +1144,11 @@ fn reader_loop<R: FrameReader>(mut reader: R, shared: &Shared, stats: &Stats) {
                     // spawn zero extra threads.  Only retain the sender when at
                     // least one worker actually spawned.
                     if workers.is_none() {
+                        let worker_count = block_hash_workers();
                         let (tx, rx) = mpsc::sync_channel::<RawBlockJob>(READ_AHEAD_MAX_ITEMS);
                         let rx = Arc::new(Mutex::new(rx));
-                        let mut handles = Vec::with_capacity(BLOCK_HASH_WORKERS);
-                        for idx in 0..BLOCK_HASH_WORKERS {
+                        let mut handles = Vec::with_capacity(worker_count);
+                        for idx in 0..worker_count {
                             let rx = Arc::clone(&rx);
                             match std::thread::Builder::new()
                                 .name(format!("peer-hasher-{idx}"))
@@ -1178,6 +1207,7 @@ fn reader_loop<R: FrameReader>(mut reader: R, shared: &Shared, stats: &Stats) {
                             let hashed = hash_decoded_block(
                                 block,
                                 frame,
+                                false,
                                 read_delta,
                                 shared.data_sanity,
                                 stats,

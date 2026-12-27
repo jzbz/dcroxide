@@ -46,7 +46,7 @@ pub const MAX_IN_FLIGHT_BLOCKS: usize = 16;
 /// however early it was read off the socket.  So each block ahead of a
 /// request is time against its deadline.  This count keeps that time
 /// small on a slow host.
-pub const BUDGET_WINDOW_BLOCKS: usize = 128;
+pub const BUDGET_WINDOW_BLOCKS: usize = 256;
 
 /// The most blocks the budgeted download window may be set to keep
 /// requested: the largest getdata that costs its sender no ban score.
@@ -78,11 +78,11 @@ pub const MAX_BUDGET_WINDOW_BLOCKS: usize = (MAX_INV_PER_MSG / 99) as usize;
 /// dcrd's at 0.09% ([`BlockWindow::Budget`] says what that costs).  The
 /// main network is the only one the budget was checked against, so the
 /// others do not get a larger one from their larger blocks.
-pub const MAX_BUDGET_WINDOW_BYTES: u64 = 3 * 1024 * 1024;
+pub const MAX_BUDGET_WINDOW_BYTES: u64 = 24 * 1024 * 1024;
 
 /// The number of maximum-size blocks the byte budget of the budgeted
-/// download window comes to: half of dcrd's window.
-const BUDGET_WINDOW_FULL_BLOCKS: usize = MAX_IN_FLIGHT_BLOCKS / 2;
+/// download window comes to (64 * 393,216 = 24 MiB on mainnet).
+const BUDGET_WINDOW_FULL_BLOCKS: usize = 64;
 
 /// The fewest blocks the budgeted download window asks for while at
 /// least [`MIN_IN_FLIGHT_BLOCKS`] are requested: the batch dcrd's own
@@ -2542,6 +2542,48 @@ impl<C: SyncChain, T: SyncTxPool, M: SyncMixPool> SyncManager<C, T, M> {
         }
     }
 
+    /// Speculatively build the next Stage-0 `getheaders` message for a full
+    /// `MAX_BLOCK_HEADERS_PER_MSG` batch from the active sync peer before
+    /// `on_headers` validates and persists the batch, overlapping network RTT
+    /// with local PoW and block-index validation.
+    ///
+    /// Records `prev_get_hdrs_begin` on the peer so `on_headers`'s own
+    /// follow-up `push_get_headers_msg` deduplicates cleanly.
+    pub fn speculative_next_getheaders(
+        &mut self,
+        peer_id: i32,
+        headers_msg: &MsgHeaders,
+    ) -> Option<Message> {
+        if self.shutdown || self.headers_synced || self.sync_peer != Some(peer_id) {
+            return None;
+        }
+        let headers = &headers_msg.headers;
+        if headers.len() != MAX_BLOCK_HEADERS_PER_MSG as usize {
+            return None;
+        }
+        let first = &headers[0];
+        if !self.cfg.chain.have_header(&first.prev_block) {
+            return None;
+        }
+        let last = headers.last()?;
+        let expected_last_height = first
+            .height
+            .wrapping_add(u32::try_from(headers.len().saturating_sub(1)).ok()?);
+        if last.height != expected_last_height {
+            return None;
+        }
+        let final_hash = last.block_hash();
+        let mut locator = Vec::with_capacity(3);
+        locator.push(final_hash);
+        locator.push(first.prev_block);
+        let (best_hash, _) = self.cfg.chain.best_header();
+        if best_hash != first.prev_block {
+            locator.push(best_hash);
+        }
+        let peer = self.peers.get_mut(&peer_id)?;
+        peer.push_get_headers_msg(locator, &Hash([0u8; 32]))
+    }
+
     /// Process a headers message received from a remote peer (dcrd
     /// `OnHeaders`).
     pub fn on_headers(&mut self, peer_id: i32, headers_msg: &MsgHeaders) -> Vec<Action> {
@@ -3864,30 +3906,30 @@ mod tests {
     #[test]
     fn budget_is_half_of_sixteen_maximum_blocks_and_the_count_is_clamped() {
         assert_eq!(MAX_BUDGET_WINDOW_BLOCKS, 505);
-        assert_eq!(MAX_BUDGET_WINDOW_BYTES, 8 * 393_216);
+        assert_eq!(MAX_BUDGET_WINDOW_BYTES, 64 * 393_216);
         assert_eq!(REFILL_BATCH_BLOCKS, 7);
         assert_eq!(
             BlockWindow::budget(393_216, BUDGET_WINDOW_BLOCKS),
             BlockWindow::Budget {
-                max_bytes: 3_145_728,
-                max_blocks: 128,
+                max_bytes: 25_165_824,
+                max_blocks: 256,
             }
         );
-        // A network of smaller blocks gets eight of its own.
+        // A network of smaller blocks gets 64 of its own.
         assert_eq!(
-            BlockWindow::budget(100_000, 128),
+            BlockWindow::budget(100_000, 256),
             BlockWindow::Budget {
-                max_bytes: 800_000,
-                max_blocks: 128,
+                max_bytes: 6_400_000,
+                max_blocks: 256,
             }
         );
         // A network of larger blocks gets no more than the main network.
         for max_block_size in [393_217, 1_000_000, 1_310_720, usize::MAX] {
             assert_eq!(
-                BlockWindow::budget(max_block_size, 128),
+                BlockWindow::budget(max_block_size, 256),
                 BlockWindow::Budget {
                     max_bytes: MAX_BUDGET_WINDOW_BYTES,
-                    max_blocks: 128,
+                    max_blocks: 256,
                 },
                 "{max_block_size}"
             );
@@ -3913,8 +3955,7 @@ mod tests {
 
     /// Halving a budgeted window halves its bytes and its count, the
     /// count never below dcrd's 16, where there is nothing more to
-    /// narrow: three halvings from the default and five from the widest
-    /// setting.  dcrd's window is never narrowed.
+    /// narrow.  dcrd's window is never narrowed.
     #[test]
     fn a_budgeted_window_is_halved_down_to_dcrds_count() {
         assert_eq!(WINDOW_RECOVERY_WINDOWS, 16);
@@ -3926,11 +3967,12 @@ mod tests {
         let default = BlockWindow::budget(393_216, BUDGET_WINDOW_BLOCKS);
         // (halvings, bytes, blocks, whether a further halving narrows it)
         let steps = [
-            (0, 3_145_728, 128, true),
-            (1, 1_572_864, 64, true),
-            (2, 786_432, 32, true),
-            (3, 393_216, 16, false),
-            (4, 196_608, 16, false),
+            (0, 25_165_824, 256, true),
+            (1, 12_582_912, 128, true),
+            (2, 6_291_456, 64, true),
+            (3, 3_145_728, 32, true),
+            (4, 1_572_864, 16, false),
+            (5, 786_432, 16, false),
         ];
         for (halvings, max_bytes, max_blocks, further) in steps {
             assert_eq!(
@@ -3952,7 +3994,7 @@ mod tests {
         ] {
             assert_eq!(
                 widest.narrowed(halvings),
-                window(3_145_728 >> halvings, max_blocks),
+                window(25_165_824 >> halvings, max_blocks),
                 "{halvings}"
             );
             assert_eq!(widest.can_narrow(halvings), further, "{halvings}");
@@ -3964,7 +4006,7 @@ mod tests {
         let seventeen = BlockWindow::budget(393_216, 17);
         assert!(seventeen.can_narrow(0));
         assert!(!seventeen.can_narrow(1));
-        assert_eq!(seventeen.narrowed(1), window(1_572_864, 16));
+        assert_eq!(seventeen.narrowed(1), window(12_582_912, 16));
 
         // More halvings than the limits have bits leave the floor.
         for halvings in [63, 64, 65, u32::MAX] {
@@ -4007,12 +4049,12 @@ mod tests {
             // Budget: fewer entries than the window holds, none included.
             (budget, false, 0, false, true),
             (budget, false, 1, false, true),
-            (budget, false, 127, false, true),
-            (budget, false, 128, false, false),
+            (budget, false, 255, false, true),
+            (budget, false, 256, false, false),
             (budget, false, 640, false, false),
             // Nothing more to learn from the chain.
             (budget, false, 0, true, false),
-            (budget, false, 127, true, false),
+            (budget, false, 255, true, false),
         ];
         for (window, changed, left, at_best, want) in cases {
             assert_eq!(

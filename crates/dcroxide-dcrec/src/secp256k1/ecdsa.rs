@@ -224,6 +224,16 @@ impl Signature {
         self.verify_detailed(hash, pub_key).accepts()
     }
 
+    /// Batch-verify ECDSA signatures while amortizing modular inversions
+    /// `s^-1 mod N` via Montgomery's trick, writing each verdict into `out`.
+    ///
+    /// # Panics
+    ///
+    /// If `items.len() != out.len()`.
+    pub fn verify_batch(items: &[(&Signature, &[u8; 32], &PublicKey)], out: &mut [bool]) {
+        super::backend::ecdsa_verify_batch_invs(items, out);
+    }
+
     /// dcrd's `Signature.Verify` (ecdsa/signature.go:169-294) step by step,
     /// returning the step that decides the verdict ([`VerifyStep::accepts`]
     /// is the verdict [`Signature::verify`] returns).  dcrd exports only
@@ -1043,6 +1053,35 @@ mod tests {
                 Some((want, code)),
                 "{name}"
             );
+        }
+    }
+
+    #[test]
+    fn verify_batch_matches_individual_verify() {
+        let mut sigs = Vec::new();
+        let mut hashes = Vec::new();
+        let mut pks = Vec::new();
+        for i in 1u8..=20 {
+            let mut kb = [0u8; 32];
+            kb[31] = i;
+            let sk = PrivateKey::from_bytes(&kb).expect("sk");
+            let pk = sk.public_key();
+            let mut h = dcroxide_crypto::blake256::sum256(&[i, 0x55, i.wrapping_mul(7)]);
+            let sig = sign(&sk, &h);
+            if i % 5 == 0 {
+                h[0] ^= 0x01; // deliberate failure
+            }
+            sigs.push(sig);
+            hashes.push(h);
+            pks.push(pk);
+        }
+        let items: Vec<_> = (0..sigs.len())
+            .map(|i| (&sigs[i], &hashes[i], &pks[i]))
+            .collect();
+        let mut out = vec![false; items.len()];
+        Signature::verify_batch(&items, &mut out);
+        for (i, &got) in out.iter().enumerate() {
+            assert_eq!(got, sigs[i].verify(&hashes[i], &pks[i]), "item {i}");
         }
     }
 }

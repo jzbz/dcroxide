@@ -31,6 +31,23 @@ impl<'a> Cursor<'a> {
         self.buf.len() - self.pos
     }
 
+    /// Remaining unread bytes.
+    #[inline]
+    pub(crate) fn rest(&self) -> &'a [u8] {
+        &self.buf[self.pos..]
+    }
+
+    /// Advance the cursor by `n` bytes (caller must ensure `n <= self.remaining()`).
+    #[inline]
+    #[allow(
+        clippy::arithmetic_side_effects,
+        reason = "debug-asserted n <= remaining(), so pos + n <= buf.len()"
+    )]
+    pub(crate) fn advance(&mut self, n: usize) {
+        debug_assert!(n <= self.remaining());
+        self.pos += n;
+    }
+
     /// Take `n` bytes as a slice.
     ///
     /// A short read fails the way dcrd's reads over a byte reader do:

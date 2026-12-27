@@ -2067,6 +2067,9 @@ fn start_preverification(cfg: &Config, chain: &Mutex<Chain>) {
         cfg.sig_cache_max_size,
         setting,
     );
+    if let Some(preverifier) = dcroxide_node::preverify::installed() {
+        preverifier.set_network(cfg.params.params.net);
+    }
     match (started_line(setting, started), setting) {
         (Some(line), PreverifySetting::Helpers(_)) => log_info(&line),
         (Some(line), _) => dcroxide_node::logging::debug("SRVR", &line),

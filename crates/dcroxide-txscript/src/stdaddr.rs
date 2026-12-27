@@ -142,8 +142,19 @@ fn encode_address_v0(data: &[u8], net_id: [u8; 2]) -> String {
 
 /// ripemd160(blake256(b)) (dcrd stdaddr `Hash160`).
 pub fn hash160(buf: &[u8]) -> [u8; HASH160_SIZE] {
-    let b256 = dcroxide_crypto::blake256::sum256(buf);
-    dcroxide_crypto::ripemd160::sum160(&b256)
+    dcroxide_crypto::ripemd160::hash160(buf)
+}
+
+/// 8-lane SIMD `ripemd160(blake256(pk))` for 33-byte compressed public keys.
+#[inline]
+pub fn hash160_33_x8(pks: &[[u8; 33]; 8]) -> [[u8; HASH160_SIZE]; 8] {
+    dcroxide_crypto::ripemd160::hash160_33_x8(pks)
+}
+
+/// 4-lane SIMD `ripemd160(blake256(pk))` for 33-byte compressed public keys.
+#[inline]
+pub fn hash160_33_x4(pks: &[[u8; 33]; 4]) -> [[u8; HASH160_SIZE]; 4] {
+    dcroxide_crypto::ripemd160::hash160_33_x4(pks)
 }
 
 /// A destination a transaction output may spend to (all supported version
@@ -221,6 +232,13 @@ pub fn new_address_pub_key_ecdsa_secp256k1_v0_raw(
     serialized_pub_key: &[u8],
     params: &dyn AddressParamsV0,
 ) -> Result<Address, AddrError> {
+    if dcroxide_dcrec::secp256k1::PublicKey::is_valid_compressed(serialized_pub_key) {
+        return Ok(Address::PubKeyEcdsaSecp256k1V0 {
+            pub_key_id: params.addr_id_pub_key_v0(),
+            pub_key_hash_id: params.addr_id_pub_key_hash_ecdsa_v0(),
+            serialized_pub_key: serialized_pub_key.to_vec(),
+        });
+    }
     if let Err(err) = dcroxide_dcrec::secp256k1::PublicKey::parse(serialized_pub_key) {
         return Err(make_error(
             AddrErrorKind::InvalidPubKey,
@@ -292,6 +310,13 @@ pub fn new_address_pub_key_schnorr_secp256k1_v0_raw(
     serialized_pub_key: &[u8],
     params: &dyn AddressParamsV0,
 ) -> Result<Address, AddrError> {
+    if dcroxide_dcrec::secp256k1::PublicKey::is_valid_compressed(serialized_pub_key) {
+        return Ok(Address::PubKeySchnorrSecp256k1V0 {
+            pub_key_id: params.addr_id_pub_key_v0(),
+            pub_key_hash_id: params.addr_id_pub_key_hash_schnorr_v0(),
+            serialized_pub_key: serialized_pub_key.to_vec(),
+        });
+    }
     if let Err(err) = dcroxide_dcrec::secp256k1::PublicKey::parse(serialized_pub_key) {
         return Err(make_error(
             AddrErrorKind::InvalidPubKey,

@@ -381,21 +381,28 @@ pub fn db_put_block_index_entry(
 /// and no row is looked up a second time.  Like dcrd's cursor walk,
 /// which never asks the iterator for an error, a store read fault ends
 /// the store's rows rather than failing the load.
-pub fn db_load_block_index(
+/// Like [`db_load_block_index`], also passing the 32-byte block hash from
+/// bytes `4..36` of the block-index key when the key has the canonical
+/// 36-byte `[height_be(4) || hash(32)]` shape so callers can avoid
+/// re-hashing every header on startup.
+pub(crate) fn db_load_block_index_with_hashes(
     tx: &Transaction,
-    mut fn_: impl FnMut(BlockIndexEntry) -> Result<(), ChainDbError>,
+    mut fn_: impl FnMut(Option<Hash>, BlockIndexEntry) -> Result<(), ChainDbError>,
 ) -> Result<(), ChainDbError> {
     let meta = tx.metadata();
     let bucket = meta
         .bucket(BLOCK_INDEX_BUCKET_NAME)
         .ok_or_else(|| ChainDbError::Corrupt("missing block index bucket".into()))?;
-    // `for_each` stops at a database error, so the first chain error is
-    // kept here and a stand-in database error ends the walk.
     let mut failed: Option<ChainDbError> = None;
-    let walked = bucket.for_each(|_k, row| {
+    let walked = bucket.for_each(|k, row| {
+        let key_hash = (k.len() == 36).then(|| {
+            let mut h = [0u8; 32];
+            h.copy_from_slice(&k[4..36]);
+            Hash(h)
+        });
         let res = decode_block_index_entry(row)
             .map_err(ChainDbError::from)
-            .and_then(|(entry, _)| fn_(entry));
+            .and_then(|(entry, _)| fn_(key_hash, entry));
         res.map_err(|e| {
             failed = Some(e);
             dcroxide_database::Error {
@@ -408,6 +415,21 @@ pub fn db_load_block_index(
         Some(e) => Err(e),
         None => Ok(walked?),
     }
+}
+
+/// Walk every block index entry in `tx` in ascending `(height, hash)` key
+/// order, invoking `fn_` for each decoded entry.
+pub fn db_load_block_index(
+    tx: &Transaction,
+    mut fn_: impl FnMut(BlockIndexEntry) -> Result<(), ChainDbError>,
+) -> Result<(), ChainDbError> {
+    db_load_block_index_with_hashes(tx, |_hash, entry| fn_(entry))
+}
+
+/// Stack-allocated 36-byte form of [`block_row_key`].
+#[inline]
+pub(crate) fn block_row_key_arr(block_hash: &Hash, block_height: u32) -> [u8; 36] {
+    crate::chainio::block_index_key_arr(block_hash, block_height)
 }
 
 /// The key of a block's row in the spend journal, GCS filter, header
@@ -440,7 +462,8 @@ pub fn db_put_spend_journal_entry(
     let bucket = meta
         .bucket(SPEND_JOURNAL_BUCKET_NAME)
         .ok_or_else(|| ChainDbError::Corrupt("missing spend journal bucket".into()))?;
-    Ok(bucket.put(&block_row_key(block_hash, block_height), serialized)?)
+    let key = block_row_key_arr(block_hash, block_height);
+    Ok(bucket.put(&key, serialized)?)
 }
 
 /// Fetch the serialized spend journal entry for a block, `Ok(None)` when
@@ -457,7 +480,8 @@ pub fn db_fetch_spend_journal_entry(
     let Some(bucket) = meta.bucket(SPEND_JOURNAL_BUCKET_NAME) else {
         return Ok(None);
     };
-    Ok(bucket.try_get(&block_row_key(block_hash, block_height))?)
+    let key = block_row_key_arr(block_hash, block_height);
+    Ok(bucket.try_get(&key)?)
 }
 
 /// Remove the spend journal entry for a block (dcrd
@@ -471,7 +495,8 @@ pub fn db_remove_spend_journal_entry(
     let bucket = meta
         .bucket(SPEND_JOURNAL_BUCKET_NAME)
         .ok_or_else(|| ChainDbError::Corrupt("missing spend journal bucket".into()))?;
-    Ok(bucket.delete(&block_row_key(block_hash, block_height))?)
+    let key = block_row_key_arr(block_hash, block_height);
+    Ok(bucket.delete(&key)?)
 }
 
 /// Store the version 2 GCS filter for a block (dcrd
@@ -486,7 +511,8 @@ pub fn db_put_gcs_filter(
     let bucket = meta
         .bucket(GCS_FILTER_BUCKET_NAME)
         .ok_or_else(|| ChainDbError::Corrupt("missing gcs filter bucket".into()))?;
-    Ok(bucket.put(&block_row_key(block_hash, block_height), filter.bytes())?)
+    let key = block_row_key_arr(block_hash, block_height);
+    Ok(bucket.put(&key, filter.bytes())?)
 }
 
 /// Fetch the version 2 GCS filter for a block, `None` when absent
@@ -521,7 +547,8 @@ pub fn db_fetch_raw_gcs_filter(
     let bucket = meta
         .bucket(GCS_FILTER_BUCKET_NAME)
         .ok_or_else(|| ChainDbError::Corrupt("missing gcs filter bucket".into()))?;
-    Ok(bucket.try_get(&block_row_key(block_hash, block_height))?)
+    let key = block_row_key_arr(block_hash, block_height);
+    Ok(bucket.try_get(&key)?)
 }
 
 /// Store the header commitment leaves for a block; nothing is
@@ -539,10 +566,8 @@ pub fn db_put_header_commitments(
     let bucket = meta
         .bucket(HEADER_CMTS_BUCKET_NAME)
         .ok_or_else(|| ChainDbError::Corrupt("missing header commitments bucket".into()))?;
-    Ok(bucket.put_owned(
-        &block_row_key(block_hash, block_height),
-        serialize_header_commitments(commitments),
-    )?)
+    let key = block_row_key_arr(block_hash, block_height);
+    Ok(bucket.put_owned(&key, serialize_header_commitments(commitments))?)
 }
 
 /// Fetch the header commitment leaves for a block (dcrd
@@ -556,7 +581,8 @@ pub fn db_fetch_header_commitments(
     let bucket = meta
         .bucket(HEADER_CMTS_BUCKET_NAME)
         .ok_or_else(|| ChainDbError::Corrupt("missing header commitments bucket".into()))?;
-    match bucket.try_get(&block_row_key(block_hash, block_height))? {
+    let key = block_row_key_arr(block_hash, block_height);
+    match bucket.try_get(&key)? {
         None => Ok(Vec::new()),
         Some(v) => Ok(deserialize_header_commitments(&v)?),
     }

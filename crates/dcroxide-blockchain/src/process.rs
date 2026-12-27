@@ -30,6 +30,7 @@ use dcroxide_wire::{MsgBlock, MsgTx, OutPoint};
 use crate::RuleError;
 use crate::blockhashes::{
     BlockMerkleLeaves, BlockMerkleRoots, BlockSigOps, BlockTxHashes, BlockTxTypes, HashedBlock,
+    SpeculativeFilter,
 };
 use crate::blockindex::{BlockIndex, BlockStatus, NodeId, NodeStore};
 use crate::chainio::SpentTxOut;
@@ -99,9 +100,58 @@ pub struct HeaderProof {
     pub proof_hashes: Vec<Hash>,
 }
 
-/// The default maximum UTXO-cache size (dcrd's
-/// `defaultUtxoCacheMaxSize` of 150 MiB, in bytes).
-const DEFAULT_UTXO_CACHE_MAX_BYTES: u64 = 150 * 1024 * 1024;
+/// The default maximum UTXO-cache size (450 MiB, in bytes).
+const DEFAULT_UTXO_CACHE_MAX_BYTES: u64 = 450 * 1024 * 1024;
+
+#[cfg(feature = "std")]
+#[allow(
+    dead_code,
+    reason = "variants hold owned allocations solely to be dropped off-thread"
+)]
+enum RetiredDrop {
+    Block(Arc<MsgBlock>),
+    Bytes(Vec<u8>),
+    StakeNode(Arc<StakeNode>),
+    HashedBlock(HashedBlock),
+}
+
+#[cfg(feature = "std")]
+fn drop_sender() -> Option<&'static std::sync::mpsc::SyncSender<RetiredDrop>> {
+    static TX: std::sync::OnceLock<Option<std::sync::mpsc::SyncSender<RetiredDrop>>> =
+        std::sync::OnceLock::new();
+    TX.get_or_init(|| {
+        let (tx, rx) = std::sync::mpsc::sync_channel::<RetiredDrop>(4096);
+        std::thread::Builder::new()
+            .name("chain-drop".into())
+            .spawn(move || {
+                while let Ok(item) = rx.recv() {
+                    drop(item);
+                }
+            })
+            .ok()
+            .map(|_| tx)
+    })
+    .as_ref()
+}
+
+#[cfg(feature = "std")]
+#[inline]
+fn retire_drop(item: RetiredDrop) {
+    if let Some(tx) = drop_sender() {
+        let _ = tx.try_send(item);
+    }
+}
+
+/// Hand a consumed [`HashedBlock`] to the background drop thread so freeing
+/// its decoded `MsgBlock` and wire buffer does not stall the block-processing
+/// thread.  If the channel is full or `std` is disabled, it is dropped
+/// immediately on the calling thread.
+pub fn retire_hashed_block(block: HashedBlock) {
+    #[cfg(feature = "std")]
+    retire_drop(RetiredDrop::HashedBlock(block));
+    #[cfg(not(feature = "std"))]
+    drop(block);
+}
 
 /// The size of an outpoint in dcrd's cache accounting (dcrd
 /// `outpointSize`, `unsafe.Sizeof(wire.OutPoint{})` on 64-bit).
@@ -243,8 +293,13 @@ pub struct UtxoCacheMap {
     len: usize,
     #[cfg(feature = "std")]
     removed_since_compact: [usize; UTXO_CACHE_SHARDS],
+    /// Bitmask of shards that may contain modified entries since the last flush.
+    #[cfg(feature = "std")]
+    dirty_shards: u64,
     #[cfg(not(feature = "std"))]
     entries: BTreeMap<UtxoKey, Option<UtxoEntry>>,
+    #[cfg(not(feature = "std"))]
+    dirty_hint: bool,
 }
 
 #[cfg_attr(not(feature = "std"), allow(clippy::derivable_impls))]
@@ -272,12 +327,14 @@ impl Default for UtxoCacheMap {
                 shard_seed,
                 len: 0,
                 removed_since_compact: [0; UTXO_CACHE_SHARDS],
+                dirty_shards: 0,
             }
         }
         #[cfg(not(feature = "std"))]
         {
             Self {
                 entries: BTreeMap::new(),
+                dirty_hint: false,
             }
         }
     }
@@ -357,11 +414,15 @@ impl UtxoCacheMap {
         #[cfg(feature = "std")]
         {
             let idx = self.shard_index(key);
-            self.shards[idx].get_mut(&UtxoKey(*key))
+            let slot = self.shards[idx].get_mut(&UtxoKey(*key))?;
+            self.dirty_shards |= 1u64 << idx;
+            Some(slot)
         }
         #[cfg(not(feature = "std"))]
         {
-            self.entries.get_mut(&UtxoKey(*key))
+            let slot = self.entries.get_mut(&UtxoKey(*key))?;
+            self.dirty_hint = true;
+            Some(slot)
         }
     }
 
@@ -373,9 +434,13 @@ impl UtxoCacheMap {
         key: OutPointKey,
         entry: Option<UtxoEntry>,
     ) -> Option<Option<UtxoEntry>> {
+        let is_dirty = entry.as_ref().is_some_and(UtxoEntry::is_modified);
         #[cfg(feature = "std")]
         {
             let idx = self.shard_index(&key);
+            if is_dirty {
+                self.dirty_shards |= 1u64 << idx;
+            }
             let prev = self.shards[idx].insert(UtxoKey(key), entry);
             if prev.is_none() {
                 self.len = self.len.saturating_add(1);
@@ -384,6 +449,9 @@ impl UtxoCacheMap {
         }
         #[cfg(not(feature = "std"))]
         {
+            if is_dirty {
+                self.dirty_hint = true;
+            }
             self.entries.insert(UtxoKey(key), entry)
         }
     }
@@ -395,6 +463,7 @@ impl UtxoCacheMap {
         #[cfg(feature = "std")]
         {
             let idx = self.shard_index(&key);
+            self.dirty_shards |= 1u64 << idx;
             match self.shards[idx].entry(UtxoKey(key)) {
                 UtxoKeyMapEntry::Occupied(slot) => slot.into_mut(),
                 UtxoKeyMapEntry::Vacant(slot) => {
@@ -405,6 +474,7 @@ impl UtxoCacheMap {
         }
         #[cfg(not(feature = "std"))]
         {
+            self.dirty_hint = true;
             self.entries.entry(UtxoKey(key)).or_insert(None)
         }
     }
@@ -421,8 +491,12 @@ impl UtxoCacheMap {
         {
             let idx = self.shard_index(&key);
             if let UtxoKeyMapEntry::Vacant(slot) = self.shards[idx].entry(UtxoKey(key)) {
+                let val = entry();
+                if val.as_ref().is_some_and(UtxoEntry::is_modified) {
+                    self.dirty_shards |= 1u64 << idx;
+                }
                 self.len = self.len.saturating_add(1);
-                slot.insert(entry());
+                slot.insert(val);
                 true
             } else {
                 false
@@ -433,11 +507,61 @@ impl UtxoCacheMap {
             if let alloc::collections::btree_map::Entry::Vacant(slot) =
                 self.entries.entry(UtxoKey(key))
             {
-                slot.insert(entry());
+                let val = entry();
+                if val.as_ref().is_some_and(UtxoEntry::is_modified) {
+                    self.dirty_hint = true;
+                }
+                slot.insert(val);
                 true
             } else {
                 false
             }
+        }
+    }
+
+    /// Whether any shard may hold modified entries since the last flush.
+    #[inline]
+    pub(crate) fn has_dirty(&self) -> bool {
+        #[cfg(feature = "std")]
+        {
+            self.dirty_shards != 0
+        }
+        #[cfg(not(feature = "std"))]
+        {
+            self.dirty_hint
+        }
+    }
+
+    /// Clear all dirty-shard hints after a flush clears every entry's
+    /// `UTXO_STATE_MODIFIED` bit.
+    #[inline]
+    pub(crate) fn clear_dirty_hints(&mut self) {
+        #[cfg(feature = "std")]
+        {
+            self.dirty_shards = 0;
+        }
+        #[cfg(not(feature = "std"))]
+        {
+            self.dirty_hint = false;
+        }
+    }
+
+    /// Iterate only shards marked dirty (skipping untouched shards on
+    /// frequent single-block caught-up flushes).
+    pub(crate) fn iter_dirty_shards(&self) -> impl Iterator<Item = (&UtxoKey, &Option<UtxoEntry>)> {
+        #[cfg(feature = "std")]
+        {
+            let mask = self.dirty_shards;
+            self.shards
+                .iter()
+                .enumerate()
+                .filter(move |(idx, _)| (mask & (1u64 << idx)) != 0)
+                .flat_map(|(_, shard)| shard.iter())
+        }
+        #[cfg(not(feature = "std"))]
+        {
+            let dirty = self.dirty_hint;
+            self.entries.iter().filter(move |_| dirty)
         }
     }
 
@@ -486,6 +610,7 @@ impl UtxoCacheMap {
     }
 
     /// Iterate over all `(UtxoKey, Option<UtxoEntry>)` slots in the cache.
+    #[cfg(test)]
     pub(crate) fn iter(&self) -> impl Iterator<Item = (&UtxoKey, &Option<UtxoEntry>)> {
         #[cfg(feature = "std")]
         {
@@ -559,6 +684,8 @@ struct AcceptedHashes {
     block_hash: Hash,
     sig_ops: Option<BlockSigOps>,
     tx_types: Arc<BlockTxTypes>,
+    reg_outputs_stake_op_clean: Option<(bool, bool)>,
+    speculative_filter: Option<Arc<SpeculativeFilter>>,
 }
 
 /// A committed filter as the chain's recent window shares it
@@ -757,6 +884,14 @@ pub struct Chain {
     treasury_balance_cache: BTreeMap<[u8; 32], (i64, i64)>,
     /// Insertion order for [`Self::treasury_balance_cache`] eviction.
     treasury_balance_cache_order: VecDeque<[u8; 32]>,
+    /// Bounded FIFO cache of decoded treasury spend votes `(tspend_hash, vote_bits)`
+    /// for blocks evicted from `blocks` during IBD so `tspend_vote_window` avoids
+    /// re-reading up to `TVI * multiplier` full block bodies from disk.
+    treasury_votes_cache: BTreeMap<[u8; 32], Arc<[(Hash, u8)]>>,
+    /// Insertion order for [`Self::treasury_votes_cache`] eviction.
+    treasury_votes_cache_order: VecDeque<[u8; 32]>,
+    /// Shared empty slice for blocks containing no treasury spend votes.
+    empty_treasury_votes: Arc<[(Hash, u8)]>,
     /// The blocks each treasury spend was mined in: the in-memory
     /// mirror of dcrd's tspend bucket.
     pub tspend_blocks: BTreeMap<[u8; 32], Vec<Hash>>,
@@ -1097,7 +1232,7 @@ pub struct OpenConfig {
 
 impl OpenConfig {
     /// The configuration [`Chain::open`] uses: no interrupt, no log
-    /// sink, and dcrd's default 150 MiB UTXO cache.
+    /// sink, and the default 450 MiB UTXO cache.
     pub fn new(assume_valid: Hash, allow_old_forks: bool, created_unix: u64) -> OpenConfig {
         OpenConfig {
             assume_valid,
@@ -1267,6 +1402,9 @@ impl Chain {
             treasury_state: BTreeMap::new(),
             treasury_balance_cache: BTreeMap::new(),
             treasury_balance_cache_order: VecDeque::new(),
+            treasury_votes_cache: BTreeMap::new(),
+            treasury_votes_cache_order: VecDeque::new(),
+            empty_treasury_votes: Arc::from([]),
             tspend_blocks: BTreeMap::new(),
             #[allow(
                 clippy::arithmetic_side_effects,
@@ -1797,19 +1935,25 @@ impl Chain {
         // Load the block index in height order, building each node as
         // its row is decoded rather than collecting the rows first, as
         // dcrd's `loadBlockIndex` walks its cursor
-        // (`chainio.go:1416-1509`).  Only the first entry is hashed
-        // here, for the genesis check; `new_node` hashes every other
-        // header once, as dcrd's `initBlockNode` does.
+        // (`chainio.go:1416-1509`).  Each block index key already carries
+        // the block hash in bytes 4..36, avoiding re-hashing every stored
+        // header on startup (verified with `debug_assert_eq!` in debug builds).
         let genesis_hash = params.genesis_block.header.block_hash();
         let mut first = true;
         let mut last_node: Option<NodeId> = None;
-        chaindb::db_load_block_index(tx, |entry| {
+        chaindb::db_load_block_index_with_hashes(tx, |key_hash, entry| {
+            let key_hash = key_hash.unwrap_or_else(|| entry.header.block_hash());
+            debug_assert_eq!(
+                entry.header.block_hash(),
+                key_hash,
+                "block index key hash disagreed with stored header"
+            );
             if first {
                 // The first entry is the genesis block, which the
                 // constructor already created, so there is nothing to
                 // add -- only the shape to check.
                 first = false;
-                if entry.header.block_hash() != genesis_hash {
+                if key_hash != genesis_hash {
                     return Err(chaindb::ChainDbError::Corrupt(
                         "expected first block index entry to be the genesis block".into(),
                     ));
@@ -1826,12 +1970,13 @@ impl Chain {
                     .lookup_node(&entry.header.prev_block)
                     .ok_or_else(|| {
                         chaindb::ChainDbError::Corrupt(format!(
-                            "could not find parent for block {}",
-                            entry.header.block_hash()
+                            "could not find parent for block {key_hash}"
                         ))
                     })?,
             };
-            let node = self.store.new_node(&entry.header, Some(parent));
+            let node = self
+                .store
+                .new_node_with_hash(&entry.header, key_hash, Some(parent));
             {
                 // Only the votes come back from the row.  The voted and
                 // revoked tickets stay unpopulated, exactly as dcrd's
@@ -2925,7 +3070,7 @@ impl Chain {
     /// [`utxo_flush_rows`] inside their flush transaction instead.
     fn utxo_flush_to_memory_backend(&mut self) {
         let mut memory_writes: Vec<(OutPointKey, Option<UtxoEntry>)> = Vec::new();
-        for (key, entry) in self.utxo_cache.get_mut().iter() {
+        for (key, entry) in self.utxo_cache.get_mut().iter_dirty_shards() {
             let Some(entry) = entry else {
                 continue;
             };
@@ -2956,12 +3101,20 @@ impl Chain {
     /// (the post-write half of dcrd `UtxoCache.flush`): tombstones,
     /// spent entries, and entries below the eviction height leave;
     /// everything retained has its modified and fresh flags cleared.
+    /// Live ticket submissions are retained across mid-IBD evictions
+    /// while the retained total stays below `utxo_cache_max_bytes` so
+    /// votes and revocations hit memory instead of disk.
     fn utxo_flush_finish(&mut self, eviction_height: u32, last_flush_hash: Hash) {
         let mut total = self.utxo_total_entry_size.get();
+        let retain_tickets = eviction_height != 0 && self.utxo_cache_max_bytes > 1;
         self.utxo_cache.get_mut().retain_and_compact(|_, entry| {
             let evict = match entry {
                 None => true,
-                Some(e) => e.is_spent() || e.block_height() < i64::from(eviction_height),
+                Some(e) => {
+                    e.is_spent()
+                        || (e.block_height() < i64::from(eviction_height)
+                            && !(retain_tickets && e.ticket_minimal_outputs_data().is_some()))
+                }
             };
             if evict {
                 if let Some(e) = entry {
@@ -2978,6 +3131,22 @@ impl Chain {
             }
             true
         });
+        if retain_tickets && total >= self.utxo_cache_max_bytes {
+            self.utxo_cache.get_mut().retain_and_compact(|_, entry| {
+                let evict = match entry {
+                    None => true,
+                    Some(e) => e.block_height() < i64::from(eviction_height),
+                };
+                if evict {
+                    if let Some(e) = entry {
+                        total = total.saturating_sub(utxo_entry_size(e));
+                    }
+                    return false;
+                }
+                true
+            });
+        }
+        self.utxo_cache.get_mut().clear_dirty_hints();
         self.utxo_total_entry_size.set(total);
         self.utxo_last_flush_hash = last_flush_hash;
         if eviction_height != 0 {
@@ -3501,6 +3670,14 @@ impl Chain {
             let n = self.store.node(tip);
             (n.hash, n.height)
         };
+        if self.utxo_flush_test_hooks.log.is_none()
+            && !self.utxo_cache.borrow().has_dirty()
+            && self.utxo_last_flush_hash == tip_hash
+            && self.utxo_awaiting_durable.is_empty()
+            && self.utxo_cache_total_size() < self.utxo_cache_max_bytes
+        {
+            return Ok(());
+        }
         self.flush_utxo_cache(tip_hash, tip_height as u32)
     }
 
@@ -3563,7 +3740,7 @@ impl Chain {
         // transaction.
         let mut transactions: i64 = 0;
         let mut last_tx_hash: Option<[u8; 32]> = None;
-        let mut leaves: Vec<Hash> = Vec::new();
+        let mut merkle = StreamingMerkle::new();
         {
             let mut corrupt: Option<String> = None;
             let Some(bucket) = tx.metadata().bucket(crate::chaindb::UTXO_SET_BUCKET_NAME) else {
@@ -3571,6 +3748,39 @@ impl Chain {
                     "missing utxo set bucket".into(),
                 ));
             };
+            let mut batch_bufs: [Vec<u8>; 8] = core::array::from_fn(|_| Vec::with_capacity(64));
+            let mut batch_len = 0usize;
+            let flush_batch =
+                |batch_bufs: &[Vec<u8>; 8], batch_len: &mut usize, merkle: &mut StreamingMerkle| {
+                    let n = *batch_len;
+                    if n == 0 {
+                        return;
+                    }
+                    if n == 8 {
+                        let slices: [&[u8]; 8] = core::array::from_fn(|i| batch_bufs[i].as_slice());
+                        let b0 = dcroxide_chainhash::compression_blocks(slices[0].len());
+                        let hashes = if slices[1..]
+                            .iter()
+                            .all(|s| dcroxide_chainhash::compression_blocks(s.len()) == b0)
+                        {
+                            dcroxide_chainhash::hash_equal_blocks_x8(slices, b0)
+                        } else {
+                            let h0 = dcroxide_chainhash::hash_slices_x4([
+                                slices[0], slices[1], slices[2], slices[3],
+                            ]);
+                            let h1 = dcroxide_chainhash::hash_slices_x4([
+                                slices[4], slices[5], slices[6], slices[7],
+                            ]);
+                            [h0[0], h0[1], h0[2], h0[3], h1[0], h1[1], h1[2], h1[3]]
+                        };
+                        merkle.push_leaf_batch8(&hashes);
+                    } else {
+                        for buf in &batch_bufs[..n] {
+                            merkle.push_leaf(dcroxide_chainhash::hash_h(buf));
+                        }
+                    }
+                    *batch_len = 0;
+                };
             // `try_for_each`: dcrd's `FetchStats` checks the
             // iterator's error after its walk, so a read fault fails
             // the stats instead of truncating them.  The walk streams
@@ -3594,8 +3804,11 @@ impl Chain {
                                 ));
                                 return Ok(());
                             }
-                            match crate::utxoio::deserialize_utxo_entry(v, outpoint.index) {
-                                Ok(entry) => {
+                            match crate::utxoio::deserialize_utxo_entry_amount_only(
+                                v,
+                                outpoint.index,
+                            ) {
+                                Ok(amount) => {
                                     // The walk visits the bucket in
                                     // serialized-key order, so the
                                     // running totals and leaf order are
@@ -3604,7 +3817,7 @@ impl Chain {
                                     // needs collecting.
                                     streamed.utxos = streamed.utxos.wrapping_add(1);
                                     streamed.size = streamed.size.wrapping_add(v.len() as i64);
-                                    streamed.total = streamed.total.wrapping_add(entry.amount());
+                                    streamed.total = streamed.total.wrapping_add(amount);
                                     #[allow(
                                         clippy::arithmetic_side_effects,
                                         reason = "one per distinct transaction hash walked, so \
@@ -3614,7 +3827,12 @@ impl Chain {
                                         transactions += 1;
                                         last_tx_hash = Some(outpoint.hash.0);
                                     }
-                                    leaves.push(dcroxide_chainhash::hash_h(v));
+                                    batch_bufs[batch_len].clear();
+                                    batch_bufs[batch_len].extend_from_slice(v);
+                                    batch_len = batch_len.wrapping_add(1);
+                                    if batch_len == 8 {
+                                        flush_batch(&batch_bufs, &mut batch_len, &mut merkle);
+                                    }
                                 }
                                 // dcrd's text, with the inner error's
                                 // bare description
@@ -3639,10 +3857,11 @@ impl Chain {
             if let Some(desc) = corrupt {
                 return Err(crate::chaindb::ChainDbError::Corrupt(desc));
             }
+            flush_batch(&batch_bufs, &mut batch_len, &mut merkle);
         }
 
         let mut stats = streamed;
-        stats.serialized_hash = dcroxide_standalone::calc_merkle_root_in_place(&mut leaves);
+        stats.serialized_hash = merkle.finish();
         stats.transactions = transactions;
         Ok(stats)
     }
@@ -4407,53 +4626,47 @@ impl Chain {
             &params.pow_limit.to_be_bytes(),
         );
 
-        #[cfg(feature = "std")]
-        let pow_v2: Vec<Option<Hash>> = if headers.len() >= 128 {
-            let mut out = vec![None; headers.len()];
-            let need_v2 = headers
-                .iter()
-                .zip(header_hashes)
-                .filter(|(h, hash)| {
+        let pow_v2: Vec<Option<Hash>> = if headers.len() >= 16 {
+            let first_need = headers.iter().zip(header_hashes).position(|(h, hash)| {
+                dcroxide_standalone::check_proof_of_work(hash, h.bits, &pow_limit).is_err()
+            });
+            if let Some(start) = first_need {
+                let mut out = alloc::vec![None; headers.len()];
+                // Fast path: when all remaining headers fail BLAKE-256 PoW
+                // (every post-DCP0011 header batch), hash the contiguous tail
+                // directly with 8/4-lane SIMD BLAKE3.
+                let tail = &headers[start..];
+                let all_need = tail.iter().zip(&header_hashes[start..]).all(|(h, hash)| {
                     dcroxide_standalone::check_proof_of_work(hash, h.bits, &pow_limit).is_err()
-                })
-                .take(32)
-                .count();
-            if need_v2 >= 32 {
-                let workers = 4usize;
-                let chunk_len = headers.len().div_ceil(workers);
-                std::thread::scope(|s| {
-                    for ((h_chunk, b_chunk), out_chunk) in headers
-                        .chunks(chunk_len)
-                        .zip(header_hashes.chunks(chunk_len))
-                        .zip(out.chunks_mut(chunk_len))
-                    {
-                        let limit_ref = &pow_limit;
-                        s.spawn(move || {
-                            for ((hdr, bhash), slot) in
-                                h_chunk.iter().zip(b_chunk).zip(out_chunk.iter_mut())
-                            {
-                                if dcroxide_standalone::check_proof_of_work(
-                                    bhash, hdr.bits, limit_ref,
-                                )
-                                .is_err()
-                                {
-                                    *slot = Some(hdr.pow_hash_v2());
-                                }
-                            }
-                        });
-                    }
                 });
+                if all_need {
+                    let v2_hashes = BlockHeader::pow_hashes_v2_batch(tail);
+                    for (slot, h) in out[start..].iter_mut().zip(v2_hashes) {
+                        *slot = Some(h);
+                    }
+                } else {
+                    for ((hdr, bhash), slot) in headers[start..]
+                        .iter()
+                        .zip(&header_hashes[start..])
+                        .zip(&mut out[start..])
+                    {
+                        if dcroxide_standalone::check_proof_of_work(bhash, hdr.bits, &pow_limit)
+                            .is_err()
+                        {
+                            *slot = Some(hdr.pow_hash_v2());
+                        }
+                    }
+                }
+                out
+            } else {
+                Vec::new()
             }
-            out
         } else {
             Vec::new()
         };
 
         for (idx, (header, &hash)) in headers.iter().zip(header_hashes).enumerate() {
-            #[cfg(feature = "std")]
             let v2 = pow_v2.get(idx).and_then(Option::as_ref);
-            #[cfg(not(feature = "std"))]
-            let v2: Option<&Hash> = None;
 
             if let Err(err) = self.maybe_accept_block_header_with_hashes(
                 header,
@@ -4509,6 +4722,7 @@ impl Chain {
             &stxos,
             num_spent_outputs,
             filter,
+            None,
             params,
         )
     }
@@ -4534,6 +4748,7 @@ impl Chain {
         stxos: &[SpentTxOut],
         num_spent_outputs: usize,
         filter: FilterV2,
+        filter_hash: Option<Hash>,
         params: &Params,
     ) -> Result<(), RuleError> {
         tx_hashes.assert_for(block);
@@ -4597,6 +4812,7 @@ impl Chain {
             view,
             stxos,
             filter,
+            filter_hash,
             params,
             check_tx_flags,
             &stake_node,
@@ -4632,6 +4848,7 @@ impl Chain {
         view: &mut UtxoView,
         stxos: &[SpentTxOut],
         filter: FilterV2,
+        filter_hash: Option<Hash>,
         params: &Params,
         check_tx_flags: crate::validate::AgendaFlags,
         stake_node: &StakeNode,
@@ -4646,7 +4863,13 @@ impl Chain {
 
         // Calculate the next stake difficulty and the header
         // commitment leaves for the active agendas.
-        let filter_hash = filter.hash();
+        let filter_hash = match filter_hash {
+            Some(h) => {
+                debug_assert_eq!(h, filter.hash(), "precomputed filter hash mismatch");
+                h
+            }
+            None => filter.hash(),
+        };
         let (next_stake_diff, hdr_commitments_active) = {
             let node_view = NodeBranchView {
                 store: &self.store,
@@ -4790,6 +5013,7 @@ impl Chain {
             .insert(node_hash.0, hdr_commitment_leaves);
         if let Some((block_hash, ts, tspend_updates)) = treasury_records {
             self.apply_treasury_records(block_hash, ts, &tspend_updates);
+            self.remember_treasury_votes(block_hash, block, params);
         }
 
         // Commit all entries in the view to the UTXO set, then
@@ -5052,35 +5276,21 @@ impl Chain {
         block: &MsgBlock,
         view: &UtxoView,
     ) -> Result<FilterV2, RuleError> {
-        self.load_or_create_filter_with_hash(block, None, None, None, view)
+        self.load_or_create_filter_with_hash_and_speculative(block, None, None, None, None, view)
+            .map(|(f, _)| f)
     }
 
-    /// [`Self::load_or_create_filter`] given the block's hash when the
-    /// caller holds it, which must be the hash of this very block's
-    /// header: the key a stored filter is looked up under (dcrd reads
-    /// `block.Hash()`, `chain.go:989`).  Without it the header is hashed
-    /// here.
-    ///
-    /// `tx_types` is the classification of the block's transactions when
-    /// the caller holds it, which must be this very block's: a filter
-    /// made here is then built from the stake transactions' types
-    /// (`regular_by_input`, or `regular_with_types` with no journal),
-    /// where dcrd's `blockcf2.Regular` classifies each stake transaction
-    /// itself.  Without it they are classified here, as `regular` does.
-    ///
-    /// `journal` is, when the caller holds it, the spend journal the
-    /// connect of the block to `view` built, with where each
-    /// transaction's entries begin in it: a filter made here then reads
-    /// the previous scripts from it where it can place them, where dcrd
-    /// looks each up in the view (`crate::validate::connected_block_filter`).
-    fn load_or_create_filter_with_hash(
+    /// [`Self::load_or_create_filter`] given the block's hash, transaction
+    /// types, spend journal, and optional worker-built speculative filter.
+    fn load_or_create_filter_with_hash_and_speculative(
         &self,
         block: &MsgBlock,
         block_hash: Option<&Hash>,
         tx_types: Option<&BlockTxTypes>,
         journal: Option<(&[SpentTxOut], &crate::journalscripts::BlockJournalStarts)>,
+        speculative: Option<&SpeculativeFilter>,
         view: &UtxoView,
-    ) -> Result<FilterV2, RuleError> {
+    ) -> Result<(FilterV2, Option<Hash>), RuleError> {
         let block_hash = match block_hash {
             Some(block_hash) => {
                 crate::validate::debug_assert_block_hash(&block.header, block_hash);
@@ -5089,12 +5299,18 @@ impl Chain {
             None => block.header.block_hash(),
         };
         if let Some(filter) = self.filters.get(&block_hash.0) {
-            return Ok(FilterV2::clone(filter));
+            return Ok((FilterV2::clone(filter), None));
         }
         let built = match tx_types {
             Some(tx_types) => {
                 tx_types.assert_for(block);
-                crate::validate::connected_block_filter(block, tx_types.stake(), view, journal)
+                crate::validate::connected_block_filter_with_speculative(
+                    block,
+                    tx_types.stake(),
+                    view,
+                    journal,
+                    speculative,
+                )
             }
             None => {
                 let stake_types: Vec<dcroxide_stake::TxType> = block
@@ -5102,11 +5318,19 @@ impl Chain {
                     .iter()
                     .map(crate::blockhashes::classify_tx)
                     .collect();
-                crate::validate::connected_block_filter(block, &stake_types, view, journal)
+                crate::validate::connected_block_filter_with_speculative(
+                    block,
+                    &stake_types,
+                    view,
+                    journal,
+                    speculative,
+                )
             }
         };
         // dcrd `ruleError(ErrMissingTxOut, err.Error())`.
-        built.map_err(|e| rule_error(RuleErrorKind::MissingTxOut, format!("{e}")))
+        built
+            .map(|(f, h)| (f, Some(h)))
+            .map_err(|e| rule_error(RuleErrorKind::MissingTxOut, format!("{e}")))
     }
 
     /// Reorganize the chain to the given target without attempting to
@@ -5295,6 +5519,7 @@ impl Chain {
             stxos.clear();
             stxos.reserve(num_spent_outputs);
             let filter;
+            let filter_hash;
             if self.index.node_status(&self.store, node).has_validated() {
                 // The connect of each transaction and the filter read the
                 // classification this loop holds for the block, and the
@@ -5322,13 +5547,18 @@ impl Chain {
                 // holds its hash; any other block's header is hashed by
                 // the lookup.
                 let block_hash = self.accepted_block_hash(&block);
-                filter = self.load_or_create_filter_with_hash(
-                    &block,
-                    block_hash.as_ref(),
-                    Some(&tx_types),
-                    Some((stxos.as_slice(), &journal_starts)),
-                    view,
-                )?;
+                let speculative_filter = self.accepted_block_speculative_filter(&block);
+                let (loaded_filter, loaded_hash) = self
+                    .load_or_create_filter_with_hash_and_speculative(
+                        &block,
+                        block_hash.as_ref(),
+                        Some(&tx_types),
+                        Some((stxos.as_slice(), &journal_starts)),
+                        speculative_filter.as_deref(),
+                        view,
+                    )?;
+                filter = loaded_filter;
+                filter_hash = loaded_hash;
             } else {
                 // The block must pass all of the validation rules
                 // which depend on having the full block data for all
@@ -5350,6 +5580,7 @@ impl Chain {
                     // and its signature operations counted by the check.
                     // The classification of its transactions is the one
                     // this loop holds for it.
+                    let reg_clean = self.accepted_block_reg_outputs_stake_op_clean(&block);
                     let context_result = check_block_context_for(
                         &self.store,
                         parent_id,
@@ -5357,6 +5588,7 @@ impl Chain {
                         None,
                         None,
                         Some(&tx_types),
+                        reg_clean,
                         &parent_stake_node,
                         false,
                         &mut self.recent_merkle_checks,
@@ -5379,6 +5611,8 @@ impl Chain {
                     let nd = self.store.node(node);
                     (nd.height, nd.hash, nd.voters, nd.vote_bits)
                 };
+                let sig_ops = self.accepted_block_sig_ops(&block);
+                let speculative_filter = self.accepted_block_speculative_filter(&block);
                 let connect_result = {
                     let parent_view = NodeBranchView {
                         store: &self.store,
@@ -5394,6 +5628,8 @@ impl Chain {
                         &block,
                         &tx_hashes,
                         &tx_types,
+                        sig_ops.as_ref(),
+                        speculative_filter.as_deref(),
                         &parent,
                         |flag| self.fetch_spend_journal(&parent, flag),
                         view,
@@ -5425,7 +5661,10 @@ impl Chain {
                     // post-connect view and checked the header commitment
                     // against it; it is stored as is (dcrd receives it
                     // through the header commitment data out-param).
-                    Ok(checked_filter) => filter = checked_filter,
+                    Ok((checked_filter, checked_hash)) => {
+                        filter = checked_filter;
+                        filter_hash = Some(checked_hash);
+                    }
                     Err(err) => {
                         self.mark_block_failed_on_rule_violation(node, &err);
                         return Err(err);
@@ -5461,6 +5700,7 @@ impl Chain {
                 stxos,
                 num_spent_outputs,
                 filter,
+                filter_hash,
                 params,
             )?;
             self.index.remove_less_work_candidates(&self.store, node);
@@ -5771,7 +6011,13 @@ impl Chain {
         // (`blockindex.go:964-969`, called at `process.go:296-298`), so
         // its row is rewritten with the votes even when a check below
         // rejects the data.
-        let info = dcroxide_stake::find_spent_tickets_in_block(block);
+        let info = match arriving.hashed() {
+            Some(hashed) => dcroxide_stake::find_spent_tickets_in_block_with_types(
+                block,
+                hashed.tx_types().stake(),
+            ),
+            None => dcroxide_stake::find_spent_tickets_in_block(block),
+        };
         let votes = info.votes.iter().map(|v| (v.version, v.bits)).collect();
         self.store
             .populate_ticket_info(node, info.voted_tickets, info.revoked_tickets, votes);
@@ -5845,6 +6091,16 @@ impl Chain {
             }
         }
         let sig_ops = arriving.hashed().map(|hashed| *hashed.sig_ops());
+        let pre_tx_types = arriving
+            .hashed()
+            .map(|hashed| Arc::clone(hashed.tx_types()));
+        let reg_outputs_stake_op_clean = arriving
+            .hashed()
+            .map(HashedBlock::reg_outputs_stake_op_clean);
+        let speculative_filter = arriving
+            .hashed()
+            .and_then(HashedBlock::speculative_filter)
+            .map(Arc::clone);
         let mirrored = arriving.shared();
         // The hashes go with the allocation the mirror holds, which is
         // the one the connect that follows in this call is handed.  It
@@ -5854,16 +6110,20 @@ impl Chain {
         // counts of signature operations with them: the mirror then
         // holds the very allocation that was counted.  The block's
         // transactions are classified here, once, from that allocation,
-        // for the contextual checks and the connect that follow.
+        // for the contextual checks and the connect that follow (or
+        // reused directly from `HashedBlock`).
         self.accepted_tx_hashes = tx_hashes.map(|tx_hashes| {
             tx_hashes.assert_for(&mirrored);
-            let tx_types = Arc::new(BlockTxTypes::compute(&mirrored));
+            let tx_types =
+                pre_tx_types.unwrap_or_else(|| Arc::new(BlockTxTypes::compute(&mirrored)));
             AcceptedHashes {
                 block: Arc::clone(&mirrored),
                 tx_hashes: Arc::clone(tx_hashes),
                 block_hash,
                 sig_ops,
                 tx_types,
+                reg_outputs_stake_op_clean,
+                speculative_filter,
             }
         });
         #[cfg(test)]
@@ -5930,6 +6190,7 @@ impl Chain {
             let block_hash = self.accepted_block_hash(&block);
             let sig_ops = self.accepted_block_sig_ops(&block);
             let tx_types = self.accepted_block_tx_types(&block);
+            let reg_clean = self.accepted_block_reg_outputs_stake_op_clean(&block);
             if let Some(parent_stake_node) = &parent_stake_node
                 && let Err(err) = check_block_context_for(
                     &self.store,
@@ -5938,6 +6199,7 @@ impl Chain {
                     block_hash.as_ref(),
                     sig_ops.as_ref(),
                     tx_types.as_deref(),
+                    reg_clean,
                     parent_stake_node,
                     fast_add,
                     &mut self.recent_merkle_checks,
@@ -7201,6 +7463,30 @@ impl Chain {
         }
     }
 
+    fn accepted_block_reg_outputs_stake_op_clean(
+        &self,
+        block: &Arc<MsgBlock>,
+    ) -> Option<(bool, bool)> {
+        match &self.accepted_tx_hashes {
+            Some(accepted) if Arc::ptr_eq(&accepted.block, block) => {
+                accepted.reg_outputs_stake_op_clean
+            }
+            _ => None,
+        }
+    }
+
+    fn accepted_block_speculative_filter(
+        &self,
+        block: &Arc<MsgBlock>,
+    ) -> Option<Arc<SpeculativeFilter>> {
+        match &self.accepted_tx_hashes {
+            Some(accepted) if Arc::ptr_eq(&accepted.block, block) => {
+                accepted.speculative_filter.as_ref().map(Arc::clone)
+            }
+            _ => None,
+        }
+    }
+
     /// The block data for a node as an owned block, for the public
     /// accessors that return one: a copy of a block in the window, or
     /// the block read back from the database.
@@ -7577,26 +7863,49 @@ impl Chain {
             let node = self.store.node(id);
             (node.hash, node.height)
         };
-        {
+        let old_stake_node = {
             // dcrd nils the ticket slices, which is what makes its
             // `maybeFetchTicketInfo` re-read them; the flag is that
             // nil-ness here, so it has to go with the lists.
             let node = self.store.node_mut(id);
-            node.stake_node = None;
+            let sn = node.stake_node.take();
             node.new_tickets = None;
             node.tickets_voted = Vec::new();
             node.tickets_revoked = Vec::new();
             node.ticket_info_populated = false;
+            sn
+        };
+        #[cfg(feature = "std")]
+        if let Some(sn) = old_stake_node
+            && Arc::strong_count(&sn) == 1
+        {
+            retire_drop(RetiredDrop::StakeNode(sn));
         }
+        #[cfg(not(feature = "std"))]
+        drop(old_stake_node);
         if !evict_mirrors {
             return;
         }
         // The genesis block stays resident: chains are created
         // around it and it has no journal or ticket rows.
-        if height > 0 {
-            self.blocks.remove(&hash.0);
+        if height > 0
+            && let Some(blk) = self.blocks.remove(&hash.0)
+        {
+            #[cfg(feature = "std")]
+            if Arc::strong_count(&blk) == 1 {
+                retire_drop(RetiredDrop::Block(blk));
+            }
+            #[cfg(not(feature = "std"))]
+            drop(blk);
         }
-        self.spend_journal.remove(&hash.0);
+        if let Some(journal) = self.spend_journal.remove(&hash.0) {
+            #[cfg(feature = "std")]
+            if !journal.is_empty() {
+                retire_drop(RetiredDrop::Bytes(journal));
+            }
+            #[cfg(not(feature = "std"))]
+            drop(journal);
+        }
         self.filters.remove(&hash.0);
         self.header_commitments.remove(&hash.0);
         self.stake_undo.remove(&height);
@@ -8828,6 +9137,43 @@ impl Chain {
         )
     }
 
+    /// Cache decoded treasury votes for a connected block inside a bounded
+    /// FIFO covering a full voting window so `tspend_vote_window` avoids
+    /// re-reading evicted blocks from disk.
+    fn remember_treasury_votes(&mut self, hash: Hash, block: &MsgBlock, params: &Params) {
+        let keep = usize::try_from(
+            params
+                .treasury_vote_interval
+                .saturating_mul(params.treasury_vote_interval_multiplier),
+        )
+        .unwrap_or(4096)
+        .saturating_add(64);
+        if keep == 0 {
+            return;
+        }
+        let mut decoded: Vec<(Hash, u8)> = Vec::new();
+        for stx in &block.stransactions {
+            if let Ok(votes) = dcroxide_stake::check_ssgen_votes(stx) {
+                for vote in votes {
+                    decoded.push((vote.hash, vote.vote));
+                }
+            }
+        }
+        let entry = if decoded.is_empty() {
+            Arc::clone(&self.empty_treasury_votes)
+        } else {
+            Arc::from(decoded.into_boxed_slice())
+        };
+        if self.treasury_votes_cache.insert(hash.0, entry).is_none() {
+            self.treasury_votes_cache_order.push_back(hash.0);
+            while self.treasury_votes_cache_order.len() > keep {
+                if let Some(oldest) = self.treasury_votes_cache_order.pop_front() {
+                    self.treasury_votes_cache.remove(&oldest);
+                }
+            }
+        }
+    }
+
     /// Summarize a block's `treasury_state` row into `(balance, net_value)`
     /// inside the bounded FIFO balance cache before IBD parent pruning drops
     /// the full `TreasuryState` vector from memory.
@@ -9077,8 +9423,8 @@ impl Chain {
         }
 
         // The window's blocks from the node back to the window start,
-        // each with the recent window's copy of its body when it holds
-        // one (dcrd's `lookupRecentBlock` inside `fetchBlockByNode`).
+        // preferring cached decoded treasury votes, then the recent block
+        // mirror, falling back to disk only on a cold cache.
         let mut blocks = Vec::new();
         let mut node = Some(prev_node);
         while let Some(id) = node {
@@ -9086,7 +9432,14 @@ impl Chain {
             if n.height < i64::from(start) {
                 break;
             }
-            blocks.push((n.height, n.hash, self.blocks.get(&n.hash.0).map(Arc::clone)));
+            let source = if let Some(votes) = self.treasury_votes_cache.get(&n.hash.0) {
+                TSpendBlockSource::CachedVotes(Arc::clone(votes))
+            } else if let Some(blk) = self.blocks.get(&n.hash.0) {
+                TSpendBlockSource::Block(Arc::clone(blk))
+            } else {
+                TSpendBlockSource::Disk
+            };
+            blocks.push((n.height, n.hash, source));
             node = n.parent;
         }
         Ok(TSpendVoteWindow {
@@ -9145,6 +9498,9 @@ impl Chain {
         let mut spent = 0i64;
         let mut added = 0i64;
         let mut i = 0u64;
+        // Lazily open a single read transaction shared across every database
+        // lookup in this window rather than opening one `db.view` per block.
+        let mut read_tx: Option<dcroxide_database::Transaction> = None;
         #[allow(
             clippy::arithmetic_side_effects,
             reason = "i < nb_blocks past the break, so i + 1 <= nb_blocks"
@@ -9153,9 +9509,22 @@ impl Chain {
             if i >= nb_blocks {
                 break;
             }
-            let row = self
-                .treasury_state_row(id)
-                .map_err(|e| rule_error(RuleErrorKind::UtxoBackendCorruption, e))?;
+            let (hash, height) = (self.store.node(id).hash, self.store.node(id).height);
+            let row = if let Some(ts) = self.treasury_state.get(&hash.0) {
+                Some(alloc::borrow::Cow::Borrowed(ts))
+            } else if let Some(db) = self.db.as_ref() {
+                if read_tx.is_none() {
+                    read_tx = Some(db.begin(false).map_err(|e| {
+                        rule_error(RuleErrorKind::UtxoBackendCorruption, format!("{e}"))
+                    })?);
+                }
+                let tx = read_tx.as_ref().expect("opened above");
+                crate::treasurydb::db_fetch_treasury_balance(tx, &hash, height as u32)
+                    .map_err(|e| rule_error(RuleErrorKind::UtxoBackendCorruption, format!("{e}")))?
+                    .map(alloc::borrow::Cow::Owned)
+            } else {
+                None
+            };
             let Some(ts) = row else {
                 // The record doesn't exist: the end of when treasury
                 // records are available.
@@ -9171,6 +9540,9 @@ impl Chain {
             }
             node = self.store.node(id).parent;
             i += 1;
+        }
+        if let Some(tx) = read_tx {
+            let _ = tx.rollback();
         }
         Ok((spent, added, node))
     }
@@ -9641,6 +10013,12 @@ fn fetch_stored_block(
     Ok(block)
 }
 
+enum TSpendBlockSource {
+    CachedVotes(Arc<[(Hash, u8)]>),
+    Block(Arc<MsgBlock>),
+    Disk,
+}
+
 /// A treasury spend's voting window captured from the chain by
 /// [`Chain::tspend_vote_window`]: the window bounds, the window's
 /// blocks from the tallying node back to the window start with the
@@ -9667,8 +10045,8 @@ pub struct TSpendVoteWindow {
     /// tallying node.
     next_height: i64,
     tspend_hash: Hash,
-    /// Height, hash and the recent window's body, newest first.
-    blocks: Vec<(i64, Hash, Option<Arc<MsgBlock>>)>,
+    /// Height, hash and vote source, newest first.
+    blocks: Vec<(i64, Hash, TSpendBlockSource)>,
     db: Option<dcroxide_database::Database>,
 }
 
@@ -9685,56 +10063,95 @@ impl TSpendVoteWindow {
         // unreachable in practice.
         let mut total_yes = 0u32;
         let mut total_no = 0u32;
-        for (height, hash, recent) in &self.blocks {
+        let mut read_tx: Option<dcroxide_database::Transaction> = None;
+        let tally_vote = |vote_bits: u8,
+                          height: i64,
+                          total_yes: &mut u32,
+                          total_no: &mut u32|
+         -> Result<(), String> {
+            match vote_bits {
+                dcroxide_stake::TREASURY_VOTE_YES => {
+                    let (sum, ok) = crate::checkedmath::AddUnsigned::add_unsigned(*total_yes, 1);
+                    *total_yes = sum;
+                    if !ok {
+                        return Err(format!(
+                            "yes vote for treasury spend {tspend_hash} at height \
+                             {height} causes yes count to overflow"
+                        ));
+                    }
+                }
+                dcroxide_stake::TREASURY_VOTE_NO => {
+                    let (sum, ok) = crate::checkedmath::AddUnsigned::add_unsigned(*total_no, 1);
+                    *total_no = sum;
+                    if !ok {
+                        return Err(format!(
+                            "no vote for treasury spend {tspend_hash} at height \
+                             {height} causes no count to overflow"
+                        ));
+                    }
+                }
+                _ => {}
+            }
+            Ok(())
+        };
+
+        for (height, hash, source) in &self.blocks {
+            match source {
+                TSpendBlockSource::CachedVotes(votes) => {
+                    for &(vote_hash, vote_bits) in votes.iter() {
+                        if vote_hash == tspend_hash {
+                            tally_vote(vote_bits, *height, &mut total_yes, &mut total_no)?;
+                        }
+                    }
+                    continue;
+                }
+                TSpendBlockSource::Block(block) => {
+                    for stx in &block.stransactions {
+                        let Ok(votes) = dcroxide_stake::check_ssgen_votes(stx) else {
+                            continue;
+                        };
+                        for vote in &votes {
+                            if vote.hash == tspend_hash {
+                                tally_vote(vote.vote, *height, &mut total_yes, &mut total_no)?;
+                            }
+                        }
+                    }
+                    continue;
+                }
+                TSpendBlockSource::Disk => {}
+            }
             // dcrd returns `fetchBlockByNode`'s error here ("Should not
             // happen", `treasury.go:1033-1037`), and the RPC seam can
             // hand over any indexed header, including one whose body
             // was never stored, so a missing body must not panic.
-            let fetched;
-            let block = match recent {
-                Some(block) => block.as_ref(),
-                None => {
-                    fetched = fetch_stored_block(self.db.as_ref(), hash, *height as u32)
-                        .map_err(|e| format!("{e}"))?;
-                    &fetched
+            let fetched = if let Some(db) = self.db.as_ref() {
+                if read_tx.is_none() {
+                    read_tx = Some(db.begin(false).map_err(|e| format!("{e}"))?);
                 }
+                let tx = read_tx.as_ref().expect("opened above");
+                let raw = tx
+                    .fetch_block(hash, *height as u32)
+                    .map_err(|e| format!("{e}"))?;
+                dcroxide_wire::MsgBlock::from_bytes(&raw)
+                    .map_err(|e| format!("{e}"))?
+                    .0
+            } else {
+                fetch_stored_block(None, hash, *height as u32).map_err(|e| format!("{e}"))?
             };
-            for stx in &block.stransactions {
+            for stx in &fetched.stransactions {
                 let Ok(votes) = dcroxide_stake::check_ssgen_votes(stx) else {
                     // Not a stake vote.
                     continue;
                 };
                 for vote in &votes {
-                    if vote.hash != tspend_hash {
-                        continue;
-                    }
-                    match vote.vote {
-                        dcroxide_stake::TREASURY_VOTE_YES => {
-                            let (sum, ok) =
-                                crate::checkedmath::AddUnsigned::add_unsigned(total_yes, 1);
-                            total_yes = sum;
-                            if !ok {
-                                return Err(format!(
-                                    "yes vote for treasury spend {tspend_hash} at height \
-                                     {height} causes yes count to overflow"
-                                ));
-                            }
-                        }
-                        dcroxide_stake::TREASURY_VOTE_NO => {
-                            let (sum, ok) =
-                                crate::checkedmath::AddUnsigned::add_unsigned(total_no, 1);
-                            total_no = sum;
-                            if !ok {
-                                return Err(format!(
-                                    "no vote for treasury spend {tspend_hash} at height \
-                                     {height} causes no count to overflow"
-                                ));
-                            }
-                        }
-                        _ => {}
+                    if vote.hash == tspend_hash {
+                        tally_vote(vote.vote, *height, &mut total_yes, &mut total_no)?;
                     }
                 }
             }
+        }
+        if let Some(tx) = read_tx {
+            let _ = tx.rollback();
         }
         Ok((self.start, self.end, total_yes, total_no))
     }
@@ -9843,6 +10260,102 @@ fn chain_db_to_db_error(err: crate::chaindb::ChainDbError) -> dcroxide_database:
     }
 }
 
+/// O(log N) streaming Decred merkle root builder matching
+/// `dcroxide_standalone::calc_merkle_root_in_place` identically while using
+/// fixed stack memory (~2 KiB) instead of collecting every leaf hash.
+struct StreamingMerkle {
+    frontier: [Option<Hash>; 64],
+    leaf_count: u64,
+}
+
+impl StreamingMerkle {
+    fn new() -> Self {
+        Self {
+            frontier: [None; 64],
+            leaf_count: 0,
+        }
+    }
+
+    #[inline]
+    fn hash_pair(left: &Hash, right: &Hash) -> Hash {
+        let mut buf = [0u8; 64];
+        buf[..32].copy_from_slice(&left.0);
+        buf[32..].copy_from_slice(&right.0);
+        dcroxide_chainhash::hash_64(&buf)
+    }
+
+    #[inline]
+    fn concat_pair(left: &Hash, right: &Hash) -> [u8; 64] {
+        let mut buf = [0u8; 64];
+        buf[..32].copy_from_slice(&left.0);
+        buf[32..].copy_from_slice(&right.0);
+        buf
+    }
+
+    #[inline]
+    fn push_at_level(&mut self, mut level: usize, mut cur: Hash) {
+        while let Some(left) = self.frontier[level].take() {
+            cur = Self::hash_pair(&left, &cur);
+            level = level.wrapping_add(1);
+        }
+        self.frontier[level] = Some(cur);
+    }
+
+    #[inline]
+    fn push_leaf(&mut self, h: Hash) {
+        self.push_at_level(0, h);
+        self.leaf_count = self.leaf_count.wrapping_add(1);
+    }
+
+    #[inline]
+    fn push_leaf_batch8(&mut self, leaves: &[Hash; 8]) {
+        if (self.leaf_count & 7) == 0 {
+            let pairs = [
+                Self::concat_pair(&leaves[0], &leaves[1]),
+                Self::concat_pair(&leaves[2], &leaves[3]),
+                Self::concat_pair(&leaves[4], &leaves[5]),
+                Self::concat_pair(&leaves[6], &leaves[7]),
+            ];
+            let p = dcroxide_chainhash::hash_pairs64_x4(&pairs);
+            let q0 = Self::hash_pair(&p[0], &p[1]);
+            let q1 = Self::hash_pair(&p[2], &p[3]);
+            let subroot = Self::hash_pair(&q0, &q1);
+            self.push_at_level(3, subroot);
+            self.leaf_count = self.leaf_count.wrapping_add(8);
+        } else {
+            for &h in leaves {
+                self.push_leaf(h);
+            }
+        }
+    }
+
+    fn finish(mut self) -> Hash {
+        if self.leaf_count == 0 {
+            return Hash::ZERO;
+        }
+        let mut top = 63usize;
+        while top > 0 && self.frontier[top].is_none() {
+            top = top.wrapping_sub(1);
+        }
+        let mut level = 0usize;
+        while self.frontier[level].is_none() {
+            level = level.wrapping_add(1);
+        }
+        let mut cur = self.frontier[level]
+            .take()
+            .expect("populated frontier slot");
+        while level < top {
+            cur = Self::hash_pair(&cur, &cur);
+            level = level.wrapping_add(1);
+            while let Some(left) = self.frontier[level].take() {
+                cur = Self::hash_pair(&left, &cur);
+                level = level.wrapping_add(1);
+            }
+        }
+        cur
+    }
+}
+
 /// The backend writes a UTXO cache flush makes, borrowed straight out
 /// of the cache (the write half of dcrd `UtxoCache.flush`): nothing
 /// for unmodified entries or absent markers, a delete for spent ones,
@@ -9852,7 +10365,7 @@ fn utxo_flush_rows(cache: &UtxoCacheMap) -> impl Iterator<Item = (OutPoint, Opti
     #[cfg(feature = "std")]
     {
         let mut rows: Vec<(UtxoKey, Option<&UtxoEntry>)> = cache
-            .iter()
+            .iter_dirty_shards()
             .filter_map(|(key, entry)| {
                 let entry = entry.as_ref()?;
                 if !entry.is_modified() {
@@ -9874,7 +10387,7 @@ fn utxo_flush_rows(cache: &UtxoCacheMap) -> impl Iterator<Item = (OutPoint, Opti
     }
     #[cfg(not(feature = "std"))]
     {
-        cache.iter().filter_map(|(key, entry)| {
+        cache.iter_dirty_shards().filter_map(|(key, entry)| {
             let entry = entry.as_ref()?;
             if !entry.is_modified() {
                 return None;
@@ -9958,6 +10471,7 @@ fn check_block_context_for(
     block_hash: Option<&Hash>,
     sig_ops: Option<&BlockSigOps>,
     tx_types: Option<&BlockTxTypes>,
+    reg_outputs_stake_op_clean: Option<(bool, bool)>,
     parent_stake_node: &StakeNode,
     fast_add: bool,
     merkle_checks: &mut LruHashSet,
@@ -9974,6 +10488,7 @@ fn check_block_context_for(
         block_hash,
         sig_ops,
         tx_types,
+        reg_outputs_stake_op_clean,
         prev_height,
         fast_add,
         false,
@@ -12156,6 +12671,8 @@ mod tests {
             block_hash: hash_a,
             sig_ops: Some(counts_a),
             tx_types: Arc::clone(&types_a),
+            reg_outputs_stake_op_clean: None,
+            speculative_filter: None,
         });
 
         // The very allocation: the filed hashes, and nothing is hashed.
@@ -12255,6 +12772,8 @@ mod tests {
             block_hash: hash_a,
             sig_ops: None,
             tx_types: Arc::clone(&types_a),
+            reg_outputs_stake_op_clean: None,
+            speculative_filter: None,
         });
         assert_eq!(chain.accepted_block_hash(&arc_a), Some(hash_a));
         assert_eq!(chain.accepted_block_sig_ops(&arc_a), None);
@@ -12302,6 +12821,7 @@ mod tests {
             &[],
             0,
             filter,
+            None,
             &params,
         );
     }
@@ -12374,6 +12894,7 @@ mod tests {
             &[],
             count,
             filter,
+            None,
             &params,
         );
     }
@@ -12396,6 +12917,7 @@ mod tests {
             &vec![SpentTxOut::default(); count + 1],
             count + 1,
             filter,
+            None,
             &params,
         );
     }
@@ -13294,6 +13816,8 @@ mod tests {
             &genesis,
             &wrong,
             &BlockTxTypes::compute(&genesis),
+            None,
+            None,
             &genesis,
             |_| Ok(Vec::new()),
             &mut view,
@@ -14081,6 +14605,7 @@ mod tests {
                     None,
                     carried,
                     None,
+                    None,
                     &parent_stake_node,
                     false,
                     &mut LruHashSet::new(4),
@@ -14633,6 +15158,7 @@ mod tests {
                         block_hash,
                         None,
                         None,
+                        None,
                         &parent_stake_node,
                         false,
                         &mut merkle_checks,
@@ -14748,6 +15274,8 @@ mod tests {
             &genesis,
             &tx_hashes,
             &BlockTxTypes::compute(&genesis),
+            None,
+            None,
             &genesis,
             |_| Ok(Vec::new()),
             &mut view,
@@ -14762,6 +15290,38 @@ mod tests {
             &|_: &MsgBlock| Ok(()),
             &params,
         );
+    }
+
+    #[test]
+    fn streaming_merkle_matches_calc_merkle_root_all_sizes() {
+        for n in 0usize..=130 {
+            let leaves: Vec<Hash> = (0..n)
+                .map(|i| {
+                    let bytes = (i as u64).to_le_bytes();
+                    dcroxide_chainhash::hash_h(&bytes)
+                })
+                .collect();
+            let mut ref_leaves = leaves.clone();
+            let expected = dcroxide_standalone::calc_merkle_root_in_place(&mut ref_leaves);
+
+            // Push one-by-one.
+            let mut single = StreamingMerkle::new();
+            for &h in &leaves {
+                single.push_leaf(h);
+            }
+            assert_eq!(single.finish(), expected, "single leaf push n={n}");
+
+            // Push in 8-leaf SIMD batches + remainder.
+            let mut batched = StreamingMerkle::new();
+            let (chunks, rem) = leaves.as_chunks::<8>();
+            for chunk in chunks {
+                batched.push_leaf_batch8(chunk);
+            }
+            for &h in rem {
+                batched.push_leaf(h);
+            }
+            assert_eq!(batched.finish(), expected, "batched8 leaf push n={n}");
+        }
     }
 
     /// The connect checks refuse a pooled runner whose block is not the

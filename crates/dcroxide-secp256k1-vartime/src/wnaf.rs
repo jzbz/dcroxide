@@ -102,33 +102,60 @@ pub(crate) fn try_wnaf<T: Digit>(wnaf: &mut [T; WNAF_LEN], a: &Scalar, w: u32) -
         return None;
     }
 
+    // Pack the 128-bit half and skip zero/one runs matching `carry` with
+    // `trailing_zeros()`, iterating only once per nonzero digit (~10-20
+    // iterations instead of 129).
+    let raw = u128::from(s.limbs()[0]) | (u128::from(s.limbs()[1]) << 64);
+    let mask_w = (1u32 << w) - 1;
+    let half_w = 1i32 << (w - 1);
+    let full_w = 1i32 << w;
     let mut bit: u32 = 0;
     while bit < len {
-        if s.get_bits_limb32(bit, 1) == carry {
-            bit += 1;
+        let cur_bit = if bit < 128 {
+            ((raw >> bit) & 1) as u32
+        } else {
+            0
+        };
+        if cur_bit == carry {
+            if bit >= 128 {
+                break;
+            }
+            let shifted = raw >> bit;
+            let skip = if carry == 0 {
+                if shifted == 0 {
+                    break;
+                }
+                shifted.trailing_zeros()
+            } else {
+                (!shifted).trailing_zeros()
+            };
+            bit += skip;
+            if bit >= len {
+                break;
+            }
             continue;
         }
 
-        let now = if w > len - bit { len - bit } else { w };
+        let bits_val = if bit < 128 {
+            ((raw >> bit) as u32) & mask_w
+        } else {
+            0
+        };
+        let mut word = bits_val as i32 + carry as i32;
 
-        let mut word = s.get_bits_var(bit, now) as i32 + carry as i32;
-
-        carry = ((word >> (w - 1)) & 1) as u32;
-        word -= (carry as i32) << w;
+        carry = u32::from(word >= half_w);
+        if carry != 0 {
+            word -= full_w;
+        }
 
         wnaf[bit as usize] = T::from_i32(sign * word);
         last_set_bit = bit as i32;
 
-        bit += now;
+        bit += w;
     }
 
-    // The C's VERIFY block (:208-219), its carry check made a release
-    // check.  It cannot fire once the guard above holds: position 128 is
-    // then 0 and absorbs any carry into the last chunk.  Kept as the C's
-    // check, and the guard also rules out a set bit past the end.
     if carry != 0 {
         return None;
     }
-    debug_assert!((bit..256).all(|b| s.get_bits_limb32(b, 1) == 0));
     Some((last_set_bit + 1) as usize)
 }

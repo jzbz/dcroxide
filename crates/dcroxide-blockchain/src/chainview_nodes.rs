@@ -278,13 +278,60 @@ impl NodeBranchView<'_> {
         Some(id)
     }
 
-    /// The height of the given node when it is an ancestor of (or is)
-    /// the node at the given height along this branch (dcrd
-    /// `IsAncestorOf`).
-    fn ancestor_height(&self, id: NodeId, height: i64) -> Option<i64> {
-        self.node_id(height)?;
-        let id_height = self.store.node(id).height;
-        (id_height <= height && self.node_id(id_height) == Some(id)).then_some(id_height)
+    /// O(1)-amortized check whether `anchor` (previously proven to be an
+    /// ancestor of `descendant`) is an ancestor of `self.tip` and at or below
+    /// `height`, returning the anchor's height and updating `cell` with the
+    /// newly proven descendant `self.tip`.
+    fn cached_anchor_height(
+        &self,
+        cell: &core::cell::Cell<Option<(NodeId, NodeId)>>,
+        height: i64,
+    ) -> Option<i64> {
+        let (anchor, descendant) = cell.get()?;
+        let tip = self.store.node(self.tip);
+        let anchor_height = self.store.node(anchor).height;
+        if anchor_height > height || height > tip.height {
+            return None;
+        }
+        if self.tip == descendant || tip.parent == Some(descendant) {
+            debug_assert_eq!(
+                self.store.ancestor(self.tip, anchor_height),
+                Some(anchor),
+                "remembered BLAKE3 anchor descendant does not descend from anchor"
+            );
+        } else if self.store.ancestor(self.tip, anchor_height) != Some(anchor) {
+            return None;
+        }
+        cell.set(Some((anchor, self.tip)));
+        Some(anchor_height)
+    }
+
+    fn check_active_anchor_entry(
+        &self,
+        entry: &ActiveAnchor,
+        prev_height: i64,
+    ) -> Option<&'static str> {
+        let anchor_height = self.store.node(entry.anchor).height;
+        let tip = self.store.node(self.tip);
+        if anchor_height > prev_height || prev_height > tip.height {
+            return None;
+        }
+        let descendant = entry.descendant.get();
+        if self.tip == descendant || tip.parent == Some(descendant) {
+            debug_assert_eq!(
+                self.store.ancestor(self.tip, anchor_height),
+                Some(entry.anchor),
+                "the node remembered for an activation anchor does not descend from it"
+            );
+        } else {
+            #[cfg(test)]
+            ANCHOR_WALKS.set(ANCHOR_WALKS.get().wrapping_add(1));
+            if self.store.ancestor(self.tip, anchor_height) != Some(entry.anchor) {
+                return None;
+            }
+        }
+        entry.descendant.set(self.tip);
+        Some(entry.choice_id)
     }
 }
 
@@ -325,22 +372,24 @@ impl crate::difficulty::ChainView for NodeBranchView<'_> {
     }
 
     fn blake3_anchor_cached(&self, height: i64) -> Option<i64> {
-        self.ancestor_height(self.store.blake3_work_diff_anchor.get()?, height)
+        self.cached_anchor_height(&self.store.blake3_work_diff_anchor, height)
     }
 
     fn cache_blake3_anchor(&self, height: i64) {
         if let Some(id) = self.node_id(height) {
-            self.store.blake3_work_diff_anchor.set(Some(id));
+            self.store.blake3_work_diff_anchor.set(Some((id, self.tip)));
         }
     }
 
     fn blake3_candidate_anchor_cached(&self, height: i64) -> Option<i64> {
-        self.ancestor_height(self.store.blake3_work_diff_candidate_anchor.get()?, height)
+        self.cached_anchor_height(&self.store.blake3_work_diff_candidate_anchor, height)
     }
 
     fn cache_blake3_candidate_anchor(&self, height: i64) {
         if let Some(id) = self.node_id(height) {
-            self.store.blake3_work_diff_candidate_anchor.set(Some(id));
+            self.store
+                .blake3_work_diff_candidate_anchor
+                .set(Some((id, self.tip)));
         }
     }
 }
@@ -369,6 +418,10 @@ impl crate::stakever::VersionChainView for NodeBranchView<'_> {
         }
     }
 
+    #[allow(
+        clippy::arithmetic_side_effects,
+        reason = "window counts are <= num_to_check <= 1024; ring indices are masked with & 1023"
+    )]
     fn is_majority_block_version(
         &self,
         start_height: i64,
@@ -376,13 +429,104 @@ impl crate::stakever::VersionChainView for NodeBranchView<'_> {
         num_to_check: u64,
         num_required: u64,
     ) -> Option<bool> {
+        let Some(start_id) = self.node_id(start_height) else {
+            return Some(0 == num_required);
+        };
+        if num_to_check == 0 {
+            return Some(0 == num_required);
+        }
+
+        // O(1) sliding-window ring buffer for windows up to 1024 blocks
+        // (covers mainnet/testnet/simnet/regnet BlockUpgradeNumToCheck = 1000).
+        if num_to_check <= 1024 {
+            let mut windows = self.store.block_ver_windows.borrow_mut();
+            let mut match_slot: Option<usize> = None;
+            let mut free_slot: Option<usize> = None;
+            for (idx, slot) in windows.iter().enumerate() {
+                match slot {
+                    Some(w) if w.min_ver == min_ver && w.window_len == num_to_check => {
+                        match_slot = Some(idx);
+                        break;
+                    }
+                    None if free_slot.is_none() => free_slot = Some(idx),
+                    _ => {}
+                }
+            }
+
+            let found = if let Some(slot_idx) = match_slot {
+                let w = windows[slot_idx].as_mut().expect("matched slot");
+                if w.tip == start_id {
+                    w.found
+                } else if self.store.node(start_id).parent == Some(w.tip) {
+                    let n = self.store.node(start_id);
+                    let h = n.height as usize;
+                    let new_bit = u64::from(n.block_version >= min_ver);
+                    if w.window_actual == num_to_check {
+                        let drop_idx = h.wrapping_sub(num_to_check as usize) & 1023;
+                        let old_bit = (w.bits[drop_idx >> 6] >> (drop_idx & 63)) & 1;
+                        w.found = w.found + new_bit - old_bit;
+                    } else {
+                        w.window_actual += 1;
+                        w.found += new_bit;
+                    }
+                    let ring_idx = h & 1023;
+                    let mask = 1u64 << (ring_idx & 63);
+                    if new_bit != 0 {
+                        w.bits[ring_idx >> 6] |= mask;
+                    } else {
+                        w.bits[ring_idx >> 6] &= !mask;
+                    }
+                    w.tip = start_id;
+                    w.found
+                } else {
+                    let built = build_block_ver_window(self.store, start_id, min_ver, num_to_check);
+                    let f = built.found;
+                    *w = built;
+                    f
+                }
+            } else {
+                let built = build_block_ver_window(self.store, start_id, min_ver, num_to_check);
+                let f = built.found;
+                let dst = free_slot.unwrap_or(0);
+                // Rotate eviction slot slightly if full so slot 0 doesn't thrash.
+                if free_slot.is_none() {
+                    windows.rotate_left(1);
+                    windows[3] = Some(built);
+                } else {
+                    windows[dst] = Some(built);
+                }
+                f
+            };
+            drop(windows);
+
+            let ans = found >= num_required;
+            #[cfg(debug_assertions)]
+            {
+                let mut ref_found = 0u64;
+                let mut i = 0u64;
+                let mut cur = Some(start_id);
+                while let Some(cid) = cur {
+                    if i >= num_to_check {
+                        break;
+                    }
+                    let n = self.store.node(cid);
+                    if n.block_version >= min_ver {
+                        ref_found += 1;
+                    }
+                    i += 1;
+                    cur = n.parent;
+                }
+                debug_assert_eq!(
+                    found, ref_found,
+                    "sliding window block_version count disagreed with full walk"
+                );
+            }
+            return Some(ans);
+        }
+
         let mut num_found: u64 = 0;
         let mut i: u64 = 0;
-        let mut id = self.node_id(start_height);
-        #[allow(
-            clippy::arithmetic_side_effects,
-            reason = "i < num_to_check and num_found <= i at every iteration"
-        )]
+        let mut id = Some(start_id);
         while let Some(cur) = id {
             if !(i < num_to_check
                 && num_found < num_required
@@ -537,47 +681,20 @@ impl crate::thresholdstate::VoteChainView for NodeBranchView<'_> {
     }
 
     fn active_anchor_cached(&self, agenda_id: &str, prev_height: i64) -> Option<&'static str> {
+        if let Some(slot) = crate::agendas::known_agenda_slot(agenda_id) {
+            let anchors = self.store.known_agenda_anchors.borrow();
+            let entry = anchors[slot].as_ref()?;
+            return self.check_active_anchor_entry(entry, prev_height);
+        }
         let anchors = self.store.agenda_active_anchors.borrow();
         let entry = anchors.get(agenda_id)?;
-        let anchor_height = self.store.node(entry.anchor).height;
-        let tip = self.store.node(self.tip);
-        if anchor_height > prev_height || prev_height > tip.height {
-            return None;
-        }
-
-        // The anchor is an ancestor of the tip exactly when the node at the
-        // anchor's height on the tip's branch is the anchor, which dcrd
-        // finds by walking there on every query (`IsAncestorOf`,
-        // `blockindex.go:372-374`, called at `thresholdstate.go:454` and
-        // `agendas.go:652`).  The branch of a node is its parent's branch
-        // and the node, one block higher (the positional header checks
-        // refuse any other height, and the skip list is built on it), and
-        // the remembered node is at or above the anchor's height on a branch
-        // that holds the anchor there.  So a tip that is the remembered
-        // node, or a child of it, has the anchor at that height too, and the
-        // walk would only find it again.  Every other tip is walked for as
-        // before: one on another branch, one below the remembered node, or
-        // one more than a block past it.  Only a tip the anchor was just
-        // shown to be an ancestor of is remembered in its place.
-        let descendant = entry.descendant.get();
-        if self.tip == descendant || tip.parent == Some(descendant) {
-            debug_assert_eq!(
-                self.store.ancestor(self.tip, anchor_height),
-                Some(entry.anchor),
-                "the node remembered for an activation anchor does not descend from it"
-            );
-        } else {
-            #[cfg(test)]
-            ANCHOR_WALKS.set(ANCHOR_WALKS.get().wrapping_add(1));
-            if self.store.ancestor(self.tip, anchor_height) != Some(entry.anchor) {
-                return None;
-            }
-        }
-        entry.descendant.set(self.tip);
-        Some(entry.choice_id)
+        self.check_active_anchor_entry(entry, prev_height)
     }
 
     fn has_active_anchor(&self, agenda_id: &str) -> bool {
+        if let Some(slot) = crate::agendas::known_agenda_slot(agenda_id) {
+            return self.store.known_agenda_anchors.borrow()[slot].is_some();
+        }
         self.store
             .agenda_active_anchors
             .borrow()
@@ -589,17 +706,59 @@ impl crate::thresholdstate::VoteChainView for NodeBranchView<'_> {
             return;
         }
         if let Some(id) = self.store.ancestor(self.tip, height) {
-            // The walk above is the proof that this view's tip descends
-            // from the new anchor.
-            self.store.agenda_active_anchors.borrow_mut().insert(
-                alloc::string::String::from(agenda_id),
-                ActiveAnchor {
-                    anchor: id,
-                    choice_id,
-                    descendant: core::cell::Cell::new(self.tip),
-                },
-            );
+            let entry = ActiveAnchor {
+                anchor: id,
+                choice_id,
+                descendant: core::cell::Cell::new(self.tip),
+            };
+            if let Some(slot) = crate::agendas::known_agenda_slot(agenda_id) {
+                self.store.known_agenda_anchors.borrow_mut()[slot] = Some(entry);
+            } else {
+                self.store
+                    .agenda_active_anchors
+                    .borrow_mut()
+                    .insert(alloc::string::String::from(agenda_id), entry);
+            }
         }
+    }
+}
+
+/// Build an exact sliding-window bitset for `min_ver` over up to
+/// `window_len <= 1024` ancestors ending at `start_id` (inclusive).
+#[allow(
+    clippy::arithmetic_side_effects,
+    reason = "count <= window_len <= 1024 and ring_idx = height & 1023"
+)]
+fn build_block_ver_window(
+    store: &NodeStore,
+    start_id: NodeId,
+    min_ver: i32,
+    window_len: u64,
+) -> crate::blockindex::BlockVerWindow {
+    let mut bits = [0u64; 16];
+    let mut found = 0u64;
+    let mut count = 0u64;
+    let mut cur = Some(start_id);
+    while let Some(id) = cur {
+        if count >= window_len {
+            break;
+        }
+        let n = store.node(id);
+        if n.block_version >= min_ver {
+            found += 1;
+            let ring_idx = (n.height as usize) & 1023;
+            bits[ring_idx >> 6] |= 1u64 << (ring_idx & 63);
+        }
+        count += 1;
+        cur = n.parent;
+    }
+    crate::blockindex::BlockVerWindow {
+        tip: start_id,
+        min_ver,
+        window_len,
+        window_actual: count,
+        found,
+        bits,
     }
 }
 
@@ -695,6 +854,21 @@ mod tests {
                 Some(entry.choice_id),
                 "{what}: the node remembered for {agenda_id} does not descend from its anchor"
             );
+        }
+        for (slot, entry) in store.known_agenda_anchors.borrow().iter().enumerate() {
+            if let Some(entry) = entry {
+                let descendant = entry.descendant.get();
+                assert_eq!(
+                    walked(
+                        store,
+                        Some((entry.anchor, entry.choice_id)),
+                        descendant,
+                        store.node(descendant).height
+                    ),
+                    Some(entry.choice_id),
+                    "{what}: the node remembered for known slot {slot} does not descend from its anchor"
+                );
+            }
         }
     }
 

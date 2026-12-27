@@ -90,15 +90,18 @@
 use alloc::sync::{Arc, Weak};
 use alloc::vec::Vec;
 #[cfg(any(test, feature = "std"))]
-use core::sync::atomic::{AtomicBool, AtomicI64, AtomicU8, AtomicU64, AtomicUsize, Ordering};
+use core::sync::atomic::{
+    AtomicBool, AtomicI64, AtomicU8, AtomicU32, AtomicU64, AtomicUsize, Ordering,
+};
 
 use dcroxide_chainhash::Hash;
 use dcroxide_txscript::{
-    Engine, OP_1, OP_3, OP_CHECKMULTISIG, OP_CHECKSIG, OP_DATA_1, OP_DATA_20, OP_DATA_33,
-    OP_DATA_65, OP_DATA_75, OP_DUP, OP_EQUAL, OP_EQUALVERIFY, OP_HASH160, OP_PUSHDATA1, OP_SSGEN,
-    OP_SSRTX, OP_SSTX, SIG_HASH_ALL, ScriptFlags, SigCache,
+    CanonicalP2pkhItem, CanonicalP2pkhKind, Engine, OP_1, OP_2, OP_3, OP_CHECKMULTISIG,
+    OP_CHECKSIG, OP_CHECKSIGALT, OP_DATA_1, OP_DATA_20, OP_DATA_33, OP_DATA_65, OP_DATA_75, OP_DUP,
+    OP_EQUAL, OP_EQUALVERIFY, OP_HASH160, OP_PUSHDATA1, OP_SSGEN, OP_SSRTX, OP_SSTX, OP_SSTXCHANGE,
+    SIG_HASH_ALL, ScriptFlags, SigCache, verify_canonical_p2pkh_batch,
 };
-use dcroxide_wire::{MsgBlock, MsgTx, OutPoint, TX_TREE_REGULAR, TX_TREE_STAKE};
+use dcroxide_wire::{CurrencyNet, MsgBlock, MsgTx, OutPoint, TX_TREE_REGULAR, TX_TREE_STAKE};
 
 use crate::blockhashes::BlockTxHashes;
 #[cfg(any(test, feature = "std"))]
@@ -119,11 +122,52 @@ pub(crate) const FLAGS: ScriptFlags = ScriptFlags(
         | ScriptFlags::VERIFY_TREASURY.0,
 );
 
-/// The length of a pay-to-pubkey-hash script.
+/// Expected consensus `ScriptFlags` for a block at `height` on `net`,
+/// derived from the historical activation heights of `lnfeatures` (DCP0002/3)
+/// and `treasury` (DCP0006).  Used only to choose the flags speculative
+/// pre-verification runs under; connect-time validation always requires exact
+/// equality (`PreverifiedBlock::matches_flags`) against the chain's actual
+/// `consensus_script_verify_flags`.
+pub fn expected_script_flags(net: CurrencyNet, height: u32) -> ScriptFlags {
+    const BASE: u32 =
+        ScriptFlags::VERIFY_CLEAN_STACK.0 | ScriptFlags::VERIFY_CHECK_LOCK_TIME_VERIFY.0;
+    const LN: u32 = ScriptFlags::VERIFY_CHECK_SEQUENCE_VERIFY.0 | ScriptFlags::VERIFY_SHA256.0;
+    const TREASURY: u32 = ScriptFlags::VERIFY_TREASURY.0;
+    match net {
+        CurrencyNet::MAIN_NET => {
+            let mut f = BASE;
+            if height >= 189_568 {
+                f |= LN;
+            }
+            if height >= 552_448 {
+                f |= TREASURY;
+            }
+            ScriptFlags(f)
+        }
+        CurrencyNet::TEST_NET3 => {
+            let mut f = BASE | LN;
+            if height >= 560_208 {
+                f |= TREASURY;
+            }
+            ScriptFlags(f)
+        }
+        _ => FLAGS,
+    }
+}
+
+/// The length of an ECDSA pay-to-pubkey-hash script.
 const P2PKH_LEN: usize = 25;
+
+/// The length of a Schnorr (`OP_2 OP_CHECKSIGALT`) pay-to-pubkey-hash script.
+const P2PKH_SCHNORR_LEN: usize = 26;
 
 /// The length of a pay-to-script-hash script.
 const P2SH_LEN: usize = 23;
+
+/// Number of candidates claimed per worker step in [`BlockJob`] to feed
+/// 16-wide batched ECDSA/Schnorr signature verification and 8-lane SIMD
+/// `hash160_33_x8`.
+const PREVERIFY_BATCH_CLAIM: usize = 16;
 
 /// Hard upper bound on a `signature_script` considered for bounded P2SH
 /// multisig pre-verification (3 DER `SigHashAll` signatures + 3-key redeem
@@ -133,59 +177,89 @@ const MAX_P2SH_SIG_SCRIPT_LEN: usize = 384;
 /// Which standard template a [`Guess`] encodes.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 enum GuessKind {
-    P2pkh,
+    EcdsaP2pkh,
     P2sh,
+    SchnorrP2pkh,
 }
 
-/// A script guessed for an input: pay-to-pubkey-hash or pay-to-script-hash,
+/// A script guessed for an input: ECDSA P2PKH, Schnorr P2PKH, or P2SH,
 /// behind a stake opcode or not.
+#[derive(Clone, Copy)]
 struct Guess {
-    bytes: [u8; P2PKH_LEN + 1],
+    bytes: [u8; P2PKH_SCHNORR_LEN + 1],
     tagged: bool,
     kind: GuessKind,
 }
 
 impl Guess {
-    /// Pay to the hash of `key`, behind `tag` when there is one.
-    fn new(tag: Option<u8>, key: &[u8]) -> Guess {
-        let hash = dcroxide_txscript::stdaddr::hash160(key);
-        let mut bytes = [0u8; P2PKH_LEN + 1];
+    /// Build a P2PKH or P2SH guess from an already-computed 20-byte hash.
+    fn from_hash(tag: Option<u8>, hash: &[u8; 20], kind: GuessKind) -> Guess {
+        let mut bytes = [0u8; P2PKH_SCHNORR_LEN + 1];
         let (head, body) = bytes.split_at_mut(1);
         head[0] = tag.unwrap_or(0);
-        body[0] = OP_DUP;
-        body[1] = OP_HASH160;
-        body[2] = OP_DATA_20;
-        body[3..23].copy_from_slice(&hash);
-        body[23] = OP_EQUALVERIFY;
-        body[24] = OP_CHECKSIG;
+        match kind {
+            GuessKind::EcdsaP2pkh => {
+                body[0] = OP_DUP;
+                body[1] = OP_HASH160;
+                body[2] = OP_DATA_20;
+                body[3..23].copy_from_slice(hash);
+                body[23] = OP_EQUALVERIFY;
+                body[24] = OP_CHECKSIG;
+            }
+            GuessKind::SchnorrP2pkh => {
+                body[0] = OP_DUP;
+                body[1] = OP_HASH160;
+                body[2] = OP_DATA_20;
+                body[3..23].copy_from_slice(hash);
+                body[23] = OP_EQUALVERIFY;
+                body[24] = OP_2;
+                body[25] = OP_CHECKSIGALT;
+            }
+            GuessKind::P2sh => {
+                body[0] = OP_HASH160;
+                body[1] = OP_DATA_20;
+                body[2..22].copy_from_slice(hash);
+                body[22] = OP_EQUAL;
+            }
+        }
         Guess {
             bytes,
             tagged: tag.is_some(),
-            kind: GuessKind::P2pkh,
+            kind,
         }
+    }
+
+    /// Pay to the hash of `key` (ECDSA), behind `tag` when there is one.
+    fn new(tag: Option<u8>, key: &[u8]) -> Guess {
+        let hash = dcroxide_txscript::stdaddr::hash160(key);
+        Self::from_hash(tag, &hash, GuessKind::EcdsaP2pkh)
+    }
+
+    /// Pay to the hash of `key` (Schnorr `OP_2 OP_CHECKSIGALT`), behind `tag`
+    /// when there is one.
+    fn new_schnorr(tag: Option<u8>, key: &[u8]) -> Guess {
+        let hash = dcroxide_txscript::stdaddr::hash160(key);
+        Self::from_hash(tag, &hash, GuessKind::SchnorrP2pkh)
     }
 
     /// Pay to the script hash of `redeem_script`, behind `tag` when there is
     /// one.
     fn new_p2sh(tag: Option<u8>, redeem_script: &[u8]) -> Guess {
         let hash = dcroxide_txscript::stdaddr::hash160(redeem_script);
-        let mut bytes = [0u8; P2PKH_LEN + 1];
-        let (head, body) = bytes.split_at_mut(1);
-        head[0] = tag.unwrap_or(0);
-        body[0] = OP_HASH160;
-        body[1] = OP_DATA_20;
-        body[2..22].copy_from_slice(&hash);
-        body[22] = OP_EQUAL;
-        Guess {
-            bytes,
-            tagged: tag.is_some(),
-            kind: GuessKind::P2sh,
-        }
+        Self::from_hash(tag, &hash, GuessKind::P2sh)
+    }
+
+    /// Replace the leading stake opcode tag in place without recomputing hash160.
+    #[inline]
+    fn set_tag(&mut self, tag: u8) {
+        self.bytes[0] = tag;
+        self.tagged = true;
     }
 
     fn script(&self) -> &[u8] {
         let end = match self.kind {
-            GuessKind::P2pkh => P2PKH_LEN + 1,
+            GuessKind::EcdsaP2pkh => P2PKH_LEN + 1,
+            GuessKind::SchnorrP2pkh => P2PKH_SCHNORR_LEN + 1,
             GuessKind::P2sh => P2SH_LEN + 1,
         };
         if self.tagged {
@@ -198,10 +272,18 @@ impl Guess {
     #[cfg(any(test, feature = "std"))]
     fn hash_bytes(&self) -> &[u8] {
         match self.kind {
-            GuessKind::P2pkh => &self.bytes[4..24],
+            GuessKind::EcdsaP2pkh | GuessKind::SchnorrP2pkh => &self.bytes[4..24],
             GuessKind::P2sh => &self.bytes[3..23],
         }
     }
+}
+
+/// Whether `(sig, key)` from [`sig_and_key`] looks like a 64-byte raw Schnorr
+/// signature + `SIG_HASH_ALL` (65 bytes) with a 33-byte compressed pubkey,
+/// rather than a 65-byte DER ECDSA signature (`0x30 0x3e 0x02 ...`).
+#[inline]
+fn is_likely_schnorr_p2pkh(sig: &[u8], key: &[u8]) -> bool {
+    sig.len() == 65 && key.len() == 33 && !(sig[0] == 0x30 && sig[1] == 62 && sig[2] == 0x02)
 }
 
 /// The signature and the public key of a signature script that is
@@ -341,12 +423,16 @@ fn has_guessable_template(sig_script: &[u8]) -> bool {
     sig_and_key(sig_script).is_some() || p2sh_multisig_redeem(sig_script).is_some()
 }
 
-/// Build the [`Guess`] for `sig_script` under `tag`, if it matches either
-/// template.
+/// Build the [`Guess`] for `sig_script` under `tag`, if it matches any
+/// supported template (ECDSA P2PKH, Schnorr P2PKH, or bounded P2SH multisig).
 #[inline]
 fn guess_for_sig_script(tag: Option<u8>, sig_script: &[u8]) -> Option<Guess> {
-    if let Some((_, key)) = sig_and_key(sig_script) {
-        return Some(Guess::new(tag, key));
+    if let Some((sig, key)) = sig_and_key(sig_script) {
+        return Some(if is_likely_schnorr_p2pkh(sig, key) {
+            Guess::new_schnorr(tag, key)
+        } else {
+            Guess::new(tag, key)
+        });
     }
     p2sh_multisig_redeem(sig_script).map(|redeem| Guess::new_p2sh(tag, redeem))
 }
@@ -370,8 +456,41 @@ fn guessed_tag(spender: &MsgTx, prev: &OutPoint, stake_tree: bool) -> Option<Opt
     }
 }
 
+/// Optional fallback stake tag tried only when the primary guessed tag fails
+/// verification: stake-tree outputs at index `>= 2` are either vote payouts
+/// (`OP_SSGEN`) or ticket purchase change (`OP_SSTXCHANGE`).
+#[inline]
+fn fallback_tag(primary: Option<u8>) -> Option<u8> {
+    if primary == Some(OP_SSGEN) {
+        Some(OP_SSTXCHANGE)
+    } else {
+        None
+    }
+}
+
+/// Run a single P2SH guess through `Engine`.
+#[allow(clippy::too_many_arguments)]
+fn check_p2sh_engine(
+    tx: &MsgTx,
+    tx_in_idx: usize,
+    tx_hash: &Hash,
+    guess: &Guess,
+    script_flags: ScriptFlags,
+    sig_cache: &SigCache,
+    write_sig_cache: bool,
+) -> bool {
+    let Ok(mut engine) = Engine::new(guess.script(), tx, tx_in_idx, script_flags, 0) else {
+        return false;
+    };
+    engine.set_sig_cache(sig_cache);
+    engine.set_write_sig_cache(write_sig_cache);
+    engine.set_tx_hash(tx_hash);
+    engine.execute().is_ok()
+}
+
 /// Run input `tx_in_idx` of `tx` against the script guessed for it,
-/// under `tag`, with the cache and the transaction's hash attached.
+/// under `tag` (with optional `OP_SSTXCHANGE` fallback for `OP_SSGEN`),
+/// with the cache and the transaction's hash attached.
 /// `None` when the input has no guess; `Some(Some(guess))` when the
 /// guessed script verified; `Some(None)` when the guess failed.
 fn check_input_guess(
@@ -382,17 +501,17 @@ fn check_input_guess(
     sig_cache: &SigCache,
 ) -> Option<Option<Guess>> {
     let tx_in = tx.tx_in.get(tx_in_idx)?;
-    let guess = guess_for_sig_script(tag, &tx_in.signature_script)?;
-    let Ok(mut engine) = Engine::new(guess.script(), tx, tx_in_idx, FLAGS, 0) else {
-        return Some(None);
-    };
-    engine.set_sig_cache(sig_cache);
-    engine.set_tx_hash(tx_hash);
-    if engine.execute().is_ok() {
-        Some(Some(guess))
-    } else {
-        Some(None)
+    let mut guess = guess_for_sig_script(tag, &tx_in.signature_script)?;
+    if check_p2sh_engine(tx, tx_in_idx, tx_hash, &guess, FLAGS, sig_cache, true) {
+        return Some(Some(guess));
     }
+    if let Some(alt) = fallback_tag(tag) {
+        guess.set_tag(alt);
+        if check_p2sh_engine(tx, tx_in_idx, tx_hash, &guess, FLAGS, sig_cache, true) {
+            return Some(Some(guess));
+        }
+    }
+    Some(None)
 }
 
 /// Run input `tx_in_idx` of `tx` against the script guessed for it,
@@ -484,42 +603,224 @@ fn candidates(block: &MsgBlock) -> Vec<Candidate> {
     found
 }
 
-/// Check a candidate of `block`, whose transaction hashes `tx_hashes`
-/// are, returning the verified [`Guess`] on success.
-fn check_candidate_guess(
+/// Check up to [`PREVERIFY_BATCH_CLAIM`] candidates at once using 8-lane SIMD
+/// `hash160_33_x8` for 33-byte pubkeys and 16-wide batched ECDSA/Schnorr
+/// verification (`verify_canonical_p2pkh_batch`), with `OP_SSTXCHANGE` fallback
+/// for stake outputs guessed as `OP_SSGEN`, and `Engine` for bounded P2SH
+/// multisig candidates.
+#[allow(clippy::too_many_arguments)]
+fn check_candidate_chunk(
     block: &MsgBlock,
     tx_hashes: &BlockTxHashes,
-    candidate: &Candidate,
+    chunk: &[Candidate],
+    script_flags: ScriptFlags,
     sig_cache: &SigCache,
-) -> Option<Guess> {
-    let (txs, hashes) = if candidate.stake {
-        (&block.stransactions, tx_hashes.stake())
-    } else {
-        (&block.transactions, tx_hashes.regular())
-    };
-    let tx_idx = candidate.tx_idx as usize;
-    let (Some(tx), Some(tx_hash)) = (txs.get(tx_idx), hashes.get(tx_idx)) else {
-        return None;
-    };
-    check_input_guess(
-        tx,
-        candidate.tx_in_idx as usize,
-        tx_hash,
-        candidate.tag,
-        sig_cache,
-    )
-    .flatten()
-}
+    write_sig_cache: bool,
+    out: &mut [Option<Guess>; PREVERIFY_BATCH_CLAIM],
+) {
+    debug_assert!(chunk.len() <= PREVERIFY_BATCH_CLAIM);
+    for slot in &mut out[..chunk.len()] {
+        *slot = None;
+    }
 
-/// Check a candidate of `block`, whose transaction hashes `tx_hashes`
-/// are.  Whether the run succeeded.
-fn check_candidate(
-    block: &MsgBlock,
-    tx_hashes: &BlockTxHashes,
-    candidate: &Candidate,
-    sig_cache: &SigCache,
-) -> bool {
-    check_candidate_guess(block, tx_hashes, candidate, sig_cache).is_some()
+    // Per-slot extracted P2PKH metadata for batch hashing + batch verify.
+    struct P2pkhSlot<'a> {
+        chunk_idx: usize,
+        tx: &'a MsgTx,
+        tx_hash: &'a Hash,
+        tx_in_idx: usize,
+        sig_bytes: &'a [u8],
+        pk_bytes: &'a [u8],
+        kind: CanonicalP2pkhKind,
+        tag: Option<u8>,
+        alt_tag: Option<u8>,
+    }
+
+    let mut p2pkh_slots: [Option<P2pkhSlot<'_>>; PREVERIFY_BATCH_CLAIM] =
+        [const { None }; PREVERIFY_BATCH_CLAIM];
+    let mut p2pkh_len = 0usize;
+    let mut pk33_bufs = [[0u8; 33]; PREVERIFY_BATCH_CLAIM];
+    let mut pk33_slot_idx = [0usize; PREVERIFY_BATCH_CLAIM];
+    let mut pk33_len = 0usize;
+    let mut hashes20 = [[0u8; 20]; PREVERIFY_BATCH_CLAIM];
+
+    for (chunk_idx, candidate) in chunk.iter().enumerate() {
+        let (txs, hashes) = if candidate.stake {
+            (&block.stransactions, tx_hashes.stake())
+        } else {
+            (&block.transactions, tx_hashes.regular())
+        };
+        let tx_idx = candidate.tx_idx as usize;
+        let tx_in_idx = candidate.tx_in_idx as usize;
+        let (Some(tx), Some(tx_hash)) = (txs.get(tx_idx), hashes.get(tx_idx)) else {
+            continue;
+        };
+        let Some(tx_in) = tx.tx_in.get(tx_in_idx) else {
+            continue;
+        };
+        let sig_script = &tx_in.signature_script;
+        if let Some((sig, key)) = sig_and_key(sig_script) {
+            let slot_idx = p2pkh_len;
+            p2pkh_len = p2pkh_len.wrapping_add(1);
+            let kind = if is_likely_schnorr_p2pkh(sig, key) {
+                CanonicalP2pkhKind::Schnorr
+            } else {
+                CanonicalP2pkhKind::Ecdsa
+            };
+            if key.len() == 33 {
+                pk33_bufs[pk33_len].copy_from_slice(key);
+                pk33_slot_idx[pk33_len] = slot_idx;
+                pk33_len = pk33_len.wrapping_add(1);
+            } else {
+                hashes20[slot_idx] = dcroxide_txscript::stdaddr::hash160(key);
+            }
+            p2pkh_slots[slot_idx] = Some(P2pkhSlot {
+                chunk_idx,
+                tx,
+                tx_hash,
+                tx_in_idx,
+                sig_bytes: &sig[..sig.len().wrapping_sub(1)],
+                pk_bytes: key,
+                kind,
+                tag: candidate.tag,
+                alt_tag: fallback_tag(candidate.tag),
+            });
+        } else if let Some(redeem) = p2sh_multisig_redeem(sig_script) {
+            let mut guess = Guess::new_p2sh(candidate.tag, redeem);
+            if check_p2sh_engine(
+                tx,
+                tx_in_idx,
+                tx_hash,
+                &guess,
+                script_flags,
+                sig_cache,
+                write_sig_cache,
+            ) {
+                out[chunk_idx] = Some(guess);
+            } else if let Some(alt) = fallback_tag(candidate.tag) {
+                guess.set_tag(alt);
+                if check_p2sh_engine(
+                    tx,
+                    tx_in_idx,
+                    tx_hash,
+                    &guess,
+                    script_flags,
+                    sig_cache,
+                    write_sig_cache,
+                ) {
+                    out[chunk_idx] = Some(guess);
+                }
+            }
+        }
+    }
+
+    if p2pkh_len == 0 {
+        return;
+    }
+
+    // Batch-hash 33-byte pubkeys 8 or 4 at a time via SIMD RIPEMD-160(SHA-256).
+    let mut off = 0usize;
+    while pk33_len.wrapping_sub(off) >= 8 {
+        let pks: [[u8; 33]; 8] = core::array::from_fn(|j| pk33_bufs[off.wrapping_add(j)]);
+        let h8 = dcroxide_txscript::stdaddr::hash160_33_x8(&pks);
+        for (j, h) in h8.into_iter().enumerate() {
+            hashes20[pk33_slot_idx[off.wrapping_add(j)]] = h;
+        }
+        off = off.wrapping_add(8);
+    }
+    while pk33_len.wrapping_sub(off) >= 4 {
+        let pks: [[u8; 33]; 4] = core::array::from_fn(|j| pk33_bufs[off.wrapping_add(j)]);
+        let h4 = dcroxide_txscript::stdaddr::hash160_33_x4(&pks);
+        for (j, h) in h4.into_iter().enumerate() {
+            hashes20[pk33_slot_idx[off.wrapping_add(j)]] = h;
+        }
+        off = off.wrapping_add(4);
+    }
+    while off < pk33_len {
+        hashes20[pk33_slot_idx[off]] = dcroxide_txscript::stdaddr::hash160(&pk33_bufs[off]);
+        off = off.wrapping_add(1);
+    }
+
+    // Build primary guessed scripts on the stack.
+    let mut guesses: [Option<Guess>; PREVERIFY_BATCH_CLAIM] = [None; PREVERIFY_BATCH_CLAIM];
+    for i in 0..p2pkh_len {
+        let slot = p2pkh_slots[i].as_ref().expect("populated p2pkh slot");
+        let gkind = match slot.kind {
+            CanonicalP2pkhKind::Ecdsa => GuessKind::EcdsaP2pkh,
+            CanonicalP2pkhKind::Schnorr => GuessKind::SchnorrP2pkh,
+        };
+        guesses[i] = Some(Guess::from_hash(slot.tag, &hashes20[i], gkind));
+    }
+
+    let mut valid = [false; PREVERIFY_BATCH_CLAIM];
+    {
+        let mut batch_items: Vec<CanonicalP2pkhItem<'_>> = Vec::with_capacity(p2pkh_len);
+        for i in 0..p2pkh_len {
+            let slot = p2pkh_slots[i].as_ref().expect("populated p2pkh slot");
+            let guess = guesses[i].as_ref().expect("populated guess");
+            batch_items.push(CanonicalP2pkhItem {
+                tx: slot.tx,
+                tx_idx: slot.tx_in_idx,
+                tx_hash: slot.tx_hash,
+                pk_script: guess.script(),
+                sig_bytes: slot.sig_bytes,
+                pk_bytes: slot.pk_bytes,
+                kind: slot.kind,
+            });
+        }
+        verify_canonical_p2pkh_batch(
+            &batch_items,
+            Some(sig_cache),
+            write_sig_cache,
+            &mut valid[..p2pkh_len],
+        );
+    }
+
+    // Record primary winners and collect any `OP_SSGEN -> OP_SSTXCHANGE` retries.
+    let mut retry_slots = [0usize; PREVERIFY_BATCH_CLAIM];
+    let mut retry_len = 0usize;
+    for i in 0..p2pkh_len {
+        let slot = p2pkh_slots[i].as_ref().expect("populated p2pkh slot");
+        if valid[i] {
+            out[slot.chunk_idx] = guesses[i];
+        } else if let Some(alt) = slot.alt_tag {
+            guesses[i].as_mut().expect("populated guess").set_tag(alt);
+            retry_slots[retry_len] = i;
+            retry_len = retry_len.wrapping_add(1);
+        }
+    }
+
+    if retry_len > 0 {
+        let mut retry_valid = [false; PREVERIFY_BATCH_CLAIM];
+        {
+            let mut retry_items: Vec<CanonicalP2pkhItem<'_>> = Vec::with_capacity(retry_len);
+            for &idx in &retry_slots[..retry_len] {
+                let slot = p2pkh_slots[idx].as_ref().expect("populated p2pkh slot");
+                let guess = guesses[idx].as_ref().expect("populated guess");
+                retry_items.push(CanonicalP2pkhItem {
+                    tx: slot.tx,
+                    tx_idx: slot.tx_in_idx,
+                    tx_hash: slot.tx_hash,
+                    pk_script: guess.script(),
+                    sig_bytes: slot.sig_bytes,
+                    pk_bytes: slot.pk_bytes,
+                    kind: slot.kind,
+                });
+            }
+            verify_canonical_p2pkh_batch(
+                &retry_items,
+                Some(sig_cache),
+                write_sig_cache,
+                &mut retry_valid[..retry_len],
+            );
+        }
+        for (r, &idx) in retry_slots[..retry_len].iter().enumerate() {
+            if retry_valid[r] {
+                let slot = p2pkh_slots[idx].as_ref().expect("populated p2pkh slot");
+                out[slot.chunk_idx] = guesses[idx];
+            }
+        }
+    }
 }
 
 /// What pre-verifying some inputs on the calling thread came to.
@@ -540,10 +841,15 @@ pub fn preverify_block(
 ) -> PreverifiedInputs {
     tx_hashes.assert_for(block);
     let mut done = PreverifiedInputs::default();
-    for candidate in candidates(block) {
-        done.checked = done.checked.wrapping_add(1);
-        if check_candidate(block, tx_hashes, &candidate, sig_cache) {
-            done.verified = done.verified.wrapping_add(1);
+    let all = candidates(block);
+    let mut out = [None; PREVERIFY_BATCH_CLAIM];
+    for chunk in all.chunks(PREVERIFY_BATCH_CLAIM) {
+        check_candidate_chunk(block, tx_hashes, chunk, FLAGS, sig_cache, true, &mut out);
+        done.checked = done.checked.wrapping_add(chunk.len() as u64);
+        for slot in &out[..chunk.len()] {
+            if slot.is_some() {
+                done.verified = done.verified.wrapping_add(1);
+            }
         }
     }
     done
@@ -607,11 +913,15 @@ impl VerifiedSlot {
         let w0 = u64::from_le_bytes([h[0], h[1], h[2], h[3], h[4], h[5], h[6], h[7]]);
         let w1 = u64::from_le_bytes([h[8], h[9], h[10], h[11], h[12], h[13], h[14], h[15]]);
         let h2 = u64::from(u32::from_le_bytes([h[16], h[17], h[18], h[19]]));
-        let is_p2sh = matches!(guess.kind, GuessKind::P2sh);
+        let kind_bits: u64 = match guess.kind {
+            GuessKind::EcdsaP2pkh => 0,
+            GuessKind::P2sh => 1,
+            GuessKind::SchnorrP2pkh => 2,
+        };
         let w2 = h2
             | (u64::from(guess.bytes[0]) << 32)
             | (u64::from(u8::from(guess.tagged)) << 40)
-            | (u64::from(u8::from(is_p2sh)) << 41);
+            | (kind_bits << 41);
         self.w0.store(w0, Ordering::Relaxed);
         self.w1.store(w1, Ordering::Relaxed);
         self.w2.store(w2, Ordering::Relaxed);
@@ -627,9 +937,14 @@ impl VerifiedSlot {
         }
         let w2 = self.w2.load(Ordering::Relaxed);
         let tagged = ((w2 >> 40) & 1) != 0;
-        let is_p2sh = ((w2 >> 41) & 1) != 0;
+        let kind_bits = (w2 >> 41) & 3;
         let tag = ((w2 >> 32) & 0xff) as u8;
-        let expected_body_len = if is_p2sh { P2SH_LEN } else { P2PKH_LEN };
+        let expected_body_len = match kind_bits {
+            0 => P2PKH_LEN,
+            1 => P2SH_LEN,
+            2 => P2PKH_SCHNORR_LEN,
+            _ => return false,
+        };
         let body = if tagged {
             if pk_script.len() != expected_body_len.wrapping_add(1) || pk_script[0] != tag {
                 return false;
@@ -641,21 +956,37 @@ impl VerifiedSlot {
             }
             pk_script
         };
-        let hash_slice = if is_p2sh {
-            if body[0] != OP_HASH160 || body[1] != OP_DATA_20 || body[22] != OP_EQUAL {
-                return false;
+        let hash_slice = match kind_bits {
+            0 => {
+                if body[0] != OP_DUP
+                    || body[1] != OP_HASH160
+                    || body[2] != OP_DATA_20
+                    || body[23] != OP_EQUALVERIFY
+                    || body[24] != OP_CHECKSIG
+                {
+                    return false;
+                }
+                &body[3..23]
             }
-            &body[2..22]
-        } else {
-            if body[0] != OP_DUP
-                || body[1] != OP_HASH160
-                || body[2] != OP_DATA_20
-                || body[23] != OP_EQUALVERIFY
-                || body[24] != OP_CHECKSIG
-            {
-                return false;
+            1 => {
+                if body[0] != OP_HASH160 || body[1] != OP_DATA_20 || body[22] != OP_EQUAL {
+                    return false;
+                }
+                &body[2..22]
             }
-            &body[3..23]
+            2 => {
+                if body[0] != OP_DUP
+                    || body[1] != OP_HASH160
+                    || body[2] != OP_DATA_20
+                    || body[23] != OP_EQUALVERIFY
+                    || body[24] != OP_2
+                    || body[25] != OP_CHECKSIGALT
+                {
+                    return false;
+                }
+                &body[3..23]
+            }
+            _ => return false,
         };
         let w0 = self.w0.load(Ordering::Relaxed);
         let w1 = self.w1.load(Ordering::Relaxed);
@@ -697,13 +1028,14 @@ impl VerifiedSlot {
 /// no `Arc` reference cycle, while keeping both control blocks pinned so
 /// neither address can be reused while this table exists.  Connect-time
 /// script validation only consults this table when both allocation pointers
-/// match live handles, `script_flags == FLAGS`, `script_version == 0`,
-/// and the spent UTXO's `pk_script` matches the exact guessed script that
-/// passed `Engine::execute()`.
+/// match live handles, `script_flags` equals the table's verified flags,
+/// `script_version == 0`, and the spent UTXO's `pk_script` matches the exact
+/// guessed script that passed verification.
 #[cfg(any(test, feature = "std"))]
 pub(crate) struct PreverifiedBlock {
     block: Weak<MsgBlock>,
     tx_hashes: Weak<BlockTxHashes>,
+    script_flags: ScriptFlags,
     /// Index in `candidates`/`slots` where regular-tree candidates begin
     /// (`0..stake_split` are stake tree, `stake_split..` are regular tree).
     stake_split: usize,
@@ -715,6 +1047,7 @@ pub(crate) struct PreverifiedBlock {
 impl core::fmt::Debug for PreverifiedBlock {
     fn fmt(&self, f: &mut core::fmt::Formatter<'_>) -> core::fmt::Result {
         f.debug_struct("PreverifiedBlock")
+            .field("script_flags", &self.script_flags)
             .field("candidates", &self.candidates.len())
             .field("stake_split", &self.stake_split)
             .finish()
@@ -726,6 +1059,7 @@ impl PreverifiedBlock {
     fn new(
         block: &Arc<MsgBlock>,
         tx_hashes: &Arc<BlockTxHashes>,
+        script_flags: ScriptFlags,
         candidates: Vec<Candidate>,
     ) -> Self {
         let stake_split = candidates.partition_point(|c| c.stake);
@@ -735,6 +1069,7 @@ impl PreverifiedBlock {
         Self {
             block: Arc::downgrade(block),
             tx_hashes: Arc::downgrade(tx_hashes),
+            script_flags,
             stake_split,
             candidates,
             slots,
@@ -750,6 +1085,13 @@ impl PreverifiedBlock {
             && core::ptr::eq(self.block.as_ptr(), block)
             && self.tx_hashes.strong_count() > 0
             && core::ptr::eq(self.tx_hashes.as_ptr(), tx_hashes)
+    }
+
+    /// Whether these verdicts were checked under the exact consensus
+    /// `script_flags` required when connecting the block.
+    #[inline]
+    pub(crate) fn matches_flags(&self, flags: ScriptFlags) -> bool {
+        self.script_flags == flags
     }
 
     /// Linear cursor over the candidates of one transaction tree in strictly
@@ -798,7 +1140,7 @@ impl PreverifiedCursor<'_> {
         script_version: u16,
         pk_script: &[u8],
     ) -> bool {
-        if script_version != 0 || !(P2SH_LEN..=P2PKH_LEN + 1).contains(&pk_script.len()) {
+        if script_version != 0 || !(P2SH_LEN..=P2PKH_SCHNORR_LEN + 1).contains(&pk_script.len()) {
             return false;
         }
         let (Ok(tx_idx), Ok(tx_in_idx)) = (u32::try_from(tx_idx), u32::try_from(tx_in_idx)) else {
@@ -821,14 +1163,17 @@ impl PreverifiedCursor<'_> {
     }
 }
 
-/// The lane job of one block: its inputs that got a guess, claimed one
-/// at a time.
+/// The lane job of one block: its inputs that got a guess, claimed in
+/// bounded chunks for 16-wide batched signature verification.
 #[cfg(any(test, feature = "std"))]
 struct BlockJob {
     block: Arc<MsgBlock>,
     tx_hashes: Arc<BlockTxHashes>,
     results: Arc<PreverifiedBlock>,
     sig_cache: Arc<SigCache>,
+    script_flags: ScriptFlags,
+    write_sig_cache: bool,
+    chunk_size: usize,
     /// The next candidate to claim.
     next: AtomicUsize,
     withdrawn: AtomicBool,
@@ -841,16 +1186,38 @@ impl LaneJob for BlockJob {
         if self.withdrawn.load(Ordering::Relaxed) {
             return false;
         }
-        let index = self.next.fetch_add(1, Ordering::Relaxed);
-        let Some(candidate) = self.results.candidates.get(index) else {
+        let step_n = self.chunk_size.clamp(1, PREVERIFY_BATCH_CLAIM);
+        let start = self.next.fetch_add(step_n, Ordering::Relaxed);
+        let total = self.results.candidates.len();
+        if start >= total {
             return false;
-        };
-        let verified =
-            check_candidate_guess(&self.block, &self.tx_hashes, candidate, &self.sig_cache);
-        self.counters.checked.fetch_add(1, Ordering::Relaxed);
-        if let Some(guess) = verified {
-            self.results.slots[index].store_guess(&guess);
-            self.counters.verified.fetch_add(1, Ordering::Relaxed);
+        }
+        let end = start.saturating_add(step_n).min(total);
+        let chunk = &self.results.candidates[start..end];
+        let mut out = [None; PREVERIFY_BATCH_CLAIM];
+        check_candidate_chunk(
+            &self.block,
+            &self.tx_hashes,
+            chunk,
+            self.script_flags,
+            &self.sig_cache,
+            self.write_sig_cache,
+            &mut out,
+        );
+        self.counters
+            .checked
+            .fetch_add(chunk.len() as u64, Ordering::Relaxed);
+        let mut verified = 0u64;
+        for (i, slot) in out[..chunk.len()].iter().enumerate() {
+            if let Some(guess) = slot {
+                self.results.slots[start.wrapping_add(i)].store_guess(guess);
+                verified = verified.wrapping_add(1);
+            }
+        }
+        if verified > 0 {
+            self.counters
+                .verified
+                .fetch_add(verified, Ordering::Relaxed);
         }
         true
     }
@@ -882,6 +1249,12 @@ pub struct Preverifier {
     sig_cache: Arc<SigCache>,
     /// Blocks at or below this height are not taken.
     floor: AtomicI64,
+    /// Network wire magic (`0` means unset -> always use [`FLAGS`]).
+    network: AtomicU32,
+    /// Whether pre-verified signatures should also be inserted into
+    /// `sig_cache` (`false` deep in IBD avoids cache lock contention since
+    /// connect skips pre-verified slots directly via `PreverifiedBlock`).
+    write_sig_cache: AtomicBool,
     counters: Arc<Counters>,
 }
 
@@ -914,6 +1287,8 @@ impl Preverifier {
             lane,
             sig_cache,
             floor: AtomicI64::new(i64::MAX),
+            network: AtomicU32::new(0),
+            write_sig_cache: AtomicBool::new(true),
             counters: Arc::default(),
         })
     }
@@ -921,6 +1296,21 @@ impl Preverifier {
     /// The most helpers that check its blocks at once.
     pub fn helpers(&self) -> usize {
         self.lane.width()
+    }
+
+    /// Configure the network so pre-verification selects height-expected
+    /// consensus `ScriptFlags` (allowing pre-verified verdicts to be reused
+    /// across historical agenda boundaries during `--assumevalid=0` IBD).
+    pub fn set_network(&self, net: CurrencyNet) {
+        self.network.store(net.0, Ordering::Relaxed);
+    }
+
+    /// Control whether pre-verified signatures are also inserted into
+    /// `SigCache`.  Disabling writes deep in IBD avoids `SigCache` lock
+    /// contention while `PreverifiedBlock` still skips re-verification at
+    /// connect time.
+    pub fn set_write_sig_cache(&self, write: bool) {
+        self.write_sig_cache.store(write, Ordering::Relaxed);
     }
 
     /// Take only blocks above `height` from now on: the chain checks no
@@ -943,7 +1333,8 @@ impl Preverifier {
     /// The block and its hashes are held by reference count until the
     /// block is withdrawn; nothing of it is copied.
     pub fn submit(&self, block: &HashedBlock) -> Option<Ticket> {
-        let height = i64::from(block.block().header.height);
+        let height_u32 = block.block().header.height;
+        let height = i64::from(height_u32);
         if height <= self.floor() {
             return None;
         }
@@ -953,15 +1344,37 @@ impl Preverifier {
         if block.data_sanity_failed() || !block.sig_ops_within_limit() {
             return None;
         }
-        self.submit_hashed(block.block(), block.tx_hashes())
+        let net = self.network.load(Ordering::Relaxed);
+        let script_flags = if net != 0 {
+            expected_script_flags(CurrencyNet(net), height_u32)
+        } else {
+            FLAGS
+        };
+        self.submit_hashed_with_flags(
+            block.block(),
+            block.tx_hashes(),
+            script_flags,
+            u64::from(height_u32),
+        )
     }
 
     /// `Preverifier::submit` given the block and its hashes, without
     /// the floor.
+    #[cfg(test)]
     pub(crate) fn submit_hashed(
         &self,
         block: &Arc<MsgBlock>,
         tx_hashes: &Arc<BlockTxHashes>,
+    ) -> Option<Ticket> {
+        self.submit_hashed_with_flags(block, tx_hashes, FLAGS, u64::from(block.header.height))
+    }
+
+    fn submit_hashed_with_flags(
+        &self,
+        block: &Arc<MsgBlock>,
+        tx_hashes: &Arc<BlockTxHashes>,
+        script_flags: ScriptFlags,
+        priority: u64,
     ) -> Option<Ticket> {
         tx_hashes.assert_for(block);
         let candidates = candidates(block);
@@ -969,17 +1382,29 @@ impl Preverifier {
             return None;
         }
         let inputs = candidates.len();
-        let results = Arc::new(PreverifiedBlock::new(block, tx_hashes, candidates));
+        let results = Arc::new(PreverifiedBlock::new(
+            block,
+            tx_hashes,
+            script_flags,
+            candidates,
+        ));
         let job = Arc::new(BlockJob {
             block: Arc::clone(block),
             tx_hashes: Arc::clone(tx_hashes),
             results: Arc::clone(&results),
             sig_cache: Arc::clone(&self.sig_cache),
+            script_flags,
+            write_sig_cache: self.write_sig_cache.load(Ordering::Relaxed),
+            chunk_size: PREVERIFY_BATCH_CLAIM,
             next: AtomicUsize::new(0),
             withdrawn: AtomicBool::new(false),
             counters: Arc::clone(&self.counters),
         });
-        match self.lane.submit(block.serialize_size(), inputs, job) {
+        let units = inputs.div_ceil(PREVERIFY_BATCH_CLAIM);
+        match self
+            .lane
+            .submit_with_priority(block.serialize_size(), units, priority, job)
+        {
             Ok(seq) => {
                 tx_hashes.set_preverified(results);
                 self.counters.blocks.fetch_add(1, Ordering::Relaxed);
@@ -1236,7 +1661,7 @@ mod tests {
     /// The inputs of [`signed_block`] that get a guess, and those of
     /// them whose guess is the script they spend.
     const CANDIDATES: u64 = 14;
-    const RIGHT_GUESSES: u64 = 13;
+    const RIGHT_GUESSES: u64 = 14;
     /// The entries the connect checks of [`signed_block`] leave in a
     /// cold cache: one for each of its sixteen inputs.  The two
     /// signatures of the multisignature spend share one signature hash,
@@ -1797,8 +2222,11 @@ mod tests {
         let job = |candidates: Vec<Candidate>| BlockJob {
             block: Arc::clone(&block),
             tx_hashes: Arc::clone(&tx_hashes),
-            results: Arc::new(PreverifiedBlock::new(&block, &tx_hashes, candidates)),
+            results: Arc::new(PreverifiedBlock::new(&block, &tx_hashes, FLAGS, candidates)),
             sig_cache: Arc::new(SigCache::new(100)),
+            script_flags: FLAGS,
+            write_sig_cache: true,
+            chunk_size: 1,
             next: AtomicUsize::new(0),
             withdrawn: AtomicBool::new(false),
             counters: Arc::clone(&counters),
@@ -2516,5 +2944,178 @@ mod tests {
             true,
         );
         assert_eq!(got_ver, want_ver);
+    }
+
+    #[test]
+    fn expected_script_flags_and_schnorr_and_ibd_cache_bypass() {
+        // 1. Height-expected script flags across historical boundaries.
+        let base = ScriptFlags(
+            ScriptFlags::VERIFY_CLEAN_STACK.0 | ScriptFlags::VERIFY_CHECK_LOCK_TIME_VERIFY.0,
+        );
+        let with_ln = ScriptFlags(
+            base.0 | ScriptFlags::VERIFY_CHECK_SEQUENCE_VERIFY.0 | ScriptFlags::VERIFY_SHA256.0,
+        );
+        assert_eq!(expected_script_flags(CurrencyNet::MAIN_NET, 0), base);
+        assert_eq!(expected_script_flags(CurrencyNet::MAIN_NET, 189_567), base);
+        assert_eq!(
+            expected_script_flags(CurrencyNet::MAIN_NET, 189_568),
+            with_ln
+        );
+        assert_eq!(
+            expected_script_flags(CurrencyNet::MAIN_NET, 552_447),
+            with_ln
+        );
+        assert_eq!(expected_script_flags(CurrencyNet::MAIN_NET, 552_448), FLAGS);
+        assert_eq!(expected_script_flags(CurrencyNet::TEST_NET3, 0), with_ln);
+        assert_eq!(
+            expected_script_flags(CurrencyNet::TEST_NET3, 560_207),
+            with_ln
+        );
+        assert_eq!(
+            expected_script_flags(CurrencyNet::TEST_NET3, 560_208),
+            FLAGS
+        );
+        assert_eq!(expected_script_flags(CurrencyNet::REG_NET, 0), FLAGS);
+
+        // 2. Schnorr P2PKH (untagged + OP_SSTXCHANGE fallback) + IBD SigCache write bypass.
+        let (priv1, pub1) = secp_key(0x91);
+        let (priv2, pub2) = secp_key(0x92);
+        let schnorr_p2pkh = |tag: Option<u8>, pk: &[u8]| {
+            let b = match tag {
+                Some(t) => ScriptBuilder::new().add_op(t),
+                None => ScriptBuilder::new(),
+            };
+            b.add_op(OP_DUP)
+                .add_op(OP_HASH160)
+                .add_data(&dcroxide_txscript::stdaddr::hash160(pk))
+                .add_op(OP_EQUALVERIFY)
+                .add_op(OP_2)
+                .add_op(OP_CHECKSIGALT)
+                .script()
+                .expect("builds")
+        };
+        let pk1 = schnorr_p2pkh(None, &pub1);
+        let pk2 = schnorr_p2pkh(Some(OP_SSTXCHANGE), &pub2);
+        let mut tx = MsgTx {
+            tx_in: vec![
+                TxIn {
+                    previous_out_point: OutPoint {
+                        hash: Hash([0xa1; 32]),
+                        index: 0,
+                        tree: TX_TREE_REGULAR,
+                    },
+                    sequence: u32::MAX,
+                    ..TxIn::default()
+                },
+                TxIn {
+                    previous_out_point: OutPoint {
+                        hash: Hash([0xa2; 32]),
+                        index: 2,
+                        tree: TX_TREE_STAKE,
+                    },
+                    sequence: u32::MAX,
+                    ..TxIn::default()
+                },
+            ],
+            tx_out: vec![TxOut {
+                value: 1_000,
+                version: 0,
+                pk_script: null_data(),
+            }],
+            ..MsgTx::default()
+        };
+        let sig1 = raw_tx_in_signature(
+            &tx,
+            0,
+            &pk1,
+            SIG_HASH_ALL,
+            &priv1,
+            SignatureType::SchnorrSecp256k1,
+        )
+        .expect("sign1");
+        let sig2 = raw_tx_in_signature(
+            &tx,
+            1,
+            &pk2,
+            SIG_HASH_ALL,
+            &priv2,
+            SignatureType::SchnorrSecp256k1,
+        )
+        .expect("sign2");
+        tx.tx_in[0].signature_script = ScriptBuilder::new()
+            .add_data(&sig1)
+            .add_data(&pub1)
+            .script()
+            .expect("sig1");
+        tx.tx_in[1].signature_script = ScriptBuilder::new()
+            .add_data(&sig2)
+            .add_data(&pub2)
+            .script()
+            .expect("sig2");
+
+        let mut view = UtxoView::new();
+        for (i, pk_script) in [(0usize, pk1), (1usize, pk2)] {
+            view.insert_entry(
+                &tx.tx_in[i].previous_out_point,
+                UtxoEntry::new(
+                    100_000_000,
+                    pk_script,
+                    100,
+                    0,
+                    0,
+                    false,
+                    false,
+                    TxType::Regular,
+                    None,
+                ),
+            );
+        }
+        let mut header = BlockHeader::from_bytes(&[0u8; 180]).expect("zero header").0;
+        header.height = 100;
+        let block = MsgBlock {
+            header,
+            transactions: vec![tx],
+            stransactions: Vec::new(),
+        };
+        let hashed = HashedBlock::new(Arc::new(block));
+        let pool = Pool::for_tests(2);
+        let cache = Arc::new(SigCache::new(100));
+        let preverifier =
+            Preverifier::on_pool(&pool, Arc::clone(&cache), 1, usize::MAX).expect("lane");
+        preverifier.set_network(CurrencyNet::MAIN_NET);
+        preverifier.set_write_sig_cache(false);
+        preverifier.set_floor(-1);
+        assert!(preverifier.submit(&hashed).is_some());
+        wait_until("schnorr p2pkh preverified", || {
+            let c = preverifier.counts();
+            c.checked == c.inputs
+        });
+        assert_eq!(preverifier.counts().verified, 2);
+        // SigCache write bypass left SigCache empty!
+        assert_eq!(cache.len(), 0);
+
+        // Connect-time check at height 100 (MainNet `base` flags) skips BOTH via PreverifiedBlock!
+        let before_skipped = crate::validate::PREVERIFIED_SCRIPTS_SKIPPED.get();
+        let res = crate::validate::check_block_scripts_with_hashes(
+            hashed.block(),
+            hashed.tx_hashes(),
+            &view,
+            true,
+            base,
+            crate::validate::ScriptRunner::Pooled {
+                block: hashed.block(),
+                tx_hashes: hashed.tx_hashes(),
+                sig_cache: Some(&cache),
+            },
+            true,
+        );
+        assert_eq!(res, Ok(()));
+        assert_eq!(
+            crate::validate::PREVERIFIED_SCRIPTS_SKIPPED
+                .get()
+                .wrapping_sub(before_skipped),
+            2
+        );
+        preverifier.shutdown();
     }
 }

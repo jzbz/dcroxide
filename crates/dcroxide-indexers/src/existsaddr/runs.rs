@@ -135,7 +135,10 @@ fn check_chunk_slice<'a>(
         )));
     }
     let misfiled = match filing {
-        Filing::Every => keys.iter().any(|k| part.of(k) != p),
+        Filing::Every => {
+            let (chunks, rem) = keys.as_chunks::<4>();
+            chunks.iter().any(|c| part.of_x4(c) != [p; 4]) || rem.iter().any(|k| part.of(k) != p)
+        }
         Filing::Last => part.of(last) != p,
     };
     if misfiled {

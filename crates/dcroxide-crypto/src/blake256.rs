@@ -123,87 +123,7 @@ impl Blake256 {
                 block[i * 4 + 3],
             ]);
         }
-
-        let t0 = counter as u32;
-        let t1 = (counter >> 32) as u32;
-
-        // salt is always zero in Decred's usage.
-        let [
-            mut v0,
-            mut v1,
-            mut v2,
-            mut v3,
-            mut v4,
-            mut v5,
-            mut v6,
-            mut v7,
-        ] = self.h;
-        let mut v8 = C[0];
-        let mut v9 = C[1];
-        let mut v10 = C[2];
-        let mut v11 = C[3];
-        let mut v12 = C[4] ^ t0;
-        let mut v13 = C[5] ^ t0;
-        let mut v14 = C[6] ^ t1;
-        let mut v15 = C[7] ^ t1;
-
-        macro_rules! g {
-            ($a:ident, $b:ident, $c:ident, $d:ident, $x:expr, $y:expr) => {
-                $a = $a.wrapping_add($b).wrapping_add($x);
-                $d = ($d ^ $a).rotate_right(16);
-                $c = $c.wrapping_add($d);
-                $b = ($b ^ $c).rotate_right(12);
-                $a = $a.wrapping_add($b).wrapping_add($y);
-                $d = ($d ^ $a).rotate_right(8);
-                $c = $c.wrapping_add($d);
-                $b = ($b ^ $c).rotate_right(7);
-            };
-        }
-
-        // One round with permutation row `$r`.  Each G mixes in
-        // m[S[2i]] ^ C[S[2i+1]] then m[S[2i+1]] ^ C[S[2i]].  The row is
-        // bound by reference so an unoptimized build indexes the table
-        // in place and does not copy the row to the stack at every use.
-        #[rustfmt::skip]
-        macro_rules! round {
-            ($r:expr) => {{
-                const S: &[usize; 16] = &SIGMA[$r];
-                g!(v0, v4, v8,  v12, m[S[0]]  ^ C[S[1]],  m[S[1]]  ^ C[S[0]]);
-                g!(v1, v5, v9,  v13, m[S[2]]  ^ C[S[3]],  m[S[3]]  ^ C[S[2]]);
-                g!(v2, v6, v10, v14, m[S[4]]  ^ C[S[5]],  m[S[5]]  ^ C[S[4]]);
-                g!(v3, v7, v11, v15, m[S[6]]  ^ C[S[7]],  m[S[7]]  ^ C[S[6]]);
-                g!(v0, v5, v10, v15, m[S[8]]  ^ C[S[9]],  m[S[9]]  ^ C[S[8]]);
-                g!(v1, v6, v11, v12, m[S[10]] ^ C[S[11]], m[S[11]] ^ C[S[10]]);
-                g!(v2, v7, v8,  v13, m[S[12]] ^ C[S[13]], m[S[13]] ^ C[S[12]]);
-                g!(v3, v4, v9,  v14, m[S[14]] ^ C[S[15]], m[S[15]] ^ C[S[14]]);
-            }};
-        }
-
-        // Fourteen rounds: the ten rows, then the first four again.
-        round!(0);
-        round!(1);
-        round!(2);
-        round!(3);
-        round!(4);
-        round!(5);
-        round!(6);
-        round!(7);
-        round!(8);
-        round!(9);
-        round!(0);
-        round!(1);
-        round!(2);
-        round!(3);
-
-        // salt == 0, so the salt XOR terms vanish.
-        self.h[0] ^= v0 ^ v8;
-        self.h[1] ^= v1 ^ v9;
-        self.h[2] ^= v2 ^ v10;
-        self.h[3] ^= v3 ^ v11;
-        self.h[4] ^= v4 ^ v12;
-        self.h[5] ^= v5 ^ v13;
-        self.h[6] ^= v6 ^ v14;
-        self.h[7] ^= v7 ^ v15;
+        compress_words(&mut self.h, &m, counter);
     }
 
     /// Absorb message bytes. May be called any number of times.
@@ -283,8 +203,300 @@ impl Blake256 {
     }
 }
 
+/// Compress 16 already-parsed big-endian message words into `h`.
+#[inline(always)]
+fn compress_words(h: &mut [u32; 8], m: &[u32; 16], counter: u64) {
+    let t0 = counter as u32;
+    let t1 = (counter >> 32) as u32;
+
+    // salt is always zero in Decred's usage.
+    let [
+        mut v0,
+        mut v1,
+        mut v2,
+        mut v3,
+        mut v4,
+        mut v5,
+        mut v6,
+        mut v7,
+    ] = *h;
+    let mut v8 = C[0];
+    let mut v9 = C[1];
+    let mut v10 = C[2];
+    let mut v11 = C[3];
+    let mut v12 = C[4] ^ t0;
+    let mut v13 = C[5] ^ t0;
+    let mut v14 = C[6] ^ t1;
+    let mut v15 = C[7] ^ t1;
+
+    macro_rules! g {
+        ($a:ident, $b:ident, $c:ident, $d:ident, $x:expr, $y:expr) => {
+            $a = $a.wrapping_add($b).wrapping_add($x);
+            $d = ($d ^ $a).rotate_right(16);
+            $c = $c.wrapping_add($d);
+            $b = ($b ^ $c).rotate_right(12);
+            $a = $a.wrapping_add($b).wrapping_add($y);
+            $d = ($d ^ $a).rotate_right(8);
+            $c = $c.wrapping_add($d);
+            $b = ($b ^ $c).rotate_right(7);
+        };
+    }
+
+    #[rustfmt::skip]
+    macro_rules! round {
+        ($r:expr) => {{
+            const S: &[usize; 16] = &SIGMA[$r];
+            g!(v0, v4, v8,  v12, m[S[0]]  ^ C[S[1]],  m[S[1]]  ^ C[S[0]]);
+            g!(v1, v5, v9,  v13, m[S[2]]  ^ C[S[3]],  m[S[3]]  ^ C[S[2]]);
+            g!(v2, v6, v10, v14, m[S[4]]  ^ C[S[5]],  m[S[5]]  ^ C[S[4]]);
+            g!(v3, v7, v11, v15, m[S[6]]  ^ C[S[7]],  m[S[7]]  ^ C[S[6]]);
+            g!(v0, v5, v10, v15, m[S[8]]  ^ C[S[9]],  m[S[9]]  ^ C[S[8]]);
+            g!(v1, v6, v11, v12, m[S[10]] ^ C[S[11]], m[S[11]] ^ C[S[10]]);
+            g!(v2, v7, v8,  v13, m[S[12]] ^ C[S[13]], m[S[13]] ^ C[S[12]]);
+            g!(v3, v4, v9,  v14, m[S[14]] ^ C[S[15]], m[S[15]] ^ C[S[14]]);
+        }};
+    }
+
+    round!(0);
+    round!(1);
+    round!(2);
+    round!(3);
+    round!(4);
+    round!(5);
+    round!(6);
+    round!(7);
+    round!(8);
+    round!(9);
+    round!(0);
+    round!(1);
+    round!(2);
+    round!(3);
+
+    h[0] ^= v0 ^ v8;
+    h[1] ^= v1 ^ v9;
+    h[2] ^= v2 ^ v10;
+    h[3] ^= v3 ^ v11;
+    h[4] ^= v4 ^ v12;
+    h[5] ^= v5 ^ v13;
+    h[6] ^= v6 ^ v14;
+    h[7] ^= v7 ^ v15;
+}
+
+#[inline(always)]
+fn digest_from_words(h: &[u32; 8]) -> [u8; OUT_LEN] {
+    let mut out = [0u8; OUT_LEN];
+    for i in 0..8 {
+        out[i * 4..i * 4 + 4].copy_from_slice(&h[i].to_be_bytes());
+    }
+    out
+}
+
+#[inline(always)]
+fn read_be_u32(slice: &[u8], offset: usize) -> u32 {
+    u32::from_be_bytes([
+        slice[offset],
+        slice[offset + 1],
+        slice[offset + 2],
+        slice[offset + 3],
+    ])
+}
+
+/// One-shot BLAKE-256 over a fixed 36-byte input (e.g. lottery PRNG step).
+pub fn sum256_36(data: &[u8; 36]) -> [u8; OUT_LEN] {
+    let mut h = IV;
+    let m = [
+        read_be_u32(data, 0),
+        read_be_u32(data, 4),
+        read_be_u32(data, 8),
+        read_be_u32(data, 12),
+        read_be_u32(data, 16),
+        read_be_u32(data, 20),
+        read_be_u32(data, 24),
+        read_be_u32(data, 28),
+        read_be_u32(data, 32),
+        0x8000_0000,
+        0,
+        0,
+        0,
+        0x0000_0001,
+        0,
+        36 * 8,
+    ];
+    compress_words(&mut h, &m, 36 * 8);
+    digest_from_words(&h)
+}
+
+/// One-shot BLAKE-256 over a fixed 64-byte input (merkle pairs, `tx_hash_full`,
+/// and EC-Schnorr challenge digests).
+pub fn sum256_64(data: &[u8; 64]) -> [u8; OUT_LEN] {
+    let mut h = IV;
+    let mut m0 = [0u32; 16];
+    for (i, word) in m0.iter_mut().enumerate() {
+        *word = read_be_u32(data, i * 4);
+    }
+    compress_words(&mut h, &m0, 512);
+    let m1 = [
+        0x8000_0000,
+        0,
+        0,
+        0,
+        0,
+        0,
+        0,
+        0,
+        0,
+        0,
+        0,
+        0,
+        0,
+        0x0000_0001,
+        0,
+        512,
+    ];
+    compress_words(&mut h, &m1, 0);
+    digest_from_words(&h)
+}
+
+/// One-shot BLAKE-256 over a fixed 68-byte input (final `SigHash` preimage).
+pub fn sum256_68(data: &[u8; 68]) -> [u8; OUT_LEN] {
+    let mut h = IV;
+    let mut m0 = [0u32; 16];
+    for (i, word) in m0.iter_mut().enumerate() {
+        *word = read_be_u32(data, i * 4);
+    }
+    compress_words(&mut h, &m0, 512);
+    let m1 = [
+        read_be_u32(data, 64),
+        0x8000_0000,
+        0,
+        0,
+        0,
+        0,
+        0,
+        0,
+        0,
+        0,
+        0,
+        0,
+        0,
+        0x0000_0001,
+        0,
+        68 * 8,
+    ];
+    compress_words(&mut h, &m1, 68 * 8);
+    digest_from_words(&h)
+}
+
+/// One-shot BLAKE-256 over a fixed 188-byte input (`Hash256PRNG` IV:
+/// 180-byte block header + 8-byte seed constant).
+pub fn sum256_188(data: &[u8; 188]) -> [u8; OUT_LEN] {
+    let mut h = IV;
+    let mut m = [0u32; 16];
+    for (i, word) in m.iter_mut().enumerate() {
+        *word = read_be_u32(data, i * 4);
+    }
+    compress_words(&mut h, &m, 512);
+    for (i, word) in m.iter_mut().enumerate() {
+        *word = read_be_u32(data, 64 + i * 4);
+    }
+    compress_words(&mut h, &m, 1024);
+    for (i, word) in m[..15].iter_mut().enumerate() {
+        *word = read_be_u32(data, 128 + i * 4);
+    }
+    m[15] = 0x8000_0000;
+    compress_words(&mut h, &m, 188 * 8);
+    let tail = [
+        0,
+        0,
+        0,
+        0,
+        0,
+        0,
+        0,
+        0,
+        0,
+        0,
+        0,
+        0,
+        0,
+        0x0000_0001,
+        0,
+        188 * 8,
+    ];
+    compress_words(&mut h, &tail, 0);
+    digest_from_words(&h)
+}
+
 /// One-shot BLAKE-256.
 pub fn sum256(data: &[u8]) -> [u8; OUT_LEN] {
+    let len = data.len();
+    if len <= 55 {
+        let mut h = IV;
+        let mut last = [0u8; BLOCK_LEN];
+        last[..len].copy_from_slice(data);
+        last[len] = 0x80;
+        last[55] |= 0x01;
+        let total_bits = (len as u64) * 8;
+        last[56..].copy_from_slice(&total_bits.to_be_bytes());
+        let mut m = [0u32; 16];
+        for (i, word) in m.iter_mut().enumerate() {
+            *word = read_be_u32(&last, i * 4);
+        }
+        compress_words(&mut h, &m, total_bits);
+        return digest_from_words(&h);
+    }
+    if len <= 119 {
+        let mut h = IV;
+        let total_bits = (len as u64) * 8;
+        if len < 64 {
+            let mut b0 = [0u8; BLOCK_LEN];
+            b0[..len].copy_from_slice(data);
+            b0[len] = 0x80;
+            let mut m0 = [0u32; 16];
+            for (i, word) in m0.iter_mut().enumerate() {
+                *word = read_be_u32(&b0, i * 4);
+            }
+            compress_words(&mut h, &m0, total_bits);
+            let tail = [
+                0,
+                0,
+                0,
+                0,
+                0,
+                0,
+                0,
+                0,
+                0,
+                0,
+                0,
+                0,
+                0,
+                0x0000_0001,
+                0,
+                total_bits as u32,
+            ];
+            compress_words(&mut h, &tail, 0);
+        } else {
+            let mut m0 = [0u32; 16];
+            for (i, word) in m0.iter_mut().enumerate() {
+                *word = read_be_u32(data, i * 4);
+            }
+            compress_words(&mut h, &m0, 512);
+            let rem = len - 64;
+            let mut b1 = [0u8; BLOCK_LEN];
+            b1[..rem].copy_from_slice(&data[64..]);
+            b1[rem] = 0x80;
+            b1[55] |= 0x01;
+            b1[56..].copy_from_slice(&total_bits.to_be_bytes());
+            let mut m1 = [0u32; 16];
+            for (i, word) in m1.iter_mut().enumerate() {
+                *word = read_be_u32(&b1, i * 4);
+            }
+            let counter = if rem == 0 { 0 } else { total_bits };
+            compress_words(&mut h, &m1, counter);
+        }
+        return digest_from_words(&h);
+    }
     let mut st = Blake256::new();
     st.update(data);
     st.finalize()
@@ -295,55 +507,135 @@ pub fn sum256d(data: &[u8]) -> [u8; OUT_LEN] {
     sum256(&sum256(data))
 }
 
-/// Number of parallel lanes in the transposed multi-buffer hasher.
+/// Number of parallel lanes in the 8-lane transposed multi-buffer hasher.
 pub const LANES: usize = 8;
 
 #[inline(always)]
-fn add8(a: [u32; LANES], b: [u32; LANES]) -> [u32; LANES] {
-    let mut r = [0u32; LANES];
-    for i in 0..LANES {
+fn add_lanes<const L: usize>(a: [u32; L], b: [u32; L]) -> [u32; L] {
+    let mut r = [0u32; L];
+    for i in 0..L {
         r[i] = a[i].wrapping_add(b[i]);
     }
     r
 }
 
 #[inline(always)]
-fn xor8(a: [u32; LANES], b: [u32; LANES]) -> [u32; LANES] {
-    let mut r = [0u32; LANES];
-    for i in 0..LANES {
+fn xor_lanes<const L: usize>(a: [u32; L], b: [u32; L]) -> [u32; L] {
+    let mut r = [0u32; L];
+    for i in 0..L {
         r[i] = a[i] ^ b[i];
     }
     r
 }
 
 #[inline(always)]
-fn xor8_const(a: [u32; LANES], c: u32) -> [u32; LANES] {
-    let mut r = [0u32; LANES];
-    for i in 0..LANES {
+fn xor_lanes_const<const L: usize>(a: [u32; L], c: u32) -> [u32; L] {
+    let mut r = [0u32; L];
+    for i in 0..L {
         r[i] = a[i] ^ c;
     }
     r
 }
 
 #[inline(always)]
-fn rotr8<const N: u32>(a: [u32; LANES]) -> [u32; LANES] {
-    let mut r = [0u32; LANES];
-    for i in 0..LANES {
+fn rotr_lanes<const L: usize, const N: u32>(a: [u32; L]) -> [u32; L] {
+    let mut r = [0u32; L];
+    for i in 0..L {
         r[i] = a[i].rotate_right(N);
     }
     r
 }
 
-/// Compress eight 64-byte blocks simultaneously across transposed `[u32; 8]`
-/// state words so the compiler auto-vectorizes across 256-bit SIMD registers
-/// in safe Rust. Lanes with `mask[lane] == 0` leave `h[*][lane]` unchanged.
-fn compress_x8(
-    h: &mut [[u32; LANES]; 8],
-    blocks: &[[u8; BLOCK_LEN]; LANES],
-    counters: &[u64; LANES],
-    mask: &[u32; LANES],
+/// Unmasked `L`-lane transposed BLAKE-256 compression over pre-parsed message
+/// words. All lanes are active, eliminating mask loads and AND operations.
+#[inline(always)]
+fn compress_words_lanes<const L: usize>(
+    h: &mut [[u32; L]; 8],
+    m: &[[u32; L]; 16],
+    t0: [u32; L],
+    t1: [u32; L],
 ) {
-    let mut m = [[0u32; LANES]; 16];
+    let [
+        mut v0,
+        mut v1,
+        mut v2,
+        mut v3,
+        mut v4,
+        mut v5,
+        mut v6,
+        mut v7,
+    ] = *h;
+    let mut v8 = [C[0]; L];
+    let mut v9 = [C[1]; L];
+    let mut v10 = [C[2]; L];
+    let mut v11 = [C[3]; L];
+    let mut v12 = xor_lanes_const(t0, C[4]);
+    let mut v13 = xor_lanes_const(t0, C[5]);
+    let mut v14 = xor_lanes_const(t1, C[6]);
+    let mut v15 = xor_lanes_const(t1, C[7]);
+
+    macro_rules! g_l {
+        ($a:ident, $b:ident, $c:ident, $d:ident, $x:expr, $y:expr) => {
+            $a = add_lanes(add_lanes($a, $b), $x);
+            $d = rotr_lanes::<L, 16>(xor_lanes($d, $a));
+            $c = add_lanes($c, $d);
+            $b = rotr_lanes::<L, 12>(xor_lanes($b, $c));
+            $a = add_lanes(add_lanes($a, $b), $y);
+            $d = rotr_lanes::<L, 8>(xor_lanes($d, $a));
+            $c = add_lanes($c, $d);
+            $b = rotr_lanes::<L, 7>(xor_lanes($b, $c));
+        };
+    }
+
+    #[rustfmt::skip]
+    macro_rules! round_l {
+        ($r:expr) => {{
+            const S: &[usize; 16] = &SIGMA[$r];
+            g_l!(v0, v4, v8,  v12, xor_lanes_const(m[S[0]],  C[S[1]]),  xor_lanes_const(m[S[1]],  C[S[0]]));
+            g_l!(v1, v5, v9,  v13, xor_lanes_const(m[S[2]],  C[S[3]]),  xor_lanes_const(m[S[3]],  C[S[2]]));
+            g_l!(v2, v6, v10, v14, xor_lanes_const(m[S[4]],  C[S[5]]),  xor_lanes_const(m[S[5]],  C[S[4]]));
+            g_l!(v3, v7, v11, v15, xor_lanes_const(m[S[6]],  C[S[7]]),  xor_lanes_const(m[S[7]],  C[S[6]]));
+            g_l!(v0, v5, v10, v15, xor_lanes_const(m[S[8]],  C[S[9]]),  xor_lanes_const(m[S[9]],  C[S[8]]));
+            g_l!(v1, v6, v11, v12, xor_lanes_const(m[S[10]], C[S[11]]), xor_lanes_const(m[S[11]], C[S[10]]));
+            g_l!(v2, v7, v8,  v13, xor_lanes_const(m[S[12]], C[S[13]]), xor_lanes_const(m[S[13]], C[S[12]]));
+            g_l!(v3, v4, v9,  v14, xor_lanes_const(m[S[14]], C[S[15]]), xor_lanes_const(m[S[15]], C[S[14]]));
+        }};
+    }
+
+    round_l!(0);
+    round_l!(1);
+    round_l!(2);
+    round_l!(3);
+    round_l!(4);
+    round_l!(5);
+    round_l!(6);
+    round_l!(7);
+    round_l!(8);
+    round_l!(9);
+    round_l!(0);
+    round_l!(1);
+    round_l!(2);
+    round_l!(3);
+
+    h[0] = xor_lanes(h[0], xor_lanes(v0, v8));
+    h[1] = xor_lanes(h[1], xor_lanes(v1, v9));
+    h[2] = xor_lanes(h[2], xor_lanes(v2, v10));
+    h[3] = xor_lanes(h[3], xor_lanes(v3, v11));
+    h[4] = xor_lanes(h[4], xor_lanes(v4, v12));
+    h[5] = xor_lanes(h[5], xor_lanes(v5, v13));
+    h[6] = xor_lanes(h[6], xor_lanes(v6, v14));
+    h[7] = xor_lanes(h[7], xor_lanes(v7, v15));
+}
+
+/// Masked `L`-lane transposed BLAKE-256 compression. Lanes with
+/// `mask[lane] == 0` leave `h[*][lane]` unchanged.
+fn compress_blocks_lanes_masked<const L: usize>(
+    h: &mut [[u32; L]; 8],
+    blocks: &[[u8; BLOCK_LEN]; L],
+    counters: &[u64; L],
+    mask: &[u32; L],
+) {
+    let mut m = [[0u32; L]; 16];
     for (lane, block) in blocks.iter().enumerate() {
         for (w, word) in m.iter_mut().enumerate() {
             let base = w * 4;
@@ -356,98 +648,39 @@ fn compress_x8(
         }
     }
 
-    let mut t0 = [0u32; LANES];
-    let mut t1 = [0u32; LANES];
-    for lane in 0..LANES {
+    let mut t0 = [0u32; L];
+    let mut t1 = [0u32; L];
+    for lane in 0..L {
         t0[lane] = counters[lane] as u32;
         t1[lane] = (counters[lane] >> 32) as u32;
     }
 
-    let [
-        mut v0,
-        mut v1,
-        mut v2,
-        mut v3,
-        mut v4,
-        mut v5,
-        mut v6,
-        mut v7,
-    ] = *h;
-    let mut v8 = [C[0]; LANES];
-    let mut v9 = [C[1]; LANES];
-    let mut v10 = [C[2]; LANES];
-    let mut v11 = [C[3]; LANES];
-    let mut v12 = xor8_const(t0, C[4]);
-    let mut v13 = xor8_const(t0, C[5]);
-    let mut v14 = xor8_const(t1, C[6]);
-    let mut v15 = xor8_const(t1, C[7]);
-
-    macro_rules! g8 {
-        ($a:ident, $b:ident, $c:ident, $d:ident, $x:expr, $y:expr) => {
-            $a = add8(add8($a, $b), $x);
-            $d = rotr8::<16>(xor8($d, $a));
-            $c = add8($c, $d);
-            $b = rotr8::<12>(xor8($b, $c));
-            $a = add8(add8($a, $b), $y);
-            $d = rotr8::<8>(xor8($d, $a));
-            $c = add8($c, $d);
-            $b = rotr8::<7>(xor8($b, $c));
-        };
-    }
-
-    #[rustfmt::skip]
-    macro_rules! round8 {
-        ($r:expr) => {{
-            const S: &[usize; 16] = &SIGMA[$r];
-            g8!(v0, v4, v8,  v12, xor8_const(m[S[0]],  C[S[1]]),  xor8_const(m[S[1]],  C[S[0]]));
-            g8!(v1, v5, v9,  v13, xor8_const(m[S[2]],  C[S[3]]),  xor8_const(m[S[3]],  C[S[2]]));
-            g8!(v2, v6, v10, v14, xor8_const(m[S[4]],  C[S[5]]),  xor8_const(m[S[5]],  C[S[4]]));
-            g8!(v3, v7, v11, v15, xor8_const(m[S[6]],  C[S[7]]),  xor8_const(m[S[7]],  C[S[6]]));
-            g8!(v0, v5, v10, v15, xor8_const(m[S[8]],  C[S[9]]),  xor8_const(m[S[9]],  C[S[8]]));
-            g8!(v1, v6, v11, v12, xor8_const(m[S[10]], C[S[11]]), xor8_const(m[S[11]], C[S[10]]));
-            g8!(v2, v7, v8,  v13, xor8_const(m[S[12]], C[S[13]]), xor8_const(m[S[13]], C[S[12]]));
-            g8!(v3, v4, v9,  v14, xor8_const(m[S[14]], C[S[15]]), xor8_const(m[S[15]], C[S[14]]));
-        }};
-    }
-
-    round8!(0);
-    round8!(1);
-    round8!(2);
-    round8!(3);
-    round8!(4);
-    round8!(5);
-    round8!(6);
-    round8!(7);
-    round8!(8);
-    round8!(9);
-    round8!(0);
-    round8!(1);
-    round8!(2);
-    round8!(3);
-
-    let hi = [v8, v9, v10, v11, v12, v13, v14, v15];
-    let lo = [v0, v1, v2, v3, v4, v5, v6, v7];
+    let mut next_h = *h;
+    compress_words_lanes(&mut next_h, &m, t0, t1);
     for w in 0..8 {
-        for lane in 0..LANES {
-            h[w][lane] ^= (lo[w][lane] ^ hi[w][lane]) & mask[lane];
+        for lane in 0..L {
+            let diff = next_h[w][lane] ^ h[w][lane];
+            h[w][lane] ^= diff & mask[lane];
         }
     }
 }
 
 #[inline]
-fn extract_digests_x8(h: &[[u32; LANES]; 8]) -> [[u8; OUT_LEN]; LANES] {
-    let mut out = [[0u8; OUT_LEN]; LANES];
+fn extract_digests_lanes<const L: usize>(h: &[[u32; L]; 8]) -> [[u8; OUT_LEN]; L] {
+    let mut out = [[0u8; OUT_LEN]; L];
     for (w, word) in h.iter().enumerate() {
         let base = w * 4;
-        for lane in 0..LANES {
+        for lane in 0..L {
             out[lane][base..base + 4].copy_from_slice(&word[lane].to_be_bytes());
         }
     }
     out
 }
 
+/// Number of 64-byte BLAKE-256 compression blocks needed for an input of `len`
+/// bytes (`1` for `0..=55`, `2` for `56..=119`, etc.).
 #[inline]
-fn total_compression_blocks(len: usize) -> usize {
+pub fn compression_blocks(len: usize) -> usize {
     let full = len / BLOCK_LEN;
     let rem = len % BLOCK_LEN;
     if rem <= 55 { full + 1 } else { full + 2 }
@@ -489,63 +722,257 @@ fn nth_padded_block(data: &[u8], block_idx: usize) -> ([u8; BLOCK_LEN], u64) {
     (tail, 0)
 }
 
-/// Hash eight fixed-size byte arrays of identical length `N` simultaneously
-/// across 8 SIMD-friendly lanes (e.g. `N = 64` for merkle pairs / `tx_hash_full`,
-/// `N = 180` for `BlockHeader`s).
-pub fn sum256_array_x8<const N: usize>(inputs: &[[u8; N]; LANES]) -> [[u8; OUT_LEN]; LANES] {
+#[inline(always)]
+fn sum256_pairs64_lanes<const L: usize>(inputs: &[[u8; 64]; L]) -> [[u8; OUT_LEN]; L] {
     let mut h = [
-        [IV[0]; LANES],
-        [IV[1]; LANES],
-        [IV[2]; LANES],
-        [IV[3]; LANES],
-        [IV[4]; LANES],
-        [IV[5]; LANES],
-        [IV[6]; LANES],
-        [IV[7]; LANES],
+        [IV[0]; L], [IV[1]; L], [IV[2]; L], [IV[3]; L], [IV[4]; L], [IV[5]; L], [IV[6]; L],
+        [IV[7]; L],
     ];
-    let all_active = [u32::MAX; LANES];
-    let blocks = total_compression_blocks(N);
-    for b in 0..blocks {
-        let mut blks = [[0u8; BLOCK_LEN]; LANES];
-        let mut counters = [0u64; LANES];
-        for lane in 0..LANES {
-            let (blk, c) = nth_padded_block(&inputs[lane], b);
-            blks[lane] = blk;
-            counters[lane] = c;
+    let mut m0 = [[0u32; L]; 16];
+    for (lane, block) in inputs.iter().enumerate() {
+        for (w, word) in m0.iter_mut().enumerate() {
+            word[lane] = read_be_u32(block, w * 4);
         }
-        compress_x8(&mut h, &blks, &counters, &all_active);
     }
-    extract_digests_x8(&h)
+    compress_words_lanes(&mut h, &m0, [512; L], [0; L]);
+    let mut m1 = [[0u32; L]; 16];
+    m1[0] = [0x8000_0000; L];
+    m1[13] = [0x0000_0001; L];
+    m1[15] = [512; L];
+    compress_words_lanes(&mut h, &m1, [0; L], [0; L]);
+    extract_digests_lanes(&h)
 }
 
-/// Hash eight arbitrary-length byte slices simultaneously across 8
-/// SIMD-friendly lanes, masking completed lanes once their final padding
-/// block has been absorbed.
-pub fn sum256_slices_x8(inputs: [&[u8]; LANES]) -> [[u8; OUT_LEN]; LANES] {
+/// Hash eight 64-byte inputs (e.g. merkle pairs or `tx_hash_full` prefix+witness
+/// pairs) simultaneously without staging buffers or lane masks.
+pub fn sum256_pairs64_x8(inputs: &[[u8; 64]; 8]) -> [[u8; OUT_LEN]; 8] {
+    sum256_pairs64_lanes(inputs)
+}
+
+/// Hash four 64-byte inputs simultaneously without staging buffers or lane
+/// masks.
+pub fn sum256_pairs64_x4(inputs: &[[u8; 64]; 4]) -> [[u8; OUT_LEN]; 4] {
+    sum256_pairs64_lanes(inputs)
+}
+
+/// Compute 32-byte BLAKE-256 digests as big-endian state words for `L` 33-byte
+/// compressed public keys (fed directly into fused `hash160_33_x*` without
+/// spilling intermediate bytes).
+#[inline(always)]
+pub(crate) fn sum256_33_words_lanes<const L: usize>(pubkeys: &[[u8; 33]; L]) -> [[u32; L]; 8] {
     let mut h = [
-        [IV[0]; LANES],
-        [IV[1]; LANES],
-        [IV[2]; LANES],
-        [IV[3]; LANES],
-        [IV[4]; LANES],
-        [IV[5]; LANES],
-        [IV[6]; LANES],
-        [IV[7]; LANES],
+        [IV[0]; L], [IV[1]; L], [IV[2]; L], [IV[3]; L], [IV[4]; L], [IV[5]; L], [IV[6]; L],
+        [IV[7]; L],
     ];
-    let mut lane_blocks = [0usize; LANES];
+    let mut m = [[0u32; L]; 16];
+    for (lane, pk) in pubkeys.iter().enumerate() {
+        for (w, word) in m[..8].iter_mut().enumerate() {
+            word[lane] = read_be_u32(pk, w * 4);
+        }
+        m[8][lane] = (u32::from(pk[32]) << 24) | 0x0080_0000;
+    }
+    m[13] = [0x0000_0001; L];
+    m[15] = [33 * 8; L];
+    compress_words_lanes(&mut h, &m, [33 * 8; L], [0; L]);
+    h
+}
+
+#[inline(always)]
+fn sum256_array_lanes<const L: usize, const N: usize>(inputs: &[[u8; N]; L]) -> [[u8; OUT_LEN]; L] {
+    if N == 64 {
+        let mut h = [
+            [IV[0]; L], [IV[1]; L], [IV[2]; L], [IV[3]; L], [IV[4]; L], [IV[5]; L], [IV[6]; L],
+            [IV[7]; L],
+        ];
+        let mut m0 = [[0u32; L]; 16];
+        for (lane, block) in inputs.iter().enumerate() {
+            for (w, word) in m0.iter_mut().enumerate() {
+                word[lane] = read_be_u32(block, w * 4);
+            }
+        }
+        compress_words_lanes(&mut h, &m0, [512; L], [0; L]);
+        let mut m1 = [[0u32; L]; 16];
+        m1[0] = [0x8000_0000; L];
+        m1[13] = [0x0000_0001; L];
+        m1[15] = [512; L];
+        compress_words_lanes(&mut h, &m1, [0; L], [0; L]);
+        return extract_digests_lanes(&h);
+    }
+    let mut h = [
+        [IV[0]; L], [IV[1]; L], [IV[2]; L], [IV[3]; L], [IV[4]; L], [IV[5]; L], [IV[6]; L],
+        [IV[7]; L],
+    ];
+    let blocks = compression_blocks(N);
+    for b in 0..blocks {
+        let mut m = [[0u32; L]; 16];
+        let mut t0 = [0u32; L];
+        let mut t1 = [0u32; L];
+        for lane in 0..L {
+            let (blk, c) = nth_padded_block(&inputs[lane], b);
+            for (w, word) in m.iter_mut().enumerate() {
+                word[lane] = read_be_u32(&blk, w * 4);
+            }
+            t0[lane] = c as u32;
+            t1[lane] = (c >> 32) as u32;
+        }
+        compress_words_lanes(&mut h, &m, t0, t1);
+    }
+    extract_digests_lanes(&h)
+}
+
+/// Hash eight fixed-size byte arrays of identical length `N` simultaneously
+/// across 8 SIMD-friendly lanes (e.g. `N = 64` for merkle pairs / `tx_hash_full`,
+/// `N = 180` for `BlockHeader`s, `N = 188` for lottery IVs).
+pub fn sum256_array_x8<const N: usize>(inputs: &[[u8; N]; LANES]) -> [[u8; OUT_LEN]; LANES] {
+    sum256_array_lanes(inputs)
+}
+
+/// Hash four fixed-size byte arrays of identical length `N` simultaneously
+/// across 4 SIMD-friendly lanes.
+pub fn sum256_array_x4<const N: usize>(inputs: &[[u8; N]; 4]) -> [[u8; OUT_LEN]; 4] {
+    sum256_array_lanes(inputs)
+}
+
+/// Hash `L` byte slices that all require exactly `num_blocks` 64-byte
+/// BLAKE-256 compression blocks simultaneously, without lane masking.
+#[inline(always)]
+fn sum256_equal_blocks_lanes<const L: usize>(
+    inputs: [&[u8]; L],
+    num_blocks: usize,
+) -> [[u8; OUT_LEN]; L] {
+    let mut h = [
+        [IV[0]; L], [IV[1]; L], [IV[2]; L], [IV[3]; L], [IV[4]; L], [IV[5]; L], [IV[6]; L],
+        [IV[7]; L],
+    ];
+    for b in 0..num_blocks {
+        let mut m = [[0u32; L]; 16];
+        let mut t0 = [0u32; L];
+        let mut t1 = [0u32; L];
+        for lane in 0..L {
+            let data = inputs[lane];
+            if (b + 1) * BLOCK_LEN <= data.len() {
+                let start = b * BLOCK_LEN;
+                for (w, word) in m.iter_mut().enumerate() {
+                    word[lane] = read_be_u32(data, start + w * 4);
+                }
+                let c = ((b + 1) as u64) * ((BLOCK_LEN as u64) * 8);
+                t0[lane] = c as u32;
+                t1[lane] = (c >> 32) as u32;
+            } else {
+                let (blk, c) = nth_padded_block(data, b);
+                for (w, word) in m.iter_mut().enumerate() {
+                    word[lane] = read_be_u32(&blk, w * 4);
+                }
+                t0[lane] = c as u32;
+                t1[lane] = (c >> 32) as u32;
+            }
+        }
+        compress_words_lanes(&mut h, &m, t0, t1);
+    }
+    extract_digests_lanes(&h)
+}
+
+/// Hash eight byte slices that all require the same number of BLAKE-256
+/// compression blocks (`compression_blocks(slice.len()) == num_blocks`).
+///
+/// # Panics
+///
+/// Debug-asserts that every slice requires `num_blocks` compression blocks.
+pub fn sum256_equal_blocks_x8(inputs: [&[u8]; 8], num_blocks: usize) -> [[u8; OUT_LEN]; 8] {
+    debug_assert!(
+        inputs
+            .iter()
+            .all(|s| compression_blocks(s.len()) == num_blocks)
+    );
+    sum256_equal_blocks_lanes(inputs, num_blocks)
+}
+
+/// Hash four byte slices that all require the same number of BLAKE-256
+/// compression blocks (`compression_blocks(slice.len()) == num_blocks`).
+///
+/// # Panics
+///
+/// Debug-asserts that every slice requires `num_blocks` compression blocks.
+pub fn sum256_equal_blocks_x4(inputs: [&[u8]; 4], num_blocks: usize) -> [[u8; OUT_LEN]; 4] {
+    debug_assert!(
+        inputs
+            .iter()
+            .all(|s| compression_blocks(s.len()) == num_blocks)
+    );
+    sum256_equal_blocks_lanes(inputs, num_blocks)
+}
+
+fn sum256_slices_lanes<const L: usize>(inputs: [&[u8]; L]) -> [[u8; OUT_LEN]; L] {
+    let mut h = [
+        [IV[0]; L], [IV[1]; L], [IV[2]; L], [IV[3]; L], [IV[4]; L], [IV[5]; L], [IV[6]; L],
+        [IV[7]; L],
+    ];
+    let mut lane_blocks = [0usize; L];
     let mut max_blocks = 0usize;
-    for lane in 0..LANES {
-        let b = total_compression_blocks(inputs[lane].len());
+    let mut min_blocks = usize::MAX;
+    for lane in 0..L {
+        let b = compression_blocks(inputs[lane].len());
         lane_blocks[lane] = b;
         if b > max_blocks {
             max_blocks = b;
         }
+        if b < min_blocks {
+            min_blocks = b;
+        }
+    }
+    if min_blocks == max_blocks {
+        return sum256_equal_blocks_lanes(inputs, max_blocks);
     }
     for b in 0..max_blocks {
-        let mut blks = [[0u8; BLOCK_LEN]; LANES];
-        let mut counters = [0u64; LANES];
-        let mut mask = [0u32; LANES];
-        for lane in 0..LANES {
+        let mut active = 0usize;
+        let mut last_active = 0usize;
+        for (lane, &lb) in lane_blocks.iter().enumerate() {
+            if b < lb {
+                active += 1;
+                last_active = lane;
+            }
+        }
+        // Single-active-lane scalar tail handoff: finish a lone outlier
+        // without running L-1 idle SIMD lanes for the remaining blocks.
+        if active == 1 {
+            let mut sh = [
+                h[0][last_active],
+                h[1][last_active],
+                h[2][last_active],
+                h[3][last_active],
+                h[4][last_active],
+                h[5][last_active],
+                h[6][last_active],
+                h[7][last_active],
+            ];
+            let data = inputs[last_active];
+            let end_b = lane_blocks[last_active];
+            for sb in b..end_b {
+                let mut m = [0u32; 16];
+                let c = if (sb + 1) * BLOCK_LEN <= data.len() {
+                    let start = sb * BLOCK_LEN;
+                    for (w, word) in m.iter_mut().enumerate() {
+                        *word = read_be_u32(data, start + w * 4);
+                    }
+                    ((sb + 1) as u64) * ((BLOCK_LEN as u64) * 8)
+                } else {
+                    let (blk, c) = nth_padded_block(data, sb);
+                    for (w, word) in m.iter_mut().enumerate() {
+                        *word = read_be_u32(&blk, w * 4);
+                    }
+                    c
+                };
+                compress_words(&mut sh, &m, c);
+            }
+            for w in 0..8 {
+                h[w][last_active] = sh[w];
+            }
+            break;
+        }
+        let mut blks = [[0u8; BLOCK_LEN]; L];
+        let mut counters = [0u64; L];
+        let mut mask = [0u32; L];
+        for lane in 0..L {
             if b < lane_blocks[lane] {
                 let (blk, c) = nth_padded_block(inputs[lane], b);
                 blks[lane] = blk;
@@ -553,9 +980,21 @@ pub fn sum256_slices_x8(inputs: [&[u8]; LANES]) -> [[u8; OUT_LEN]; LANES] {
                 mask[lane] = u32::MAX;
             }
         }
-        compress_x8(&mut h, &blks, &counters, &mask);
+        compress_blocks_lanes_masked(&mut h, &blks, &counters, &mask);
     }
-    extract_digests_x8(&h)
+    extract_digests_lanes(&h)
+}
+
+/// Hash eight arbitrary-length byte slices simultaneously across 8
+/// SIMD-friendly lanes, handing off single-lane long tails to scalar.
+pub fn sum256_slices_x8(inputs: [&[u8]; LANES]) -> [[u8; OUT_LEN]; LANES] {
+    sum256_slices_lanes(inputs)
+}
+
+/// Hash four arbitrary-length byte slices simultaneously across 4
+/// SIMD-friendly lanes, handing off single-lane long tails to scalar.
+pub fn sum256_slices_x4(inputs: [&[u8]; 4]) -> [[u8; OUT_LEN]; 4] {
+    sum256_slices_lanes(inputs)
 }
 
 #[cfg(test)]
@@ -773,5 +1212,81 @@ mod tests {
         for lane in 0..LANES {
             assert_eq!(got180[lane], sum256(&arr180[lane]));
         }
+
+        // Fixed-length single-shot & pairs64 / x4 / equal-blocks / scalar-tail parity.
+        let p36: [u8; 36] = core::array::from_fn(|i| (i * 19 + 3) as u8);
+        let p64: [u8; 64] = core::array::from_fn(|i| (i * 23 + 5) as u8);
+        let p68: [u8; 68] = core::array::from_fn(|i| (i * 29 + 7) as u8);
+        let p188: [u8; 188] = core::array::from_fn(|i| (i * 31 + 11) as u8);
+        for (got, raw) in [
+            (sum256_36(&p36), p36.as_slice()),
+            (sum256_64(&p64), p64.as_slice()),
+            (sum256_68(&p68), p68.as_slice()),
+            (sum256_188(&p188), p188.as_slice()),
+        ] {
+            let mut st = Blake256::new();
+            st.update(raw);
+            assert_eq!(got, st.finalize());
+            assert_eq!(sum256(raw), got);
+        }
+
+        // Verify short sum256 fast paths across every byte length 0..=140.
+        for n in 0..=140 {
+            let buf = pattern(n);
+            let mut st = Blake256::new();
+            st.update(&buf);
+            assert_eq!(sum256(&buf), st.finalize(), "short sum256 len={n}");
+        }
+
+        let pairs8 = sum256_pairs64_x8(&arr64);
+        let pairs4 = sum256_pairs64_x4(&[arr64[0], arr64[1], arr64[2], arr64[3]]);
+        for lane in 0..8 {
+            assert_eq!(pairs8[lane], sum256_64(&arr64[lane]));
+            if lane < 4 {
+                assert_eq!(pairs4[lane], pairs8[lane]);
+            }
+        }
+
+        // Equal-blocks x8/x4 (same compression_blocks count, differing byte lengths).
+        let eq_lens = [56usize, 60, 64, 70, 80, 96, 110, 119]; // all 2 blocks
+        let eq_vecs: Vec<Vec<u8>> = eq_lens.iter().map(|&n| pattern(n)).collect();
+        let eq_slices8: [&[u8]; 8] = core::array::from_fn(|i| eq_vecs[i].as_slice());
+        let eq_got8 = sum256_equal_blocks_x8(eq_slices8, 2);
+        let eq_got4 = sum256_equal_blocks_x4(
+            [eq_slices8[0], eq_slices8[1], eq_slices8[2], eq_slices8[3]],
+            2,
+        );
+        for i in 0..8 {
+            assert_eq!(eq_got8[i], sum256(eq_slices8[i]));
+            if i < 4 {
+                assert_eq!(eq_got4[i], eq_got8[i]);
+            }
+        }
+
+        // Single-active-lane scalar tail handoff: 7 short inputs + 1 huge outlier.
+        let outlier = pattern(1500);
+        let short = pattern(20);
+        let mixed8 = [
+            short.as_slice(),
+            short.as_slice(),
+            short.as_slice(),
+            outlier.as_slice(),
+            short.as_slice(),
+            short.as_slice(),
+            short.as_slice(),
+            short.as_slice(),
+        ];
+        let mgot8 = sum256_slices_x8(mixed8);
+        for i in 0..8 {
+            assert_eq!(mgot8[i], sum256(mixed8[i]));
+        }
+        let mgot4 = sum256_slices_x4([
+            short.as_slice(),
+            outlier.as_slice(),
+            short.as_slice(),
+            short.as_slice(),
+        ]);
+        assert_eq!(mgot4[0], sum256(&short));
+        assert_eq!(mgot4[1], sum256(&outlier));
     }
 }

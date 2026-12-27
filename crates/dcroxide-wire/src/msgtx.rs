@@ -5,7 +5,11 @@
 use alloc::vec::Vec;
 use core::fmt;
 
-use dcroxide_chainhash::{HASH_SIZE, Hash, hash_array_x8, hash_h, hash_slices_x8};
+use dcroxide_chainhash::{
+    HASH_SIZE, Hash, compression_blocks, hash_64, hash_equal_blocks_x4, hash_equal_blocks_x8,
+    hash_h, hash_pairs64_x4, hash_pairs64_x8,
+};
+use dcroxide_crypto::blake256::Blake256;
 
 use crate::MAX_MESSAGE_PAYLOAD;
 use crate::cursor::Cursor;
@@ -378,16 +382,51 @@ impl MsgTx {
         }
 
         // dcrd's `make([]TxIn, count)`, capped by the bytes left.
+        let count_usize = count as usize;
         self.tx_in = Vec::with_capacity(capped_capacity(count, r.remaining(), PREFIX_TX_IN_SIZE));
-        for _ in 0..count {
-            // dcrd `readTxInPrefix`: the outpoint, then the sequence.
-            let previous_out_point = read_out_point(r)?;
-            let sequence = r.read_u32()?;
-            self.tx_in.push(TxIn {
-                previous_out_point,
-                sequence,
-                ..TxIn::default()
-            });
+        if let Some(total_bytes) = count_usize.checked_mul(PREFIX_TX_IN_SIZE)
+            && r.remaining() >= total_bytes
+        {
+            let slice = &r.rest()[..total_bytes];
+            for (idx, chunk) in slice.as_chunks::<PREFIX_TX_IN_SIZE>().0.iter().enumerate() {
+                let tree = chunk[36] as i8;
+                if tree < 0 {
+                    #[allow(
+                        clippy::arithmetic_side_effects,
+                        reason = "idx < count_usize and count_usize * 41 == total_bytes <= r.remaining()"
+                    )]
+                    r.advance(idx * PREFIX_TX_IN_SIZE + 37);
+                    return Err(WireError::NegativeTxTree {
+                        op: "ReadOutPoint",
+                        tree,
+                    });
+                }
+                let mut hash = [0u8; HASH_SIZE];
+                hash.copy_from_slice(&chunk[..HASH_SIZE]);
+                let index = u32::from_le_bytes([chunk[32], chunk[33], chunk[34], chunk[35]]);
+                let sequence = u32::from_le_bytes([chunk[37], chunk[38], chunk[39], chunk[40]]);
+                self.tx_in.push(TxIn {
+                    previous_out_point: OutPoint {
+                        hash: Hash(hash),
+                        index,
+                        tree,
+                    },
+                    sequence,
+                    ..TxIn::default()
+                });
+            }
+            r.advance(total_bytes);
+        } else {
+            for _ in 0..count {
+                // dcrd `readTxInPrefix`: the outpoint, then the sequence.
+                let previous_out_point = read_out_point(r)?;
+                let sequence = r.read_u32()?;
+                self.tx_in.push(TxIn {
+                    previous_out_point,
+                    sequence,
+                    ..TxIn::default()
+                });
+            }
         }
 
         let count = read_var_int(r)?;
@@ -403,6 +442,29 @@ impl MsgTx {
         // dcrd's `make([]TxOut, count)`, capped by the bytes left.
         self.tx_out = Vec::with_capacity(capped_capacity(count, r.remaining(), MIN_TX_OUT_SIZE));
         for _ in 0..count {
+            let rest = r.rest();
+            if rest.len() >= 11 && rest[10] < 0xfd {
+                let slen = usize::from(rest[10]);
+                #[allow(
+                    clippy::arithmetic_side_effects,
+                    reason = "slen < 253, so 11 + slen <= 263"
+                )]
+                let total = 11 + slen;
+                if rest.len() >= total {
+                    let value = u64::from_le_bytes([
+                        rest[0], rest[1], rest[2], rest[3], rest[4], rest[5], rest[6], rest[7],
+                    ]) as i64;
+                    let version = u16::from_le_bytes([rest[8], rest[9]]);
+                    let pk_script = rest[11..total].to_vec();
+                    r.advance(total);
+                    self.tx_out.push(TxOut {
+                        value,
+                        version,
+                        pk_script,
+                    });
+                    continue;
+                }
+            }
             let value = r.read_u64()? as i64;
             let version = r.read_u16()?;
             let pk_script = read_script(r, "transaction output public key script")?;
@@ -454,10 +516,39 @@ impl MsgTx {
             self.tx_out = Vec::new();
         }
         for i in 0..count as usize {
-            let value_in = r.read_u64()? as i64;
-            let block_height = r.read_u32()?;
-            let block_index = r.read_u32()?;
-            let signature_script = read_script(r, "transaction input signature script")?;
+            let rest = r.rest();
+            let (value_in, block_height, block_index, signature_script) = if rest.len() >= 17
+                && rest[16] < 0xfd
+            {
+                let slen = usize::from(rest[16]);
+                #[allow(
+                    clippy::arithmetic_side_effects,
+                    reason = "slen < 253, so 17 + slen <= 269"
+                )]
+                let total = 17 + slen;
+                if rest.len() >= total {
+                    let value_in = u64::from_le_bytes([
+                        rest[0], rest[1], rest[2], rest[3], rest[4], rest[5], rest[6], rest[7],
+                    ]) as i64;
+                    let block_height = u32::from_le_bytes([rest[8], rest[9], rest[10], rest[11]]);
+                    let block_index = u32::from_le_bytes([rest[12], rest[13], rest[14], rest[15]]);
+                    let signature_script = rest[17..total].to_vec();
+                    r.advance(total);
+                    (value_in, block_height, block_index, signature_script)
+                } else {
+                    let value_in = r.read_u64()? as i64;
+                    let block_height = r.read_u32()?;
+                    let block_index = r.read_u32()?;
+                    let signature_script = read_script(r, "transaction input signature script")?;
+                    (value_in, block_height, block_index, signature_script)
+                }
+            } else {
+                let value_in = r.read_u64()? as i64;
+                let block_height = r.read_u32()?;
+                let block_index = r.read_u32()?;
+                let signature_script = read_script(r, "transaction input signature script")?;
+                (value_in, block_height, block_index, signature_script)
+            };
             if is_full {
                 let ti = &mut self.tx_in[i];
                 ti.value_in = value_in;
@@ -627,27 +718,216 @@ impl MsgTx {
         }
     }
 
+    /// Encode the no-witness prefix serialization into a fixed stack buffer,
+    /// returning `None` if it exceeds `buf.len()`.
+    #[allow(
+        clippy::arithmetic_side_effects,
+        reason = "every advance is preceded by checking off + need <= buf.len()"
+    )]
+    fn encode_prefix_into(&self, buf: &mut [u8]) -> Option<usize> {
+        let mut off = 0usize;
+        let put = |buf: &mut [u8], off: &mut usize, bytes: &[u8]| -> Option<()> {
+            if buf.len().saturating_sub(*off) < bytes.len() {
+                return None;
+            }
+            buf[*off..*off + bytes.len()].copy_from_slice(bytes);
+            *off += bytes.len();
+            Some(())
+        };
+        let put_vi = |buf: &mut [u8], off: &mut usize, val: u64| -> Option<()> {
+            if val < 0xfd {
+                put(buf, off, &[val as u8])
+            } else if val <= u64::from(u16::MAX) {
+                let b = (val as u16).to_le_bytes();
+                put(buf, off, &[0xfd, b[0], b[1]])
+            } else if val <= u64::from(u32::MAX) {
+                let b = (val as u32).to_le_bytes();
+                put(buf, off, &[0xfe, b[0], b[1], b[2], b[3]])
+            } else {
+                let b = val.to_le_bytes();
+                put(
+                    buf,
+                    off,
+                    &[0xff, b[0], b[1], b[2], b[3], b[4], b[5], b[6], b[7]],
+                )
+            }
+        };
+
+        put(
+            buf,
+            &mut off,
+            &self.version_field(TxSerializeType::NoWitness),
+        )?;
+        put_vi(buf, &mut off, self.tx_in.len() as u64)?;
+        for ti in &self.tx_in {
+            if buf.len().saturating_sub(off) < PREFIX_TX_IN_SIZE {
+                return None;
+            }
+            buf[off..off + HASH_SIZE].copy_from_slice(ti.previous_out_point.hash.as_bytes());
+            buf[off + 32..off + 36].copy_from_slice(&ti.previous_out_point.index.to_le_bytes());
+            buf[off + 36] = ti.previous_out_point.tree as u8;
+            buf[off + 37..off + 41].copy_from_slice(&ti.sequence.to_le_bytes());
+            off += PREFIX_TX_IN_SIZE;
+        }
+        put_vi(buf, &mut off, self.tx_out.len() as u64)?;
+        for to in &self.tx_out {
+            put(buf, &mut off, &(to.value as u64).to_le_bytes())?;
+            put(buf, &mut off, &to.version.to_le_bytes())?;
+            put_vi(buf, &mut off, to.pk_script.len() as u64)?;
+            put(buf, &mut off, &to.pk_script)?;
+        }
+        put(buf, &mut off, &self.lock_time.to_le_bytes())?;
+        put(buf, &mut off, &self.expiry.to_le_bytes())?;
+        Some(off)
+    }
+
+    /// Encode the witness-only serialization into a fixed stack buffer,
+    /// returning `None` if it exceeds `buf.len()`.
+    #[allow(
+        clippy::arithmetic_side_effects,
+        reason = "every advance is preceded by checking off + need <= buf.len()"
+    )]
+    fn encode_witness_into(&self, buf: &mut [u8]) -> Option<usize> {
+        let mut off = 0usize;
+        let put = |buf: &mut [u8], off: &mut usize, bytes: &[u8]| -> Option<()> {
+            if buf.len().saturating_sub(*off) < bytes.len() {
+                return None;
+            }
+            buf[*off..*off + bytes.len()].copy_from_slice(bytes);
+            *off += bytes.len();
+            Some(())
+        };
+        let put_vi = |buf: &mut [u8], off: &mut usize, val: u64| -> Option<()> {
+            if val < 0xfd {
+                put(buf, off, &[val as u8])
+            } else if val <= u64::from(u16::MAX) {
+                let b = (val as u16).to_le_bytes();
+                put(buf, off, &[0xfd, b[0], b[1]])
+            } else if val <= u64::from(u32::MAX) {
+                let b = (val as u32).to_le_bytes();
+                put(buf, off, &[0xfe, b[0], b[1], b[2], b[3]])
+            } else {
+                let b = val.to_le_bytes();
+                put(
+                    buf,
+                    off,
+                    &[0xff, b[0], b[1], b[2], b[3], b[4], b[5], b[6], b[7]],
+                )
+            }
+        };
+
+        put(
+            buf,
+            &mut off,
+            &self.version_field(TxSerializeType::OnlyWitness),
+        )?;
+        put_vi(buf, &mut off, self.tx_in.len() as u64)?;
+        for ti in &self.tx_in {
+            if buf.len().saturating_sub(off) < 16 {
+                return None;
+            }
+            buf[off..off + 8].copy_from_slice(&(ti.value_in as u64).to_le_bytes());
+            buf[off + 8..off + 12].copy_from_slice(&ti.block_height.to_le_bytes());
+            buf[off + 12..off + 16].copy_from_slice(&ti.block_index.to_le_bytes());
+            off += 16;
+            put_vi(buf, &mut off, ti.signature_script.len() as u64)?;
+            put(buf, &mut off, &ti.signature_script)?;
+        }
+        Some(off)
+    }
+
+    fn hash_prefix_streaming(&self) -> Hash {
+        let mut h = Blake256::new();
+        let hash_vi = |h: &mut Blake256, val: u64| {
+            if val < 0xfd {
+                h.update(&[val as u8]);
+            } else if val <= u64::from(u16::MAX) {
+                let b = (val as u16).to_le_bytes();
+                h.update(&[0xfd, b[0], b[1]]);
+            } else if val <= u64::from(u32::MAX) {
+                let b = (val as u32).to_le_bytes();
+                h.update(&[0xfe, b[0], b[1], b[2], b[3]]);
+            } else {
+                let b = val.to_le_bytes();
+                h.update(&[0xff, b[0], b[1], b[2], b[3], b[4], b[5], b[6], b[7]]);
+            }
+        };
+        h.update(&self.version_field(TxSerializeType::NoWitness));
+        hash_vi(&mut h, self.tx_in.len() as u64);
+        let mut in_buf = [0u8; PREFIX_TX_IN_SIZE];
+        for ti in &self.tx_in {
+            in_buf[..HASH_SIZE].copy_from_slice(ti.previous_out_point.hash.as_bytes());
+            in_buf[32..36].copy_from_slice(&ti.previous_out_point.index.to_le_bytes());
+            in_buf[36] = ti.previous_out_point.tree as u8;
+            in_buf[37..41].copy_from_slice(&ti.sequence.to_le_bytes());
+            h.update(&in_buf);
+        }
+        hash_vi(&mut h, self.tx_out.len() as u64);
+        let mut out_hdr = [0u8; 10];
+        for to in &self.tx_out {
+            out_hdr[..8].copy_from_slice(&(to.value as u64).to_le_bytes());
+            out_hdr[8..10].copy_from_slice(&to.version.to_le_bytes());
+            h.update(&out_hdr);
+            hash_vi(&mut h, to.pk_script.len() as u64);
+            h.update(&to.pk_script);
+        }
+        let mut tail = [0u8; 8];
+        tail[..4].copy_from_slice(&self.lock_time.to_le_bytes());
+        tail[4..8].copy_from_slice(&self.expiry.to_le_bytes());
+        h.update(&tail);
+        Hash(h.finalize())
+    }
+
+    fn hash_witness_streaming(&self) -> Hash {
+        let mut h = Blake256::new();
+        let hash_vi = |h: &mut Blake256, val: u64| {
+            if val < 0xfd {
+                h.update(&[val as u8]);
+            } else if val <= u64::from(u16::MAX) {
+                let b = (val as u16).to_le_bytes();
+                h.update(&[0xfd, b[0], b[1]]);
+            } else if val <= u64::from(u32::MAX) {
+                let b = (val as u32).to_le_bytes();
+                h.update(&[0xfe, b[0], b[1], b[2], b[3]]);
+            } else {
+                let b = val.to_le_bytes();
+                h.update(&[0xff, b[0], b[1], b[2], b[3], b[4], b[5], b[6], b[7]]);
+            }
+        };
+        h.update(&self.version_field(TxSerializeType::OnlyWitness));
+        hash_vi(&mut h, self.tx_in.len() as u64);
+        let mut hdr = [0u8; 16];
+        for ti in &self.tx_in {
+            hdr[..8].copy_from_slice(&(ti.value_in as u64).to_le_bytes());
+            hdr[8..12].copy_from_slice(&ti.block_height.to_le_bytes());
+            hdr[12..16].copy_from_slice(&ti.block_index.to_le_bytes());
+            h.update(&hdr);
+            hash_vi(&mut h, ti.signature_script.len() as u64);
+            h.update(&ti.signature_script);
+        }
+        Hash(h.finalize())
+    }
+
     /// The transaction hash: BLAKE-256 over the prefix (no-witness)
-    /// serialization (dcrd `TxHash`, which preallocates via
-    /// `SerializeSize` in `serialize`).
-    ///
-    /// Total: an input with a negative tree, on which dcrd's `TxHash`
-    /// panics, is hashed with the tree's byte, as [`Self::serialize`]
-    /// writes it.
+    /// serialization (dcrd `TxHash`). Uses a 1 KiB stack buffer with a
+    /// zero-allocation streaming fallback for oversized transactions.
     pub fn tx_hash(&self) -> Hash {
-        let ser_type = TxSerializeType::NoWitness;
-        let mut w = Vec::with_capacity(self.serialize_size_with_type(ser_type));
-        self.encode_unchecked(ser_type, &mut w);
-        hash_h(&w)
+        let mut stack = [0u8; 1024];
+        if let Some(len) = self.encode_prefix_into(&mut stack) {
+            return hash_h(&stack[..len]);
+        }
+        self.hash_prefix_streaming()
     }
 
     /// The witness hash: BLAKE-256 over the witness-only serialization
-    /// (dcrd `TxHashWitness`).
+    /// (dcrd `TxHashWitness`). Uses a 1 KiB stack buffer with a
+    /// zero-allocation streaming fallback for oversized transactions.
     pub fn tx_hash_witness(&self) -> Hash {
-        let ser_type = TxSerializeType::OnlyWitness;
-        let mut w = Vec::with_capacity(self.serialize_size_with_type(ser_type));
-        self.encode_unchecked(ser_type, &mut w);
-        hash_h(&w)
+        let mut stack = [0u8; 1024];
+        if let Some(len) = self.encode_witness_into(&mut stack) {
+            return hash_h(&stack[..len]);
+        }
+        self.hash_witness_streaming()
     }
 
     /// The full hash: BLAKE-256 over the concatenated prefix and witness
@@ -657,94 +937,91 @@ impl MsgTx {
         let mut buf = [0u8; 64];
         buf[..32].copy_from_slice(self.tx_hash().as_bytes());
         buf[32..].copy_from_slice(self.tx_hash_witness().as_bytes());
-        hash_h(&buf)
+        hash_64(&buf)
     }
 
     /// Compute [`Self::tx_hash`] for a slice of transactions in order,
-    /// reusing a single serialization scratch buffer and 8-way multi-buffer
-    /// BLAKE-256 across batches of eight transactions.
-    #[allow(clippy::arithmetic_side_effects, reason = "lane < 8, so lane + 1 <= 8")]
+    /// bucketing serialized prefixes by BLAKE-256 block count and dispatching
+    /// unmasked 8-lane and 4-lane SIMD batches.
     pub fn tx_hashes_batch(txs: &[MsgTx]) -> Vec<Hash> {
-        let mut out = Vec::with_capacity(txs.len());
+        let mut out = alloc::vec![Hash::ZERO; txs.len()];
         if txs.is_empty() {
             return out;
         }
-        let mut scratch = Vec::with_capacity(4096);
-        let (chunks, rem) = txs.as_chunks::<8>();
-        for chunk in chunks {
-            scratch.clear();
-            let mut offs = [0usize; 9];
-            for (lane, tx) in chunk.iter().enumerate() {
-                tx.encode_unchecked(TxSerializeType::NoWitness, &mut scratch);
-                offs[lane + 1] = scratch.len();
+        if txs.len() < 4 {
+            for (dst, tx) in out.iter_mut().zip(txs) {
+                *dst = tx.tx_hash();
             }
-            let slices: [&[u8]; 8] =
-                core::array::from_fn(|lane| &scratch[offs[lane]..offs[lane + 1]]);
-            out.extend_from_slice(&hash_slices_x8(slices));
+            return out;
         }
-        for tx in rem {
-            scratch.clear();
-            tx.encode_unchecked(TxSerializeType::NoWitness, &mut scratch);
-            out.push(hash_h(&scratch));
-        }
+        hash_jobs_bucketed(txs, &mut out, None);
         out
     }
 
+    /// Compute [`Self::tx_hash_full`] for a slice of transactions in order,
+    /// pooling prefix and witness slices into equal-block-length SIMD buckets
+    /// and folding 64-byte pairs via 8-lane/4-lane SIMD.
+    pub fn tx_full_hashes_batch(txs: &[MsgTx]) -> Vec<Hash> {
+        let (_, full) = Self::tx_hashes_and_full_batch(txs);
+        full
+    }
+
     /// Compute both [`Self::tx_hash`] and [`Self::tx_hash_full`] for a slice
-    /// of transactions in order, reusing a single serialization scratch buffer
-    /// and 8-way multi-buffer BLAKE-256 for prefixes, witnesses, and 64-byte
-    /// merkle leaves.
-    #[allow(clippy::arithmetic_side_effects, reason = "lane < 8, so lane + 1 <= 8")]
+    /// of transactions in order, pooling prefix and witness slices across
+    /// equal-block-length buckets so even 5–7 transaction stake trees saturate
+    /// 8-lane and 4-lane unmasked SIMD BLAKE-256.
+    #[allow(
+        clippy::arithmetic_side_effects,
+        reason = "chunk indices stay within txs.len()"
+    )]
     pub fn tx_hashes_and_full_batch(txs: &[MsgTx]) -> (Vec<Hash>, Vec<Hash>) {
-        let mut prefix = Vec::with_capacity(txs.len());
-        let mut full = Vec::with_capacity(txs.len());
-        if txs.is_empty() {
+        let n = txs.len();
+        let mut prefix = alloc::vec![Hash::ZERO; n];
+        let mut full = alloc::vec![Hash::ZERO; n];
+        if n == 0 {
             return (prefix, full);
         }
-        let mut scratch = Vec::with_capacity(4096);
-        let (chunks, rem) = txs.as_chunks::<8>();
-        for chunk in chunks {
-            scratch.clear();
-            let mut offs = [0usize; 9];
-            for (lane, tx) in chunk.iter().enumerate() {
-                tx.encode_unchecked(TxSerializeType::NoWitness, &mut scratch);
-                offs[lane + 1] = scratch.len();
-            }
-            let p_slices: [&[u8]; 8] =
-                core::array::from_fn(|lane| &scratch[offs[lane]..offs[lane + 1]]);
-            let p_hashes = hash_slices_x8(p_slices);
-
-            scratch.clear();
-            let mut w_offs = [0usize; 9];
-            for (lane, tx) in chunk.iter().enumerate() {
-                tx.encode_unchecked(TxSerializeType::OnlyWitness, &mut scratch);
-                w_offs[lane + 1] = scratch.len();
-            }
-            let w_slices: [&[u8]; 8] =
-                core::array::from_fn(|lane| &scratch[w_offs[lane]..w_offs[lane + 1]]);
-            let w_hashes = hash_slices_x8(w_slices);
-
-            let mut pairs = [[0u8; 2 * HASH_SIZE]; 8];
-            for lane in 0..8 {
-                pairs[lane][..HASH_SIZE].copy_from_slice(p_hashes[lane].as_bytes());
-                pairs[lane][HASH_SIZE..].copy_from_slice(w_hashes[lane].as_bytes());
-            }
-            let f_hashes = hash_array_x8(&pairs);
-            prefix.extend_from_slice(&p_hashes);
-            full.extend_from_slice(&f_hashes);
+        if n == 1 {
+            let p = txs[0].tx_hash();
+            let w = txs[0].tx_hash_witness();
+            let mut pair = [0u8; 64];
+            pair[..32].copy_from_slice(p.as_bytes());
+            pair[32..].copy_from_slice(w.as_bytes());
+            prefix[0] = p;
+            full[0] = hash_64(&pair);
+            return (prefix, full);
         }
-        let mut pair = [0u8; 2 * HASH_SIZE];
-        for tx in rem {
-            scratch.clear();
-            tx.encode_unchecked(TxSerializeType::NoWitness, &mut scratch);
-            let p_hash = hash_h(&scratch);
-            scratch.clear();
-            tx.encode_unchecked(TxSerializeType::OnlyWitness, &mut scratch);
-            let w_hash = hash_h(&scratch);
-            pair[..HASH_SIZE].copy_from_slice(p_hash.as_bytes());
-            pair[HASH_SIZE..].copy_from_slice(w_hash.as_bytes());
-            prefix.push(p_hash);
-            full.push(hash_h(&pair));
+
+        let mut witness = alloc::vec![Hash::ZERO; n];
+        hash_jobs_bucketed(txs, &mut prefix, Some(&mut witness));
+
+        let mut i = 0usize;
+        let mut pairs8 = [[0u8; 64]; 8];
+        while i + 8 <= n {
+            for lane in 0..8 {
+                pairs8[lane][..32].copy_from_slice(prefix[i + lane].as_bytes());
+                pairs8[lane][32..].copy_from_slice(witness[i + lane].as_bytes());
+            }
+            let digests = hash_pairs64_x8(&pairs8);
+            full[i..i + 8].copy_from_slice(&digests);
+            i += 8;
+        }
+        if i + 4 <= n {
+            let mut pairs4 = [[0u8; 64]; 4];
+            for lane in 0..4 {
+                pairs4[lane][..32].copy_from_slice(prefix[i + lane].as_bytes());
+                pairs4[lane][32..].copy_from_slice(witness[i + lane].as_bytes());
+            }
+            let digests = hash_pairs64_x4(&pairs4);
+            full[i..i + 4].copy_from_slice(&digests);
+            i += 4;
+        }
+        let mut pair = [0u8; 64];
+        while i < n {
+            pair[..32].copy_from_slice(prefix[i].as_bytes());
+            pair[32..].copy_from_slice(witness[i].as_bytes());
+            full[i] = hash_64(&pair);
+            i += 1;
         }
         (prefix, full)
     }
@@ -852,6 +1129,181 @@ impl Iterator for PkScriptLocs<'_> {
 impl ExactSizeIterator for PkScriptLocs<'_> {}
 
 impl core::iter::FusedIterator for PkScriptLocs<'_> {}
+
+/// Maximum BLAKE-256 64-byte compression blocks bucketed for unmasked equal-
+/// length SIMD hashing (`24` blocks covers up to 1,527 bytes, catching >99% of
+/// regular and stake transaction prefixes and witnesses).
+const MAX_BUCKET_BLOCKS: usize = 24;
+
+/// Equal-block-length bucketed SIMD BLAKE-256 dispatcher pooling prefix and
+/// witness serializations into one contiguous scratch buffer so even 5–7
+/// transaction stake trees saturate 8-lane and 4-lane unmasked SIMD kernels.
+#[allow(
+    clippy::arithmetic_side_effects,
+    reason = "bucket index b < MAX_BUCKET_BLOCKS = 24; lane counts <= 8; offsets lie within scratch"
+)]
+fn hash_jobs_bucketed(
+    txs: &[MsgTx],
+    prefix_out: &mut [Hash],
+    mut witness_out: Option<&mut [Hash]>,
+) {
+    // Entry encoding: (start, len, target_idx, is_witness).
+    #[derive(Clone, Copy, Default)]
+    struct Job {
+        start: usize,
+        len: usize,
+        idx: usize,
+        is_witness: bool,
+    }
+
+    let mut scratch = Vec::with_capacity(16 * 1024);
+    let mut buckets: [[Job; 8]; MAX_BUCKET_BLOCKS] = [[Job::default(); 8]; MAX_BUCKET_BLOCKS];
+    let mut counts = [0usize; MAX_BUCKET_BLOCKS];
+
+    let store_digest =
+        |job: Job, digest: Hash, prefix_out: &mut [Hash], witness_out: &mut Option<&mut [Hash]>| {
+            if job.is_witness {
+                if let Some(w) = witness_out.as_deref_mut() {
+                    w[job.idx] = digest;
+                }
+            } else {
+                prefix_out[job.idx] = digest;
+            }
+        };
+
+    // Process in bounded waves so `scratch` stays L1/L2 cache-resident (~64 KiB)
+    // even on large multi-thousand-tx blocks.
+    let flush_all = |scratch: &mut Vec<u8>,
+                     buckets: &mut [[Job; 8]; MAX_BUCKET_BLOCKS],
+                     counts: &mut [usize; MAX_BUCKET_BLOCKS],
+                     prefix_out: &mut [Hash],
+                     witness_out: &mut Option<&mut [Hash]>| {
+        for b in 0..MAX_BUCKET_BLOCKS {
+            let mut cnt = counts[b];
+            if cnt == 0 {
+                continue;
+            }
+            let num_blocks = b + 1;
+            let mut off = 0usize;
+            if cnt >= 4 {
+                let slices4: [&[u8]; 4] = core::array::from_fn(|lane| {
+                    let j = buckets[b][lane];
+                    &scratch[j.start..j.start + j.len]
+                });
+                let digests = hash_equal_blocks_x4(slices4, num_blocks);
+                for lane in 0..4 {
+                    store_digest(buckets[b][lane], digests[lane], prefix_out, witness_out);
+                }
+                off = 4;
+                cnt -= 4;
+            }
+            for &j in &buckets[b][off..off + cnt] {
+                let d = hash_h(&scratch[j.start..j.start + j.len]);
+                store_digest(j, d, prefix_out, witness_out);
+            }
+            counts[b] = 0;
+        }
+        scratch.clear();
+    };
+
+    let want_witness = witness_out.is_some();
+    for (idx, tx) in txs.iter().enumerate() {
+        // Guard scratch growth so buffers stay cache-hot on huge blocks.
+        if scratch.len() >= 64 * 1024 {
+            flush_all(
+                &mut scratch,
+                &mut buckets,
+                &mut counts,
+                prefix_out,
+                &mut witness_out,
+            );
+        }
+
+        // Prefix job.
+        let p_start = scratch.len();
+        tx.encode_unchecked(TxSerializeType::NoWitness, &mut scratch);
+        let p_len = scratch.len() - p_start;
+        let p_blocks = compression_blocks(p_len);
+        if p_blocks <= MAX_BUCKET_BLOCKS {
+            let b = p_blocks - 1;
+            let slot = counts[b];
+            buckets[b][slot] = Job {
+                start: p_start,
+                len: p_len,
+                idx,
+                is_witness: false,
+            };
+            counts[b] = slot + 1;
+            if counts[b] == 8 {
+                let slices8: [&[u8]; 8] = core::array::from_fn(|lane| {
+                    let j = buckets[b][lane];
+                    &scratch[j.start..j.start + j.len]
+                });
+                let digests = hash_equal_blocks_x8(slices8, p_blocks);
+                for lane in 0..8 {
+                    store_digest(
+                        buckets[b][lane],
+                        digests[lane],
+                        prefix_out,
+                        &mut witness_out,
+                    );
+                }
+                counts[b] = 0;
+            }
+        } else {
+            prefix_out[idx] = hash_h(&scratch[p_start..p_start + p_len]);
+            scratch.truncate(p_start);
+        }
+
+        if want_witness {
+            let w_start = scratch.len();
+            tx.encode_unchecked(TxSerializeType::OnlyWitness, &mut scratch);
+            let w_len = scratch.len() - w_start;
+            let w_blocks = compression_blocks(w_len);
+            if w_blocks <= MAX_BUCKET_BLOCKS {
+                let b = w_blocks - 1;
+                let slot = counts[b];
+                buckets[b][slot] = Job {
+                    start: w_start,
+                    len: w_len,
+                    idx,
+                    is_witness: true,
+                };
+                counts[b] = slot + 1;
+                if counts[b] == 8 {
+                    let slices8: [&[u8]; 8] = core::array::from_fn(|lane| {
+                        let j = buckets[b][lane];
+                        &scratch[j.start..j.start + j.len]
+                    });
+                    let digests = hash_equal_blocks_x8(slices8, w_blocks);
+                    for lane in 0..8 {
+                        store_digest(
+                            buckets[b][lane],
+                            digests[lane],
+                            prefix_out,
+                            &mut witness_out,
+                        );
+                    }
+                    counts[b] = 0;
+                }
+            } else {
+                let d = hash_h(&scratch[w_start..w_start + w_len]);
+                if let Some(w) = witness_out.as_deref_mut() {
+                    w[idx] = d;
+                }
+                scratch.truncate(w_start);
+            }
+        }
+    }
+
+    flush_all(
+        &mut scratch,
+        &mut buckets,
+        &mut counts,
+        prefix_out,
+        &mut witness_out,
+    );
+}
 
 #[cfg(test)]
 mod tests {

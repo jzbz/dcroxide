@@ -43,7 +43,8 @@
 //! layer's entry shadows every older one for the same key.
 
 use std::collections::BTreeMap;
-use std::sync::Arc;
+use std::sync::atomic::{AtomicU64, Ordering};
+use std::sync::{Arc, OnceLock};
 use std::time::{Duration, Instant};
 
 use crate::METADATA_TABLE;
@@ -53,14 +54,12 @@ use crate::error::{Error, ErrorKind, db_error};
 use crate::participant::{FlushWriter, Registration};
 use crate::transaction::BUCKET_INDEX_PREFIX;
 
-/// The default size for the database cache: 300 MiB, three times dcrd's
-/// `defaultCacheSize` of 100 MiB (`database/ffldb/dbcache.go:22`).  A
-/// UTXO cache flush that only its size limit tripped does not force a
-/// flush of this cache, so its rows wait here, and this ceiling is the
-/// most they wait for: with the factor in [`DbCache::needs_flush`], a
-/// commit flushes once more than 200 MiB is retained.  The flush
-/// interval, or a flush participant that asks for one, can come first.
-pub(crate) const DEFAULT_CACHE_SIZE: u64 = 300 * 1024 * 1024;
+/// The default size for the database cache: 512 MiB.  A UTXO cache flush
+/// that only its size limit tripped does not force a flush of this cache,
+/// so its rows wait here, and this ceiling is the most they wait for.
+/// The flush interval, or a flush participant that asks for one, can come
+/// first.
+pub(crate) const DEFAULT_CACHE_SIZE: u64 = 512 * 1024 * 1024;
 
 /// The default number of seconds between flushes (dcrd
 /// `defaultFlushSecs`, five minutes).
@@ -71,6 +70,56 @@ pub(crate) const DEFAULT_FLUSH_SECS: u64 = 300;
 /// targets — identical to `Option<Vec<u8>>` — keeping each [`CacheLayer`]
 /// slot at 72 bytes.
 pub(crate) const INLINE_VAL_MAX: usize = 22;
+
+/// Shared byte backing for [`LiveVal::Slab`] entries committed by one
+/// transaction.  Once registered via [`DbCache::track_slab`], its allocated
+/// capacity is added to the active era's atomic counter and subtracted
+/// automatically in [`Drop`] when the last referencing overlay entry drops,
+/// keeping `retained_slab_bytes` exact in O(1) per commit without scanning
+/// every slab in the overlay.
+pub(crate) struct SlabBuf {
+    data: Vec<u8>,
+    tracked: OnceLock<Arc<AtomicU64>>,
+}
+
+impl SlabBuf {
+    #[inline]
+    pub(crate) fn new(data: Vec<u8>) -> Self {
+        Self {
+            data,
+            tracked: OnceLock::new(),
+        }
+    }
+
+    #[inline]
+    pub(crate) fn is_empty(&self) -> bool {
+        self.data.is_empty()
+    }
+
+    #[inline]
+    pub(crate) fn capacity(&self) -> usize {
+        self.data.capacity()
+    }
+
+    #[inline]
+    fn track(&self, counter: &Arc<AtomicU64>) {
+        let cap = self.data.capacity() as u64;
+        if cap > 0 && self.tracked.get().is_none() {
+            counter.fetch_add(cap, Ordering::Relaxed);
+            if self.tracked.set(Arc::clone(counter)).is_err() {
+                counter.fetch_sub(cap, Ordering::Relaxed);
+            }
+        }
+    }
+}
+
+impl Drop for SlabBuf {
+    fn drop(&mut self) {
+        if let Some(counter) = self.tracked.get() {
+            counter.fetch_sub(self.data.capacity() as u64, Ordering::Release);
+        }
+    }
+}
 
 /// A live value in a [`CacheLayer`]: held inline up to [`INLINE_VAL_MAX`]
 /// bytes, or referencing a shared immutable byte slab produced by a
@@ -83,7 +132,7 @@ pub(crate) enum LiveVal {
         bytes: [u8; INLINE_VAL_MAX],
     },
     Slab {
-        buf: Arc<Vec<u8>>,
+        buf: Arc<SlabBuf>,
         offset: u32,
         len: u32,
     },
@@ -122,7 +171,7 @@ impl LiveVal {
             LiveVal::Slab { buf, offset, len } => {
                 let start = *offset as usize;
                 let end = start.saturating_add(*len as usize);
-                &buf[start..end]
+                &buf.data[start..end]
             }
             LiveVal::Owned(v) => v.as_slice(),
         }
@@ -1271,23 +1320,23 @@ pub(crate) struct DbCache {
     /// place dcrd's accounting draws the line for a treap snapshot an
     /// open transaction still holds.
     total_size: u64,
-    /// Retained per-commit slab allocations (`LiveVal::Slab`) still
-    /// referenced by at least one post-capture overlay entry, with each
-    /// slab's allocated capacity in bytes.  Overwriting or deleting
-    /// individual `LiveVal::Slab` entries subtracts their logical lengths
-    /// from `total_size` even though the underlying `Arc<Vec<u8>>` stays
-    /// allocated until its last entry drops; tracking live slabs here
-    /// keeps `needs_flush` and `over_ceiling` honest under >22-byte
-    /// overwrite churn.
-    live_slabs: Vec<(std::sync::Weak<Vec<u8>>, u64)>,
-    /// Cached sum of capacities across `live_slabs`.
-    retained_slab_bytes: u64,
-    /// Slabs moved out of `live_slabs` at `begin_flush` while a flush is
-    /// in flight, mirroring `in_flight_size` so `needs_flush` disarms at
-    /// handoff while `over_ceiling` still counts them until retirement.
-    in_flight_slabs: Vec<(std::sync::Weak<Vec<u8>>, u64)>,
-    /// Cached sum of capacities across `in_flight_slabs`.
-    in_flight_slab_bytes: u64,
+    /// Atomic byte counter for post-capture `LiveVal::Slab` allocations
+    /// still referenced by at least one overlay entry.  Overwriting or
+    /// deleting individual `LiveVal::Slab` entries subtracts their logical
+    /// lengths from `total_size` even though the underlying [`SlabBuf`]
+    /// stays allocated until its last entry drops; [`SlabBuf::drop`]
+    /// decrements this counter in O(1), keeping `needs_flush` and
+    /// `over_ceiling` honest under >22-byte overwrite churn without an
+    /// O(N) per-commit scan over every live slab.
+    active_slab_bytes: Arc<AtomicU64>,
+    /// Counters returned to the active set after a failed flush in
+    /// `retire`; empty in normal operation.
+    extra_slab_counters: Vec<Arc<AtomicU64>>,
+    /// Atomic byte counter(s) moved out of the active set at `begin_flush`
+    /// while a flush is in flight, mirroring `in_flight_size` so
+    /// `needs_flush` disarms at handoff while `over_ceiling` still counts
+    /// them until retirement.
+    in_flight_slab_counters: Vec<Arc<AtomicU64>>,
     /// The last time the cache was flushed.
     last_flush: Instant,
     /// The maximum size threshold before a flush (dcrd `maxSize`).
@@ -1351,10 +1400,9 @@ impl DbCache {
             cached: Arc::new(CacheSnapshot::default()),
             buckets: Arc::new(BucketIndex::default()),
             total_size: 0,
-            live_slabs: Vec::new(),
-            retained_slab_bytes: 0,
-            in_flight_slabs: Vec::new(),
-            in_flight_slab_bytes: 0,
+            active_slab_bytes: Arc::new(AtomicU64::new(0)),
+            extra_slab_counters: Vec::new(),
+            in_flight_slab_counters: Vec::new(),
             last_flush: Instant::now(),
             max_size: DEFAULT_CACHE_SIZE,
             flush_interval: Duration::from_secs(DEFAULT_FLUSH_SECS),
@@ -1453,7 +1501,7 @@ impl DbCache {
                 staged.push((key, None, Some(LiveVal::from_vec(v))));
             }
         }
-        let shared = Arc::new(slab);
+        let shared = Arc::new(SlabBuf::new(slab));
         let live_puts = staged.into_iter().map(|(k, range, direct)| {
             let val = match (range, direct) {
                 (Some((offset, len)), _) => LiveVal::Slab {
@@ -1707,31 +1755,34 @@ impl DbCache {
         }
     }
 
-    /// Register a newly committed slab allocation (if any) and prune
-    /// slabs whose last [`LiveVal::Slab`] reference has dropped, keeping
-    /// `retained_slab_bytes` accurate for `needs_flush` / `over_ceiling`.
-    pub(crate) fn track_slab(&mut self, slab: Option<&Arc<Vec<u8>>>) {
+    /// Register a newly committed slab allocation (if any) against the
+    /// active era's atomic counter in O(1), keeping `retained_slab_bytes`
+    /// exact for `needs_flush` / `over_ceiling` without scanning prior slabs.
+    pub(crate) fn track_slab(&mut self, slab: Option<&Arc<SlabBuf>>) {
         if let Some(slab) = slab
             && slab.capacity() > 0
             && Arc::strong_count(slab) > 1
         {
-            self.live_slabs
-                .push((Arc::downgrade(slab), slab.capacity() as u64));
+            slab.track(&self.active_slab_bytes);
         }
-        self.prune_live_slabs();
     }
 
-    fn prune_live_slabs(&mut self) {
-        let mut retained: u64 = 0;
-        self.live_slabs.retain(|(weak, cap)| {
-            if weak.strong_count() > 0 {
-                retained = retained.saturating_add(*cap);
-                true
-            } else {
-                false
-            }
-        });
-        self.retained_slab_bytes = retained;
+    #[inline]
+    fn retained_slab_bytes(&self) -> u64 {
+        let mut total = self.active_slab_bytes.load(Ordering::Acquire);
+        for c in &self.extra_slab_counters {
+            total = total.saturating_add(c.load(Ordering::Acquire));
+        }
+        total
+    }
+
+    #[inline]
+    fn in_flight_slab_bytes(&self) -> u64 {
+        let mut total: u64 = 0;
+        for c in &self.in_flight_slab_counters {
+            total = total.saturating_add(c.load(Ordering::Acquire));
+        }
+        total
     }
 
     /// Whether the cache must flush before accepting more (dcrd
@@ -1742,7 +1793,7 @@ impl DbCache {
         if self.last_flush.elapsed() > self.flush_interval {
             return true;
         }
-        let effective = self.total_size.max(self.retained_slab_bytes);
+        let effective = self.total_size.max(self.retained_slab_bytes());
         let total = (effective as f64 * 1.5) as u64;
         total > self.max_size
     }
@@ -1765,8 +1816,8 @@ impl DbCache {
     pub(crate) fn over_ceiling(&self) -> bool {
         self.in_flight
             && self.total_size.saturating_add(self.in_flight_size).max(
-                self.retained_slab_bytes
-                    .saturating_add(self.in_flight_slab_bytes),
+                self.retained_slab_bytes()
+                    .saturating_add(self.in_flight_slab_bytes()),
             ) > self.max_size
     }
 
@@ -1810,9 +1861,17 @@ impl DbCache {
         // for the whole commit and re-firing on every commit inside it.
         self.total_size = 0;
         self.in_flight_size = bytes;
-        self.prune_live_slabs();
-        self.in_flight_slabs = std::mem::take(&mut self.live_slabs);
-        self.in_flight_slab_bytes = std::mem::take(&mut self.retained_slab_bytes);
+        let prev_active =
+            std::mem::replace(&mut self.active_slab_bytes, Arc::new(AtomicU64::new(0)));
+        self.in_flight_slab_counters.clear();
+        if prev_active.load(Ordering::Acquire) > 0 {
+            self.in_flight_slab_counters.push(prev_active);
+        }
+        self.in_flight_slab_counters.extend(
+            self.extra_slab_counters
+                .drain(..)
+                .filter(|c| c.load(Ordering::Acquire) > 0),
+        );
         self.in_flight_layers = layers.len();
         self.in_flight = true;
         // The sequence is assigned in `retire`, so an empty flush --
@@ -1880,7 +1939,7 @@ impl DbCache {
         batch: &FlushBatch,
         block_store: &std::sync::Mutex<BlockStore>,
     ) -> Result<crate::FlushPhase, Error> {
-        let plan = Self::plan_block_sync(block_store);
+        let plan = Self::plan_block_sync(block_store)?;
         Self::run_block_sync(batch.observed, plan, block_store)
     }
 
@@ -1889,7 +1948,9 @@ impl DbCache {
     /// names.  Taken on the capturing thread, under the writer semaphore,
     /// after the capture, so no block the captured commits wrote is left
     /// out of it.
-    pub(crate) fn plan_block_sync(block_store: &std::sync::Mutex<BlockStore>) -> SyncPlan {
+    pub(crate) fn plan_block_sync(
+        block_store: &std::sync::Mutex<BlockStore>,
+    ) -> Result<SyncPlan, Error> {
         block_store
             .lock()
             .expect("block store lock poisoned")
@@ -2180,8 +2241,7 @@ impl DbCache {
         self.in_flight_layers = 0;
         let bytes = self.in_flight_size;
         self.in_flight_size = 0;
-        let captured_slabs = std::mem::take(&mut self.in_flight_slabs);
-        self.in_flight_slab_bytes = 0;
+        let captured_slabs = std::mem::take(&mut self.in_flight_slab_counters);
         self.in_flight = false;
         // What the overlay held with the captured layers still in it.
         let overlay_at_retirement = self.total_size.saturating_add(bytes);
@@ -2192,8 +2252,11 @@ impl DbCache {
             // byte, so the accounting has to go back or the cache grows
             // without ever tripping its own ceiling again.
             self.total_size = self.total_size.saturating_add(bytes);
-            self.live_slabs.extend(captured_slabs);
-            self.prune_live_slabs();
+            self.extra_slab_counters.extend(
+                captured_slabs
+                    .into_iter()
+                    .filter(|c| c.load(Ordering::Acquire) > 0),
+            );
             return Ok(());
         };
 
@@ -2208,8 +2271,11 @@ impl DbCache {
             });
         let Some(kept) = kept.filter(|_| intact) else {
             self.total_size = self.total_size.saturating_add(bytes);
-            self.live_slabs.extend(captured_slabs);
-            self.prune_live_slabs();
+            self.extra_slab_counters.extend(
+                captured_slabs
+                    .into_iter()
+                    .filter(|c| c.load(Ordering::Acquire) > 0),
+            );
             return Err(db_error(
                 ErrorKind::DriverSpecific,
                 "the metadata overlay's pinned layers are no longer the ones the flush captured; \
@@ -2219,7 +2285,8 @@ impl DbCache {
         drop(captured_slabs);
         layers.truncate(kept);
         self.publish(layers);
-        self.prune_live_slabs();
+        self.extra_slab_counters
+            .retain(|c| c.load(Ordering::Acquire) > 0);
 
         // A flush that committed takes a sequence number, including one in
         // which only the participant wrote: without that, the flushes a
@@ -4936,5 +5003,79 @@ mod layer_key_tests {
             .map(|(k, v)| (k.to_vec(), v.clone()))
             .collect();
         assert_eq!(fast_rows, slow_rows, "merged layer entries mismatch");
+    }
+
+    #[test]
+    fn slab_buf_accounting_tracks_drops_and_flushes_in_o1() {
+        use std::time::Duration;
+
+        use super::{DbCache, FlushOutcome, LiveVal, SlabBuf};
+
+        let mut cache = DbCache::new();
+        cache.max_size = 10_000;
+
+        let commit_slab = |cache: &mut DbCache, key: &[u8], payload_len: usize| {
+            let mut arena = vec![0xab; payload_len];
+            arena.shrink_to_fit();
+            let cap = arena.capacity() as u64;
+            let shared = Arc::new(SlabBuf::new(arena));
+            let val = LiveVal::Slab {
+                buf: Arc::clone(&shared),
+                offset: 0,
+                len: payload_len as u32,
+            };
+            cache.commit_pending_live(
+                std::iter::once((LayerKey::from(key.to_vec()), val)),
+                std::iter::empty(),
+            );
+            cache.track_slab(Some(&shared));
+            drop(shared);
+            cap
+        };
+
+        // Commit a 4000-byte slab -> retained_slab_bytes matches capacity.
+        let cap1 = commit_slab(&mut cache, b"\0\0\0\x02k1", 4000);
+        assert_eq!(cache.retained_slab_bytes(), cap1);
+        assert!(!cache.needs_flush());
+
+        // Overwriting the only key referencing slab 1 drops it immediately.
+        let cap2 = commit_slab(&mut cache, b"\0\0\0\x02k1", 5000);
+        assert_eq!(cache.retained_slab_bytes(), cap2);
+
+        // begin_flush disarms needs_flush while keeping bytes counted for over_ceiling.
+        let batch = cache.begin_flush();
+        assert_eq!(cache.retained_slab_bytes(), 0);
+        assert_eq!(cache.in_flight_slab_bytes(), cap2);
+        assert!(!cache.needs_flush());
+        assert!(!cache.over_ceiling());
+
+        // A second 6000-byte slab while in flight trips over_ceiling (5000 + 6000 > 10000).
+        let cap3 = commit_slab(&mut cache, b"\0\0\0\x02k2", 6000);
+        assert_eq!(cache.retained_slab_bytes(), cap3);
+        assert!(cache.over_ceiling());
+
+        // Failed retire restores the captured slab counter to the active set.
+        cache.retire(&batch, None).expect("failed retire");
+        assert_eq!(cache.in_flight_slab_bytes(), 0);
+        assert_eq!(cache.retained_slab_bytes(), cap2.saturating_add(cap3));
+        assert!(cache.needs_flush());
+
+        // Re-capturing and retiring cleanly clears in-flight accounting.
+        let batch2 = cache.begin_flush();
+        let outcome = FlushOutcome {
+            dirty_entries: 2,
+            stats_elapsed: Duration::ZERO,
+            sampled: None,
+            block_sync: crate::FlushPhase::default(),
+            insert: crate::FlushPhase::default(),
+            commit: crate::FlushPhase::default(),
+            participant: None,
+        };
+        cache
+            .retire(&batch2, Some(outcome))
+            .expect("successful retire");
+        drop(batch2);
+        assert_eq!(cache.retained_slab_bytes(), 0);
+        assert_eq!(cache.in_flight_slab_bytes(), 0);
     }
 }

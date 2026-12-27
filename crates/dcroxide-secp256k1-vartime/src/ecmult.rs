@@ -344,3 +344,166 @@ pub(crate) fn ecmult_var(a: &Ge, na: &Scalar, ng: &Scalar) -> Option<Gej> {
 
     Some(strauss_core(a_opt, &d, &PRE_G, &PRE_G_128, WINDOW_G, &BETA))
 }
+
+/// Maximum number of arbitrary points in a single [`ecmult_batch_var`] call
+/// (32 points covers a 16-signature EC-Schnorr-DCRv0 batch with zero heap
+/// allocations).
+pub(crate) const MAX_BATCH_POINTS: usize = 32;
+
+/// Window for batch multi-scalar multiplication (`WINDOW_B = 4`: 4 odd
+/// multiples `1P, 3P, 5P, 7P` per point, keeping the stack table small).
+const WINDOW_B: u32 = 4;
+const TABLE_SIZE_B: usize = 1 << (WINDOW_B - 2);
+
+#[inline(always)]
+fn odd_multiples_table_4(pre: &mut [Ge; TABLE_SIZE_B], zr: &mut [Fe; TABLE_SIZE_B], a: &Gej) -> Fe {
+    debug_assert!(!a.is_infinity());
+    let d = a.double_var(None);
+    let d_ge = Ge::set_xy(&d.x, &d.y);
+    pre[0] = Ge::set_gej_zinv(a, &d.z);
+    let mut a_i = Gej::set_ge(&pre[0]);
+    a_i.z = a.z;
+    zr[0] = d.z;
+    for i in 1..TABLE_SIZE_B {
+        a_i = a_i.add_ge_var(&d_ge, Some(&mut zr[i]));
+        pre[i] = Ge::set_xy(&a_i.x, &a_i.y);
+    }
+    a_i.z.mul(&d.z)
+}
+
+#[inline(always)]
+#[allow(
+    clippy::arithmetic_side_effects,
+    reason = "n is odd with |n| <= 7 so (|n|-1)/2 < 4"
+)]
+fn table_get_ge_4(pre: &[Ge; TABLE_SIZE_B], n: i32) -> Ge {
+    table_verify(n, WINDOW_B);
+    if n > 0 {
+        pre[((n - 1) / 2) as usize]
+    } else {
+        let mut r = pre[((-n - 1) / 2) as usize];
+        r.y = r.y.negate(1);
+        r
+    }
+}
+
+#[inline(always)]
+#[allow(
+    clippy::arithmetic_side_effects,
+    reason = "n is odd with |n| <= 7 so (|n|-1)/2 < 4"
+)]
+fn table_get_ge_lambda_4(pre: &[Ge; TABLE_SIZE_B], x_lam: &[Fe; TABLE_SIZE_B], n: i32) -> Ge {
+    table_verify(n, WINDOW_B);
+    if n > 0 {
+        let k = ((n - 1) / 2) as usize;
+        Ge::set_xy(&x_lam[k], &pre[k].y)
+    } else {
+        let k = ((-n - 1) / 2) as usize;
+        let mut r = Ge::set_xy(&x_lam[k], &pre[k].y);
+        r.y = r.y.negate(1);
+        r
+    }
+}
+
+/// Multi-scalar multiplication `ng*G + sum_k(scalars[k] * points[k])` for up
+/// to [`MAX_BATCH_POINTS`] points using one shared 129-step Straus doubling
+/// chain and a single [`Fe::batch_inv_var`] to normalize all point tables onto
+/// true affine coordinates (`Z = 1`).
+///
+/// Returns `None` if `points.len() != scalars.len()`, `points.len() >
+/// MAX_BATCH_POINTS`, or any `try_wnaf`/`batch_inv_var` declines.
+#[allow(
+    clippy::arithmetic_side_effects,
+    reason = "active <= MAX_BATCH_POINTS = 32 and bits <= WNAF_LEN = 129"
+)]
+pub(crate) fn ecmult_batch_var(points: &[Ge], scalars: &[Scalar], ng: &Scalar) -> Option<Gej> {
+    if points.len() != scalars.len() || points.len() > MAX_BATCH_POINTS {
+        return None;
+    }
+
+    let mut ng_1_wnaf = [0i16; WNAF_LEN];
+    let mut ng_128_wnaf = [0i16; WNAF_LEN];
+    let (ng_1, ng_128) = ng.split_128();
+    let bits_ng_1 = try_wnaf(&mut ng_1_wnaf, &ng_1, WINDOW_G)?;
+    let bits_ng_128 = try_wnaf(&mut ng_128_wnaf, &ng_128, WINDOW_G)?;
+    let mut bits = bits_ng_1.max(bits_ng_128);
+
+    let mut pre = [[Ge::INFINITY; TABLE_SIZE_B]; MAX_BATCH_POINTS];
+    let mut pre_lam_x = [[Fe::ZERO; TABLE_SIZE_B]; MAX_BATCH_POINTS];
+    let mut global_z = [Fe::ONE; MAX_BATCH_POINTS];
+    let mut z_invs = [Fe::ONE; MAX_BATCH_POINTS];
+    let mut wnaf_1 = [[0i8; WNAF_LEN]; MAX_BATCH_POINTS];
+    let mut wnaf_lam = [[0i8; WNAF_LEN]; MAX_BATCH_POINTS];
+    let mut bits_1 = [0usize; MAX_BATCH_POINTS];
+    let mut bits_lam = [0usize; MAX_BATCH_POINTS];
+
+    let mut active = 0usize;
+    for (p, s) in points.iter().zip(scalars.iter()) {
+        if s.is_zero() || p.infinity {
+            continue;
+        }
+        let (s1, s_lam) = s.split_lambda();
+        let b1 = try_wnaf(&mut wnaf_1[active], &s1, WINDOW_B)?;
+        let bl = try_wnaf(&mut wnaf_lam[active], &s_lam, WINDOW_B)?;
+        bits_1[active] = b1;
+        bits_lam[active] = bl;
+        bits = bits.max(b1).max(bl);
+
+        let aj = Gej::set_ge(p);
+        let mut zr = [Fe::ZERO; TABLE_SIZE_B];
+        global_z[active] = odd_multiples_table_4(&mut pre[active], &mut zr, &aj);
+        Ge::table_set_globalz(&mut pre[active], &zr);
+        active += 1;
+    }
+
+    if active > 0 {
+        Fe::batch_inv_var(&global_z[..active], &mut z_invs[..active])?;
+        for k in 0..active {
+            let zi = z_invs[k];
+            let zi2 = zi.sqr();
+            let zi3 = zi.mul(&zi2);
+            for j in 0..TABLE_SIZE_B {
+                pre[k][j].x = pre[k][j].x.mul(&zi2);
+                pre[k][j].y = pre[k][j].y.mul(&zi3);
+                pre_lam_x[k][j] = pre[k][j].x.mul(&BETA);
+            }
+        }
+    }
+
+    let mut r = Gej::INFINITY;
+    for i in (0..bits).rev() {
+        r = r.double_var(None);
+        for k in 0..active {
+            if i < bits_1[k] {
+                let n = i32::from(wnaf_1[k][i]);
+                if n != 0 {
+                    let pt = table_get_ge_4(&pre[k], n);
+                    r = r.add_ge_var(&pt, None);
+                }
+            }
+            if i < bits_lam[k] {
+                let n = i32::from(wnaf_lam[k][i]);
+                if n != 0 {
+                    let pt = table_get_ge_lambda_4(&pre[k], &pre_lam_x[k], n);
+                    r = r.add_ge_var(&pt, None);
+                }
+            }
+        }
+        if i < bits_ng_1 {
+            let n = i32::from(ng_1_wnaf[i]);
+            if n != 0 {
+                let pt = table_get_ge_storage(&PRE_G, n, WINDOW_G);
+                r = r.add_ge_var(&pt, None);
+            }
+        }
+        if i < bits_ng_128 {
+            let n = i32::from(ng_128_wnaf[i]);
+            if n != 0 {
+                let pt = table_get_ge_storage(&PRE_G_128, n, WINDOW_G);
+                r = r.add_ge_var(&pt, None);
+            }
+        }
+    }
+
+    Some(r)
+}

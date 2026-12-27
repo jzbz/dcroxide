@@ -1855,12 +1855,6 @@ pub(crate) fn opcode_check_multi_sig(
 
         check_pub_key_encoding(pub_key)?;
 
-        // Parse the pubkey.
-        let parsed_pub_key = match dcroxide_dcrec::secp256k1::PublicKey::parse(pub_key) {
-            Ok(key) => key,
-            Err(_) => continue,
-        };
-
         // Generate (or reuse cached) signature hash based on the signature
         // hash type, its prefix hash from the transaction hash when the
         // engine was given one (dcrd `opcode.go:2717-2722`).
@@ -1869,13 +1863,22 @@ pub(crate) fn opcode_check_multi_sig(
             None => calc_or_cached_hash(hash_type, vm)?,
         };
 
-        let valid = vm.verify_sig_with_cache(
-            crate::SigCacheSuite::EcdsaSecp256k1,
-            &hash,
-            signature,
-            pub_key,
-            || parsed_sig.verify(&hash, &parsed_pub_key),
-        );
+        let parsed_pub_key = match dcroxide_dcrec::secp256k1::PublicKey::parse(pub_key) {
+            Ok(key) => key,
+            Err(_) => continue,
+        };
+        let valid = parsed_sig.verify(&hash, &parsed_pub_key);
+        if valid
+            && vm.write_sig_cache
+            && let Some(sig_cache) = vm.sig_cache
+        {
+            sig_cache.add(
+                &hash,
+                crate::SigCacheSuite::EcdsaSecp256k1,
+                signature,
+                pub_key,
+            );
+        }
         #[allow(
             clippy::arithmetic_side_effects,
             reason = "num_signatures >= 1 inside the loop, and signature_idx + num_signatures \

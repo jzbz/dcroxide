@@ -69,9 +69,9 @@ use alloc::vec::Vec;
 use dcroxide_chainhash::Hash;
 use dcroxide_txscript::stdaddr;
 use dcroxide_txscript::{
-    OP_0, OP_1, OP_16, OP_CHECKSIG, OP_DATA_2, OP_DATA_20, OP_DATA_30, OP_DATA_36, OP_DUP,
-    OP_EQUAL, OP_EQUALVERIFY, OP_HASH160, OP_PUSHDATA1, OP_PUSHDATA4, OP_RETURN, OP_SSGEN,
-    OP_SSRTX, OP_SSTX, OP_SSTXCHANGE, OP_TGEN,
+    OP_0, OP_1, OP_16, OP_CHECKSIG, OP_DATA_1, OP_DATA_2, OP_DATA_20, OP_DATA_30, OP_DATA_36,
+    OP_DATA_75, OP_DUP, OP_EQUAL, OP_EQUALVERIFY, OP_HASH160, OP_PUSHDATA1, OP_PUSHDATA4,
+    OP_RETURN, OP_SSGEN, OP_SSRTX, OP_SSTX, OP_SSTXCHANGE, OP_TGEN,
 };
 use dcroxide_uint256::Uint256;
 use dcroxide_wire::{MsgBlock, MsgTx, OutPoint, TxIn, TxOut, TxSerializeType};
@@ -86,7 +86,10 @@ pub mod tickettreap;
 pub mod treasury;
 
 pub use error::{ErrorKind, RuleError};
-pub use lottery::{Hash256Prng, calc_hash256_prng_iv, find_ticket_idxs};
+pub use lottery::{
+    Hash256Prng, calc_hash256_prng_iv, calc_hash256_prng_iv_180, calc_hash256_prng_iv_batch,
+    calc_uniform_min, find_ticket_idxs, find_ticket_idxs_into,
+};
 pub use treasury::{
     TSPEND_SCRIPT_LEN, TX_VERSION_TREASURY, check_tadd, check_treasury_base, check_tspend, is_tadd,
     is_treasury_base, is_tspend, tspend_signature_and_pub_key,
@@ -302,6 +305,12 @@ pub fn is_null_data_script(script_version: u16, script: &[u8]) -> bool {
     }
     if script.len() == 1 {
         return true;
+    }
+    // O(1) fast path for 1..=75-byte single data push (covers >99.9% of
+    // SStx commitment and SSGen OP_RETURN outputs without ScriptTokenizer).
+    let op1 = script[1];
+    if (OP_DATA_1..=OP_DATA_75).contains(&op1) {
+        return script.len() == usize::from(op1).wrapping_add(2);
     }
 
     let mut tokenizer = dcroxide_txscript::ScriptTokenizer::new(script_version, &script[1..]);
@@ -547,29 +556,76 @@ pub fn sstx_null_output_amounts(
 /// public, so the sign handling is reproduced over 256-bit magnitudes
 /// (the numerator stays under 2^158) rather than assumed away.  A zero
 /// contribution sum panics on the division, as it does in Go.
-fn calculate_ticket_return_amounts(
+/// Zero-allocation version of `calculate_ticket_return_amounts` writing into
+/// `out` (`out.len() == contrib_amounts.len()`), with fast paths for single-
+/// contributor tickets and non-negative `u64`/`u128` arithmetic.
+pub fn calculate_ticket_return_amounts_into(
     contrib_amounts: &[i64],
     ticket_purchase_amount: i64,
     vote_subsidy: i64,
-) -> Vec<i64> {
-    let total_contrib = contrib_amounts
-        .iter()
-        .fold(0i64, |sum, &amount| sum.wrapping_add(amount));
-    let total_contrib_256 = Uint256::from_u64(total_contrib.unsigned_abs());
+    out: &mut [i64],
+) {
+    assert_eq!(contrib_amounts.len(), out.len());
+    if contrib_amounts.is_empty() {
+        return;
+    }
 
+    let mut total_contrib: i64 = 0;
+    let mut total_contrib_i128: i128 = 0;
+    let mut neg_bits: i64 = 0;
+    for &amount in contrib_amounts {
+        total_contrib = total_contrib.wrapping_add(amount);
+        total_contrib_i128 = total_contrib_i128.wrapping_add(i128::from(amount));
+        neg_bits |= amount;
+    }
     let total_output_amt = ticket_purchase_amount.wrapping_add(vote_subsidy);
+
+    // Non-negative overflow-free fast path (covers 100% of consensus tickets).
+    let non_neg_no_wrap = neg_bits >= 0
+        && ticket_purchase_amount >= 0
+        && vote_subsidy >= 0
+        && total_output_amt >= 0
+        && total_contrib > 0
+        && total_contrib_i128 == i128::from(total_contrib);
+
+    if non_neg_no_wrap {
+        if contrib_amounts.len() == 1 {
+            out[0] = total_output_amt;
+            return;
+        }
+        let tc = total_contrib as u64;
+        let to = total_output_amt as u64;
+        let tc128 = u128::from(tc);
+        let to128 = u128::from(to);
+        #[allow(
+            clippy::arithmetic_side_effects,
+            reason = "tc > 0 and tc128 > 0 checked above; c128 * to128 fits in u128 (both <= i64::MAX < 2^63)"
+        )]
+        for (dst, &c) in out.iter_mut().zip(contrib_amounts.iter()) {
+            if c == 0 {
+                *dst = 0;
+            } else if c == total_contrib {
+                *dst = total_output_amt;
+            } else {
+                let prod = u128::from(c as u64) * to128;
+                *dst = if prod <= u128::from(u64::MAX) {
+                    ((prod as u64) / tc) as i64
+                } else {
+                    (prod / tc128) as i64
+                };
+            }
+        }
+        return;
+    }
+
+    let total_contrib_256 = Uint256::from_u64(total_contrib.unsigned_abs());
     let total_output_256 = Uint256::from_u64(total_output_amt.unsigned_abs());
 
-    let mut return_amounts = Vec::with_capacity(contrib_amounts.len());
-    for &contrib_amount in contrib_amounts {
-        // return = (total output * contribution) << 32 / total contribs >> 32
+    for (dst, &contrib_amount) in out.iter_mut().zip(contrib_amounts.iter()) {
         let mut num = Uint256::from_u64(contrib_amount.unsigned_abs());
         num.mul(&total_output_256).lsh(32);
         let num_neg = !num.is_zero() && ((contrib_amount < 0) != (total_output_amt < 0));
 
-        // Euclidean division keeps the remainder non-negative, so a
-        // negative numerator that does not divide evenly rounds its
-        // quotient's magnitude up.
         let mut quo = num;
         quo.div(&total_contrib_256);
         if num_neg {
@@ -581,20 +637,29 @@ fn calculate_ticket_return_amounts(
         }
         let quo_neg = !quo.is_zero() && (num_neg != (total_contrib < 0));
 
-        // An arithmetic right shift floors, so a negative value with any
-        // of the shifted-out bits set rounds its magnitude up.
         let shifted_out = quo.as_u32() != 0;
         quo.rsh(32);
         if quo_neg && shifted_out {
             quo.add_u64(1);
         }
 
-        // Like Go's big.Int Int64: the low 64 bits of the magnitude,
-        // negated when the value is negative.
         let low = quo.as_u64() as i64;
-        return_amounts.push(if quo_neg { low.wrapping_neg() } else { low });
+        *dst = if quo_neg { low.wrapping_neg() } else { low };
     }
+}
 
+fn calculate_ticket_return_amounts(
+    contrib_amounts: &[i64],
+    ticket_purchase_amount: i64,
+    vote_subsidy: i64,
+) -> Vec<i64> {
+    let mut return_amounts = alloc::vec![0i64; contrib_amounts.len()];
+    calculate_ticket_return_amounts_into(
+        contrib_amounts,
+        ticket_purchase_amount,
+        vote_subsidy,
+        &mut return_amounts,
+    );
     return_amounts
 }
 
@@ -607,6 +672,41 @@ pub fn calculate_rewards(
     calculate_ticket_return_amounts(contrib_amounts, ticket_purchase_amount, vote_subsidy)
 }
 
+/// Zero-allocation revocation reward calculation writing into `out`.
+pub fn calculate_revocation_rewards_into(
+    contrib_amounts: &[i64],
+    ticket_purchase_amount: i64,
+    prev_header_bytes: &[u8],
+    is_auto_revocations_enabled: bool,
+    out: &mut [i64],
+) {
+    calculate_ticket_return_amounts_into(contrib_amounts, ticket_purchase_amount, 0, out);
+
+    if !is_auto_revocations_enabled {
+        return;
+    }
+
+    let total_return_amount = out
+        .iter()
+        .fold(0i64, |sum, &amount| sum.wrapping_add(amount));
+    if total_return_amount < ticket_purchase_amount {
+        let num_return_amounts = out.len() as u32;
+        let remainder = ticket_purchase_amount.wrapping_sub(total_return_amount);
+        if num_return_amounts <= 1 {
+            if num_return_amounts == 1 {
+                out[0] = out[0].wrapping_add(remainder);
+            }
+            return;
+        }
+        let mut prng = Hash256Prng::new(prev_header_bytes);
+        let min = lottery::calc_uniform_min(num_return_amounts);
+        for _ in 0..remainder {
+            let return_index = prng.uniform_random_with_min(num_return_amounts, min) as usize;
+            out[return_index] = out[return_index].wrapping_add(1);
+        }
+    }
+}
+
 /// The required return amounts for a revocation (dcrd
 /// `CalculateRevocationRewards`); with the automatic-revocations agenda
 /// active, each remainder atom goes to a PRNG-selected output.
@@ -616,26 +716,14 @@ pub fn calculate_revocation_rewards(
     prev_header_bytes: &[u8],
     is_auto_revocations_enabled: bool,
 ) -> Vec<i64> {
-    let mut return_amounts =
-        calculate_ticket_return_amounts(contrib_amounts, ticket_purchase_amount, 0);
-
-    if !is_auto_revocations_enabled {
-        return return_amounts;
-    }
-
-    let total_return_amount = return_amounts
-        .iter()
-        .fold(0i64, |sum, &amount| sum.wrapping_add(amount));
-    if total_return_amount < ticket_purchase_amount {
-        let num_return_amounts = return_amounts.len() as u32;
-        let remainder = ticket_purchase_amount.wrapping_sub(total_return_amount);
-        let mut prng = Hash256Prng::new(prev_header_bytes);
-        for _ in 0..remainder {
-            let return_index = prng.uniform_random(num_return_amounts) as usize;
-            return_amounts[return_index] = return_amounts[return_index].wrapping_add(1);
-        }
-    }
-
+    let mut return_amounts = alloc::vec![0i64; contrib_amounts.len()];
+    calculate_revocation_rewards_into(
+        contrib_amounts,
+        ticket_purchase_amount,
+        prev_header_bytes,
+        is_auto_revocations_enabled,
+        &mut return_amounts,
+    );
     return_amounts
 }
 
@@ -1376,6 +1464,44 @@ pub fn determine_tx_type(tx: &MsgTx) -> TxType {
 /// `IsStakeCommitmentTxOut`); only safe post-[`is_sstx`].
 pub fn is_stake_commitment_tx_out(index: usize) -> bool {
     !index.is_multiple_of(2)
+}
+
+/// [`find_spent_tickets_in_block`] reusing pre-classified `stake_types`
+/// (`stake_types.len() == block.stransactions.len()`).
+///
+/// # Panics
+///
+/// Panics if `stake_types.len() != block.stransactions.len()`.
+pub fn find_spent_tickets_in_block_with_types(
+    block: &MsgBlock,
+    stake_types: &[TxType],
+) -> SpentTicketsInBlock {
+    assert_eq!(stake_types.len(), block.stransactions.len());
+    let mut votes = Vec::with_capacity(usize::from(block.header.voters));
+    let mut voters = Vec::with_capacity(usize::from(block.header.voters));
+    let mut revocations = Vec::with_capacity(usize::from(block.header.revocations));
+
+    for (stx, &tx_type) in block.stransactions.iter().zip(stake_types.iter()) {
+        match tx_type {
+            TxType::SSGen => {
+                voters.push(stx.tx_in[1].previous_out_point.hash);
+                votes.push(VoteVersionTuple {
+                    version: ssgen_version(stx),
+                    bits: ssgen_vote_bits(stx),
+                });
+            }
+            TxType::SSRtx => {
+                revocations.push(stx.tx_in[0].previous_out_point.hash);
+            }
+            _ => {}
+        }
+    }
+
+    SpentTicketsInBlock {
+        voted_tickets: voters,
+        votes,
+        revoked_tickets: revocations,
+    }
 }
 
 /// Information about tickets spent in a block from its stake tree only,

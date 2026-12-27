@@ -32,7 +32,7 @@ use redb::ReadableTable as _;
 
 use crate::blockfile::{BLOCK_LOC_SIZE, BlockLocation, BlockRecord, serialize_write_row};
 use crate::bucketindex::BucketIndex;
-use crate::dbcache::{INLINE_VAL_MAX, LayerKey, LiveVal};
+use crate::dbcache::{INLINE_VAL_MAX, LayerKey, LiveVal, SlabBuf};
 use crate::error::{Error, ErrorKind, db_error};
 use crate::{DbInner, METADATA_TABLE};
 
@@ -284,7 +284,7 @@ impl PendingVal {
     }
 
     #[inline]
-    pub(crate) fn into_live(self, shared: &Arc<Vec<u8>>) -> LiveVal {
+    pub(crate) fn into_live(self, shared: &Arc<SlabBuf>) -> LiveVal {
         match self {
             PendingVal::Inline { len, bytes } => LiveVal::Inline { len, bytes },
             PendingVal::Arena { offset, len } => LiveVal::Slab {
@@ -1675,7 +1675,7 @@ impl Transaction {
         };
         let mut arena = arena;
         arena.shrink_to_fit();
-        let shared = Arc::new(arena);
+        let shared = Arc::new(SlabBuf::new(arena));
         let live_puts = puts.into_iter().map(|(k, v)| (k, v.into_live(&shared)));
         {
             let mut cache = self.db.cache.lock().expect("cache lock poisoned");
@@ -1949,6 +1949,56 @@ impl<'tx> Bucket<'tx> {
         mut fn_: impl FnMut(&[u8], &[u8]) -> Result<(), Error>,
     ) -> Result<(), Error> {
         self.tx.check_closed()?;
+
+        // Zero-allocation fast path for read-only transactions when neither
+        // the cache overlay nor pending staging holds any rows in this bucket
+        // (e.g., `gettxoutsetinfo` right after a UTXO flush and startup
+        // `db_load_block_index`). Borrowing `state` immutably still permits
+        // read-only lookups inside `fn_`.
+        if !self.tx.writable {
+            let state = self.tx.state.borrow();
+            let overlay_has = state
+                .cache_snap
+                .as_ref()
+                .is_some_and(|snap| snap.holds_prefix(&self.id));
+            if !overlay_has
+                && state.pending_keys.is_empty()
+                && state.pending_removes.is_empty()
+                && state.kv.is_some()
+            {
+                if let Some(table) = state.table.as_ref() {
+                    let end = Transaction::prefix_upper_bound(&self.id);
+                    let upper = match end.as_deref() {
+                        Some(e) => std::ops::Bound::Excluded(e),
+                        None => std::ops::Bound::Unbounded,
+                    };
+                    match table.range((std::ops::Bound::Included(self.id.as_slice()), upper)) {
+                        Ok(range) => {
+                            for entry in range {
+                                match entry {
+                                    Ok((k, v)) => fn_(&k.value()[4..], v.value())?,
+                                    Err(e) => {
+                                        if strict {
+                                            return Err(crate::storage_error(e));
+                                        }
+                                        break;
+                                    }
+                                }
+                            }
+                            return Ok(());
+                        }
+                        Err(e) => {
+                            if strict {
+                                return Err(crate::storage_error(e));
+                            }
+                            return Ok(());
+                        }
+                    }
+                }
+                return Ok(());
+            }
+        }
+
         let mut after: Option<Vec<u8>> = None;
         let mut read_store = true;
         loop {

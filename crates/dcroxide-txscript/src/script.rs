@@ -90,12 +90,64 @@ pub(crate) fn is_any_kind_of_script_hash(script: &[u8], is_treasury_enabled: boo
     is_script_hash_script(script) || is_stake_script_hash_script(script, is_treasury_enabled)
 }
 
+/// O(1) check for a standard 25-byte ECDSA P2PKH script.
+#[inline]
+pub(crate) fn is_standard_p2pkh_v0(s: &[u8]) -> bool {
+    s.len() == 25
+        && s[0] == OP_DUP
+        && s[1] == OP_HASH160
+        && s[2] == OP_DATA_20
+        && s[23] == OP_EQUALVERIFY
+        && s[24] == OP_CHECKSIG
+}
+
+/// O(1) check for a standard 26-byte Schnorr P2PKH (`OP_2 OP_CHECKSIGALT`) script.
+#[inline]
+pub(crate) fn is_standard_schnorr_p2pkh_v0(s: &[u8]) -> bool {
+    s.len() == 26
+        && s[0] == OP_DUP
+        && s[1] == OP_HASH160
+        && s[2] == OP_DATA_20
+        && s[23] == OP_EQUALVERIFY
+        && s[24] == OP_2
+        && s[25] == OP_CHECKSIGALT
+}
+
+/// O(1) check for a stake-tagged P2PKH (26B), P2SH (24B), or Schnorr P2PKH (27B) script.
+#[inline]
+pub(crate) fn is_standard_stake_tagged_v0(s: &[u8], is_treasury_enabled: bool) -> bool {
+    match s.len() {
+        26 => is_stake_opcode(s[0], is_treasury_enabled) && is_standard_p2pkh_v0(&s[1..]),
+        24 => is_stake_opcode(s[0], is_treasury_enabled) && is_script_hash_script(&s[1..]),
+        27 => is_stake_opcode(s[0], is_treasury_enabled) && is_standard_schnorr_p2pkh_v0(&s[1..]),
+        _ => false,
+    }
+}
+
+/// Whether `op` is a stake/treasury tagging opcode that contributes 0 sigops
+/// (`OP_SSTX..=OP_SSTXCHANGE`, `OP_TADD`, or `OP_TGEN`; excludes `OP_TSPEND`,
+/// which counts as 1 sigop when treasury is enabled).
+#[inline]
+fn is_zero_sigop_stake_tag(op: u8, is_treasury_enabled: bool) -> bool {
+    (OP_SSTX..=OP_SSTXCHANGE).contains(&op)
+        || (is_treasury_enabled && (op == OP_TADD || op == OP_TGEN))
+}
+
 /// Whether a public key script contains any stake tagging opcodes (dcrd
 /// `ContainsStakeOpCodes`). Only valid for version 0 scripts.
 pub fn contains_stake_op_codes(
     pk_script: &[u8],
     is_treasury_enabled: bool,
 ) -> Result<bool, ScriptError> {
+    if is_standard_p2pkh_v0(pk_script)
+        || is_script_hash_script(pk_script)
+        || is_standard_schnorr_p2pkh_v0(pk_script)
+    {
+        return Ok(false);
+    }
+    if is_standard_stake_tagged_v0(pk_script, is_treasury_enabled) {
+        return Ok(true);
+    }
     const SCRIPT_VERSION: u16 = 0;
     let mut tokenizer = ScriptTokenizer::new(SCRIPT_VERSION, pk_script);
     while tokenizer.next() {
@@ -289,6 +341,28 @@ pub fn as_small_int(op: u8) -> usize {
               20 * script.len(), which fits in usize for any script held in memory"
 )]
 fn count_sig_ops_v0(script: &[u8], precise: bool, is_treasury_enabled: bool) -> usize {
+    match script.len() {
+        25 if is_standard_p2pkh_v0(script) => return 1,
+        23 if is_script_hash_script(script) => return 0,
+        26 if is_standard_schnorr_p2pkh_v0(script)
+            || (is_zero_sigop_stake_tag(script[0], is_treasury_enabled)
+                && is_standard_p2pkh_v0(&script[1..])) =>
+        {
+            return 1;
+        }
+        24 if is_zero_sigop_stake_tag(script[0], is_treasury_enabled)
+            && is_script_hash_script(&script[1..]) =>
+        {
+            return 0;
+        }
+        27 if is_zero_sigop_stake_tag(script[0], is_treasury_enabled)
+            && is_standard_schnorr_p2pkh_v0(&script[1..]) =>
+        {
+            return 1;
+        }
+        _ => {}
+    }
+
     const SCRIPT_VERSION: u16 = 0;
 
     let mut num_sig_ops = 0usize;
@@ -409,6 +483,13 @@ pub fn is_unspendable(amount: i64, pk_script: &[u8]) -> bool {
         || (!pk_script.is_empty() && pk_script[0] == OP_RETURN)
     {
         return true;
+    }
+    if is_standard_p2pkh_v0(pk_script)
+        || is_script_hash_script(pk_script)
+        || is_standard_schnorr_p2pkh_v0(pk_script)
+        || is_standard_stake_tagged_v0(pk_script, true)
+    {
+        return false;
     }
 
     // Unspendable if it is guaranteed to fail at execution.

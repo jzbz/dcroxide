@@ -1567,14 +1567,15 @@ pub(crate) fn flush_locked(
     let kv = inner.kv_handle();
     let may_hand_off = inner.background && kind != FlushKind::Durable;
     let opened = if may_hand_off {
-        let plan = DbCache::plan_block_sync(&inner.block_store);
-        DbCache::open(
-            &batch,
-            kv.as_deref(),
-            registered.as_ref(),
-            crate::FlushPhase::default(),
-        )
-        .map(|opened| (opened, Some(plan)))
+        DbCache::plan_block_sync(&inner.block_store).and_then(|plan| {
+            DbCache::open(
+                &batch,
+                kv.as_deref(),
+                registered.as_ref(),
+                crate::FlushPhase::default(),
+            )
+            .map(|opened| (opened, Some(plan)))
+        })
     } else {
         DbCache::sync_blocks(&batch, &inner.block_store)
             .and_then(|block_sync| {
@@ -3149,6 +3150,17 @@ impl Database {
             .lock()
             .expect("store lock")
             .laid_out_written
+    }
+
+    /// Enable or disable the 4 MiB user-space sequential append buffer on the
+    /// flat block files (intended for initial block download). Disabling
+    /// flushes any buffered records to the OS page cache and frees the buffer.
+    pub fn set_block_write_buffering(&self, enabled: bool) -> Result<(), Error> {
+        self.inner
+            .block_store
+            .lock()
+            .expect("store lock")
+            .set_write_buffer_enabled(enabled)
     }
 
     /// [`Self::is_fatal`], once any flush whose commit is still under way

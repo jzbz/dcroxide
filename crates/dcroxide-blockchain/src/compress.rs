@@ -148,6 +148,47 @@ pub(crate) fn extract_script_hash(script: &[u8]) -> Option<&[u8]> {
     None
 }
 
+/// Fast check whether a 33-byte compressed key is a valid secp256k1 point,
+/// cached in a 256-entry direct-mapped thread-local table under `std` to
+/// eliminate repeated Jacobi symbols on reused miner/pool P2PK keys.
+#[inline]
+fn is_valid_compressed_pubkey_cached(serialized: &[u8]) -> bool {
+    #[cfg(feature = "std")]
+    {
+        use core::cell::RefCell;
+
+        struct P2pkValidCache {
+            entries: [([u8; 33], bool); 256],
+            occupied: [bool; 256],
+        }
+
+        std::thread_local! {
+            static CACHE: RefCell<P2pkValidCache> = const {
+                RefCell::new(P2pkValidCache {
+                    entries: [([0u8; 33], false); 256],
+                    occupied: [false; 256],
+                })
+            };
+        }
+
+        if let Ok(arr) = <&[u8; 33]>::try_from(serialized) {
+            // Mix low/mid/high bytes of the x-coordinate for direct-mapped slot.
+            let slot = (arr[1] ^ arr[17] ^ arr[32]) as usize;
+            return CACHE.with(|cell| {
+                let mut cache = cell.borrow_mut();
+                if cache.occupied[slot] && cache.entries[slot].0 == *arr {
+                    return cache.entries[slot].1;
+                }
+                let valid = PublicKey::is_valid_compressed(arr);
+                cache.entries[slot] = (*arr, valid);
+                cache.occupied[slot] = true;
+                valid
+            });
+        }
+    }
+    PublicKey::is_valid_compressed(serialized)
+}
+
 /// The serialized pubkey when the script is a standard P2PK paying to a
 /// valid secp256k1 key (dcrd `isPubKey`).
 fn is_pub_key(script: &[u8]) -> Option<&[u8]> {
@@ -158,7 +199,7 @@ fn is_pub_key(script: &[u8]) -> Option<&[u8]> {
         && (script[1] == 0x02 || script[1] == 0x03)
     {
         let serialized = &script[1..34];
-        if PublicKey::parse(serialized).is_ok() {
+        if is_valid_compressed_pubkey_cached(serialized) {
             return Some(serialized);
         }
     }
@@ -492,6 +533,141 @@ pub fn decompress_tx_out_amount(mut amount: u64) -> u64 {
 // -----------------------------------------------------------------------
 // Compressed transaction outputs.
 // -----------------------------------------------------------------------
+
+/// Append a VLQ-encoded `u64` directly to `out` (zero two-pass size scan).
+#[inline]
+pub(crate) fn append_vlq(out: &mut Vec<u8>, n: u64) {
+    let mut buf = [0u8; 10];
+    let len = put_vlq(&mut buf, n);
+    out.extend_from_slice(&buf[..len]);
+}
+
+/// Append a compressed script directly to `out` in a single pass, checking
+/// `is_pub_key` at most once (instead of once for size and once for write).
+#[allow(
+    clippy::arithmetic_side_effects,
+    reason = "pk_script.len() <= isize::MAX, so adding NUM_SPECIAL_SCRIPTS (64) cannot overflow u64"
+)]
+pub(crate) fn append_compressed_script(out: &mut Vec<u8>, pk_script: &[u8]) {
+    if let Some(hash) = extract_pub_key_hash(pk_script) {
+        out.push(CST_PAY_TO_PUB_KEY_HASH as u8);
+        out.extend_from_slice(hash);
+        return;
+    }
+    if let Some(hash) = extract_script_hash(pk_script) {
+        out.push(CST_PAY_TO_SCRIPT_HASH as u8);
+        out.extend_from_slice(hash);
+        return;
+    }
+    if let Some(serialized_pub_key) = is_pub_key(pk_script) {
+        match serialized_pub_key[0] {
+            0x02 | 0x03 => {
+                out.push(if serialized_pub_key[0] == 0x02 {
+                    CST_PAY_TO_PUB_KEY_COMP_EVEN as u8
+                } else {
+                    CST_PAY_TO_PUB_KEY_COMP_ODD as u8
+                });
+                out.extend_from_slice(&serialized_pub_key[1..33]);
+                return;
+            }
+            0x04 => {
+                out.push(if serialized_pub_key[64] & 0x01 == 0x01 {
+                    CST_PAY_TO_PUB_KEY_UNCOMP_ODD as u8
+                } else {
+                    CST_PAY_TO_PUB_KEY_UNCOMP_EVEN as u8
+                });
+                out.extend_from_slice(&serialized_pub_key[1..33]);
+                return;
+            }
+            _ => {}
+        }
+    }
+    append_vlq(out, pk_script.len() as u64 + NUM_SPECIAL_SCRIPTS);
+    out.extend_from_slice(pk_script);
+}
+
+/// Append a compressed transaction output directly to `out` in a single pass.
+pub(crate) fn append_compressed_tx_out(
+    out: &mut Vec<u8>,
+    amount: u64,
+    script_version: u16,
+    pk_script: &[u8],
+    has_amount: bool,
+) {
+    if has_amount {
+        append_vlq(out, compress_tx_out_amount(amount));
+    }
+    append_vlq(out, u64::from(script_version));
+    append_compressed_script(out, pk_script);
+}
+
+/// Validate a compressed transaction output and extract only its decompressed
+/// `amount` and bytes consumed, skipping `PkScript` allocation/decompression
+/// (including uncompressed-pubkey curve decompression) while enforcing the
+/// exact same corruption checks as [`decode_compressed_tx_out_script`].
+#[allow(
+    clippy::arithmetic_side_effects,
+    reason = "offset counts bytes read from serialized, so offset <= serialized.len(), and offset + script_size <= serialized.len() by the length check"
+)]
+pub(crate) fn decode_compressed_tx_out_amount_only(
+    serialized: &[u8],
+) -> Result<(i64, usize), Error> {
+    let (compressed_amount, bytes_read) = deserialize_vlq(serialized);
+    if bytes_read == 0 {
+        return Err(deserialize_error(
+            "unexpected end of data during decoding (compressed amount)",
+        ));
+    }
+    let amount = decompress_tx_out_amount(compressed_amount) as i64;
+    let mut offset = bytes_read;
+
+    let (_script_version, bytes_read) = deserialize_vlq(&serialized[offset..]);
+    if bytes_read == 0 {
+        return Err(deserialize_error(
+            "unexpected end of data during decoding (script version)",
+        ));
+    }
+    offset += bytes_read;
+
+    let script_size = decode_compressed_script_size(&serialized[offset..]);
+    if script_size < 0 {
+        return Err(deserialize_error("negative script size"));
+    }
+    let script_size = script_size as usize;
+    if serialized[offset..].len() < script_size {
+        return Err(deserialize_error(alloc::format!(
+            "unexpected end of data after script size (got {}, need {})",
+            serialized[offset..].len(),
+            script_size,
+        )));
+    }
+
+    // Mirror `try_decompress_script`'s bounds checks without constructing PkScript.
+    let compressed_pk = &serialized[offset..offset + script_size];
+    if !compressed_pk.is_empty() {
+        let (encoded_script_size, vlq_bytes) = deserialize_vlq(compressed_pk);
+        let ok = match encoded_script_size {
+            CST_PAY_TO_PUB_KEY_HASH | CST_PAY_TO_SCRIPT_HASH => {
+                payload(compressed_pk, vlq_bytes, 20).is_some()
+            }
+            CST_PAY_TO_PUB_KEY_COMP_EVEN | CST_PAY_TO_PUB_KEY_COMP_ODD => {
+                payload(compressed_pk, vlq_bytes, 32).is_some()
+            }
+            CST_PAY_TO_PUB_KEY_UNCOMP_EVEN | CST_PAY_TO_PUB_KEY_UNCOMP_ODD => true,
+            _ => usize::try_from(encoded_script_size.wrapping_sub(NUM_SPECIAL_SCRIPTS))
+                .ok()
+                .and_then(|sz| payload(compressed_pk, vlq_bytes, sz))
+                .is_some(),
+        };
+        if !ok {
+            return Err(deserialize_error(
+                "unexpected end of data during decoding (compressed script)",
+            ));
+        }
+    }
+
+    Ok((amount, offset + script_size))
+}
 
 /// The number of bytes the passed transaction output fields would take
 /// when compressed (dcrd `compressedTxOutSize`).

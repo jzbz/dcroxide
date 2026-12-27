@@ -49,7 +49,9 @@ pub use consensus::{
     check_signature_encoding, is_strict_compressed_pub_key_encoding, is_strict_null_data,
     is_strict_signature_encoding,
 };
-pub use engine::{Engine, ScriptFlags};
+pub use engine::{
+    CanonicalP2pkhItem, CanonicalP2pkhKind, Engine, ScriptFlags, verify_canonical_p2pkh_batch,
+};
 pub use error::{ErrorKind, ScriptError};
 pub use opcode_table::*;
 pub use opcodes::{opcode_by_name, opcode_name};
@@ -65,8 +67,8 @@ pub use scriptnum::{
 pub use sigcache::{SigCache, SigCacheSuite};
 pub use sighash::{
     SIG_HASH_ALL, SIG_HASH_ANY_ONE_CAN_PAY, SIG_HASH_NONE, SIG_HASH_SERIALIZE_PREFIX,
-    SIG_HASH_SERIALIZE_WITNESS, SIG_HASH_SINGLE, SigHashType, calc_signature_hash_as_hash,
-    calc_signature_hash_checked,
+    SIG_HASH_SERIALIZE_WITNESS, SIG_HASH_SINGLE, SigHashType, calc_signature_hash_all_with_prefix,
+    calc_signature_hash_as_hash, calc_signature_hash_checked,
 };
 pub use tokenizer::ScriptTokenizer;
 

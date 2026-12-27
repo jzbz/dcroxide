@@ -254,7 +254,7 @@ pub fn start_indexes_with_policy(
 /// How many index notifications queue for the index thread before
 /// [`IndexNotifier::notify`] blocks its caller (dcrd `bufferSize`,
 /// `indexsubscriber.go:34`).
-pub const INDEX_NTFN_BUFFER_SIZE: usize = 128;
+pub const INDEX_NTFN_BUFFER_SIZE: usize = 512;
 
 /// An entry of the index thread's queue.
 enum IndexMsg {
@@ -437,7 +437,7 @@ impl IndexThread {
             .interrupt();
         let stop = Arc::new(AtomicBool::new(false));
         let (overlay, stopped) = (unconfirmed.clone(), Arc::clone(&stop));
-        let max_batch = (cap / 2).clamp(1, 16);
+        let max_batch = (cap / 2).clamp(1, 128);
         // The name the database totals this thread's waits for its
         // writer under.
         let thread = std::thread::Builder::new()

@@ -466,6 +466,8 @@ struct LaneState {
 /// A job queued in a lane.
 struct LaneEntry {
     seq: u64,
+    /// Scheduling priority (lower value is picked first; ties break by `seq`).
+    priority: u64,
     bytes: usize,
     job: Arc<dyn LaneJob>,
 }
@@ -876,10 +878,23 @@ impl LaneHandle {
     /// and the job has units, creating helpers the pool does not have
     /// yet up to the lane's width.  Returns the job's number in the
     /// lane, which [`LaneHandle::withdraw_through`] takes.
+    #[cfg_attr(not(test), allow(dead_code))]
     pub(crate) fn submit(
         &self,
         bytes: usize,
         units: usize,
+        job: Arc<dyn LaneJob>,
+    ) -> Result<u64, Refusal> {
+        self.submit_with_priority(bytes, units, u64::MAX, job)
+    }
+
+    /// [`LaneHandle::submit`] with an explicit scheduling `priority` (lower
+    /// values are picked before higher values; equal priorities run FIFO).
+    pub(crate) fn submit_with_priority(
+        &self,
+        bytes: usize,
+        units: usize,
+        priority: u64,
         job: Arc<dyn LaneJob>,
     ) -> Result<u64, Refusal> {
         let inner = &self.inner;
@@ -902,7 +917,12 @@ impl LaneHandle {
             let seq = lane.next_seq;
             lane.next_seq = seq.wrapping_add(1);
             lane.bytes = total;
-            lane.jobs.push_back(LaneEntry { seq, bytes, job });
+            lane.jobs.push_back(LaneEntry {
+                seq,
+                priority,
+                bytes,
+                job,
+            });
             let room = lane.width.saturating_sub(lane.active).min(units);
             let lane_width = lane.width;
             while wake.len() < room {
@@ -1007,7 +1027,12 @@ fn take_lane_job(st: &mut State) -> Option<(u64, Arc<dyn LaneJob>)> {
         if lane.closed || lane.active >= lane.width {
             continue;
         }
-        let Some(entry) = lane.jobs.iter().find(|entry| !entry.job.exhausted()) else {
+        let Some(entry) = lane
+            .jobs
+            .iter()
+            .filter(|entry| !entry.job.exhausted())
+            .min_by_key(|entry| (entry.priority, entry.seq))
+        else {
             continue;
         };
         let job = Arc::clone(&entry.job);
