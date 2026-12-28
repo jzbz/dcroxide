@@ -383,6 +383,50 @@ pub(crate) fn ecmult_var(a: &Ge, na: &Scalar, ng: &Scalar) -> Option<Gej> {
     Some(strauss_core(a_opt, &d, &PRE_G, &PRE_G_128, WINDOW_G, &BETA))
 }
 
+/// `ng*G + a` using only the static window-12 tables of `G` and `2^128*G`,
+/// followed by a single affine addition of `a`.
+///
+/// Used by BIP32 public-child tweak derivation (`t*G + Q`): skips building
+/// the 8-entry odd-multiples table for `a`, normalizing onto a shared
+/// `global_z`, computing 8 `BETA` products, and per-digit `add_zinv_var`
+/// rescaling.
+#[inline]
+#[allow(
+    clippy::arithmetic_side_effects,
+    reason = "loop indices below bits <= WNAF_LEN = 129"
+)]
+pub(crate) fn ecmult_gen_add_var(a: &Ge, ng: &Scalar) -> Option<Gej> {
+    let mut ng_1_wnaf = [0i16; WNAF_LEN];
+    let mut ng_128_wnaf = [0i16; WNAF_LEN];
+    let (ng_1, ng_128) = ng.split_128_u128();
+    let bits_ng_1 = try_wnaf_u128_zeroed(&mut ng_1_wnaf, ng_1, false, WINDOW_G)?;
+    let bits_ng_128 = try_wnaf_u128_zeroed(&mut ng_128_wnaf, ng_128, false, WINDOW_G)?;
+    let bits = bits_ng_1.max(bits_ng_128);
+
+    let mut r = Gej::INFINITY;
+    for i in (0..bits).rev() {
+        r = r.double_var(None);
+        if i < bits_ng_1 {
+            let n = i32::from(ng_1_wnaf[i]);
+            if n != 0 {
+                let tmpa = table_get_ge_storage(&PRE_G, n, WINDOW_G);
+                r = r.add_ge_var(&tmpa, None);
+            }
+        }
+        if i < bits_ng_128 {
+            let n = i32::from(ng_128_wnaf[i]);
+            if n != 0 {
+                let tmpa = table_get_ge_storage(&PRE_G_128, n, WINDOW_G);
+                r = r.add_ge_var(&tmpa, None);
+            }
+        }
+    }
+    if !a.infinity {
+        r = r.add_ge_var(a, None);
+    }
+    Some(r)
+}
+
 /// `na*A + ng*G` reusing precomputed [`PreparedPoint`] tables for `A` (skipping
 /// `odd_multiples_table`, `table_set_globalz`, and 8 `beta` multiplications).
 #[inline]

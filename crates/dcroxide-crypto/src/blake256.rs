@@ -301,6 +301,34 @@ fn read_be_u32(slice: &[u8], offset: usize) -> u32 {
     ])
 }
 
+/// One-shot BLAKE-256 over a fixed 33-byte input (e.g. a compressed
+/// secp256k1 public key), returning the 8 big-endian state words directly
+/// without intermediate byte serialization.
+#[inline]
+pub(crate) fn sum256_33_words(data: &[u8; 33]) -> [u32; 8] {
+    let mut h = IV;
+    let m = [
+        read_be_u32(data, 0),
+        read_be_u32(data, 4),
+        read_be_u32(data, 8),
+        read_be_u32(data, 12),
+        read_be_u32(data, 16),
+        read_be_u32(data, 20),
+        read_be_u32(data, 24),
+        read_be_u32(data, 28),
+        u32::from_be_bytes([data[32], 0x80, 0, 0]),
+        0,
+        0,
+        0,
+        0,
+        0x0000_0001,
+        0,
+        33 * 8,
+    ];
+    compress_words(&mut h, &m, 33 * 8);
+    h
+}
+
 /// One-shot BLAKE-256 over a fixed 36-byte input (e.g. lottery PRNG step).
 pub fn sum256_36(data: &[u8; 36]) -> [u8; OUT_LEN] {
     let mut h = IV;

@@ -236,12 +236,11 @@ impl Ge {
     /// one field inversion for all (Montgomery's trick).  Infinity gives
     /// infinity; the outputs keep libsecp256k1's magnitude 1, not
     /// normalized ([`Ge::to_storage`] normalizes).  `None` only past the
-    /// inversion's cap.  The table generator only.
+    /// inversion's cap.
     ///
     /// # Panics
     ///
     /// If `r` and `a` differ in length.
-    #[cfg(test)]
     #[allow(clippy::arithmetic_side_effects, reason = "i -= 1 only while i > 0")]
     pub(crate) fn set_all_gej_var(r: &mut [Self], a: &[Gej]) -> Option<()> {
         assert_eq!(r.len(), a.len());
@@ -291,6 +290,15 @@ impl Ge {
             p.verify();
         }
         Some(())
+    }
+
+    /// Normalize both coordinates of a non-infinity affine point in place.
+    #[inline]
+    pub(crate) fn normalize_var(&mut self) {
+        if !self.infinity {
+            self.x.normalize_var();
+            self.y.normalize_var();
+        }
     }
 
     /// `ge_table_set_globalz` (group_impl.h:289-320): brings the table

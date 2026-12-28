@@ -73,47 +73,277 @@ const K_RIGHT: [u32; 5] = [
 ];
 
 #[inline(always)]
-fn f_scalar(group: usize, x: u32, y: u32, z: u32) -> u32 {
-    match group {
-        0 => x ^ y ^ z,
-        1 => (x & y) | (!x & z),
-        2 => (x | !y) ^ z,
-        3 => (x & z) | (y & !z),
-        _ => x ^ (y | !z),
-    }
-}
-
-#[inline(always)]
 fn compress_words_scalar(h: &mut [u32; 5], x: &[u32; 16]) {
     let [mut al, mut bl, mut cl, mut dl, mut el] = *h;
     let [mut ar, mut br, mut cr, mut dr, mut er] = *h;
 
-    for j in 0..80 {
-        let g = j / 16;
-        let t = al
-            .wrapping_add(f_scalar(g, bl, cl, dl))
-            .wrapping_add(x[R_LEFT[j]])
-            .wrapping_add(K_LEFT[g])
-            .rotate_left(S_LEFT[j])
-            .wrapping_add(el);
-        al = el;
-        el = dl;
-        dl = cl.rotate_left(10);
-        cl = bl;
-        bl = t;
-
-        let t = ar
-            .wrapping_add(f_scalar(4 - g, br, cr, dr))
-            .wrapping_add(x[R_RIGHT[j]])
-            .wrapping_add(K_RIGHT[g])
-            .rotate_left(S_RIGHT[j])
-            .wrapping_add(er);
-        ar = er;
-        er = dr;
-        dr = cr.rotate_left(10);
-        cr = br;
-        br = t;
+    macro_rules! step_l {
+        ($a:ident, $b:ident, $c:ident, $d:ident, $e:ident, $f:expr, $r:expr, $s:expr, $k:expr) => {{
+            $a = $a
+                .wrapping_add($f)
+                .wrapping_add(x[$r])
+                .wrapping_add($k)
+                .rotate_left($s)
+                .wrapping_add($e);
+            $c = $c.rotate_left(10);
+        }};
     }
+    macro_rules! step_r {
+        ($a:ident, $b:ident, $c:ident, $d:ident, $e:ident, $f:expr, $r:expr, $s:expr, $k:expr) => {{
+            $a = $a
+                .wrapping_add($f)
+                .wrapping_add(x[$r])
+                .wrapping_add($k)
+                .rotate_left($s)
+                .wrapping_add($e);
+            $c = $c.rotate_left(10);
+        }};
+    }
+    macro_rules! f0 {
+        ($x:expr, $y:expr, $z:expr) => {
+            $x ^ $y ^ $z
+        };
+    }
+    macro_rules! f1 {
+        ($x:expr, $y:expr, $z:expr) => {
+            ($x & $y) | (!$x & $z)
+        };
+    }
+    macro_rules! f2 {
+        ($x:expr, $y:expr, $z:expr) => {
+            ($x | !$y) ^ $z
+        };
+    }
+    macro_rules! f3 {
+        ($x:expr, $y:expr, $z:expr) => {
+            ($x & $z) | ($y & !$z)
+        };
+    }
+    macro_rules! f4 {
+        ($x:expr, $y:expr, $z:expr) => {
+            $x ^ ($y | !$z)
+        };
+    }
+
+    // Group 0 (rounds 0..16): left f0 (K=0), right f4 (K=0x50a28be6).
+    macro_rules! g0 {
+        ($a:ident, $b:ident, $c:ident, $d:ident, $e:ident, $ra:ident, $rb:ident, $rc:ident, $rd:ident, $re:ident, $j:expr) => {{
+            step_l!(
+                $a,
+                $b,
+                $c,
+                $d,
+                $e,
+                f0!($b, $c, $d),
+                R_LEFT[$j],
+                S_LEFT[$j],
+                0x0000_0000u32
+            );
+            step_r!(
+                $ra,
+                $rb,
+                $rc,
+                $rd,
+                $re,
+                f4!($rb, $rc, $rd),
+                R_RIGHT[$j],
+                S_RIGHT[$j],
+                0x50a2_8be6u32
+            );
+        }};
+    }
+    g0!(al, bl, cl, dl, el, ar, br, cr, dr, er, 0);
+    g0!(el, al, bl, cl, dl, er, ar, br, cr, dr, 1);
+    g0!(dl, el, al, bl, cl, dr, er, ar, br, cr, 2);
+    g0!(cl, dl, el, al, bl, cr, dr, er, ar, br, 3);
+    g0!(bl, cl, dl, el, al, br, cr, dr, er, ar, 4);
+    g0!(al, bl, cl, dl, el, ar, br, cr, dr, er, 5);
+    g0!(el, al, bl, cl, dl, er, ar, br, cr, dr, 6);
+    g0!(dl, el, al, bl, cl, dr, er, ar, br, cr, 7);
+    g0!(cl, dl, el, al, bl, cr, dr, er, ar, br, 8);
+    g0!(bl, cl, dl, el, al, br, cr, dr, er, ar, 9);
+    g0!(al, bl, cl, dl, el, ar, br, cr, dr, er, 10);
+    g0!(el, al, bl, cl, dl, er, ar, br, cr, dr, 11);
+    g0!(dl, el, al, bl, cl, dr, er, ar, br, cr, 12);
+    g0!(cl, dl, el, al, bl, cr, dr, er, ar, br, 13);
+    g0!(bl, cl, dl, el, al, br, cr, dr, er, ar, 14);
+    g0!(al, bl, cl, dl, el, ar, br, cr, dr, er, 15);
+
+    // Group 1 (rounds 16..32): left f1 (K=0x5a827999), right f3 (K=0x5c4dd124).
+    macro_rules! g1 {
+        ($a:ident, $b:ident, $c:ident, $d:ident, $e:ident, $ra:ident, $rb:ident, $rc:ident, $rd:ident, $re:ident, $j:expr) => {{
+            step_l!(
+                $a,
+                $b,
+                $c,
+                $d,
+                $e,
+                f1!($b, $c, $d),
+                R_LEFT[$j],
+                S_LEFT[$j],
+                0x5a82_7999u32
+            );
+            step_r!(
+                $ra,
+                $rb,
+                $rc,
+                $rd,
+                $re,
+                f3!($rb, $rc, $rd),
+                R_RIGHT[$j],
+                S_RIGHT[$j],
+                0x5c4d_d124u32
+            );
+        }};
+    }
+    g1!(el, al, bl, cl, dl, er, ar, br, cr, dr, 16);
+    g1!(dl, el, al, bl, cl, dr, er, ar, br, cr, 17);
+    g1!(cl, dl, el, al, bl, cr, dr, er, ar, br, 18);
+    g1!(bl, cl, dl, el, al, br, cr, dr, er, ar, 19);
+    g1!(al, bl, cl, dl, el, ar, br, cr, dr, er, 20);
+    g1!(el, al, bl, cl, dl, er, ar, br, cr, dr, 21);
+    g1!(dl, el, al, bl, cl, dr, er, ar, br, cr, 22);
+    g1!(cl, dl, el, al, bl, cr, dr, er, ar, br, 23);
+    g1!(bl, cl, dl, el, al, br, cr, dr, er, ar, 24);
+    g1!(al, bl, cl, dl, el, ar, br, cr, dr, er, 25);
+    g1!(el, al, bl, cl, dl, er, ar, br, cr, dr, 26);
+    g1!(dl, el, al, bl, cl, dr, er, ar, br, cr, 27);
+    g1!(cl, dl, el, al, bl, cr, dr, er, ar, br, 28);
+    g1!(bl, cl, dl, el, al, br, cr, dr, er, ar, 29);
+    g1!(al, bl, cl, dl, el, ar, br, cr, dr, er, 30);
+    g1!(el, al, bl, cl, dl, er, ar, br, cr, dr, 31);
+
+    // Group 2 (rounds 32..48): left f2 (K=0x6ed9eba1), right f2 (K=0x6d703ef3).
+    macro_rules! g2 {
+        ($a:ident, $b:ident, $c:ident, $d:ident, $e:ident, $ra:ident, $rb:ident, $rc:ident, $rd:ident, $re:ident, $j:expr) => {{
+            step_l!(
+                $a,
+                $b,
+                $c,
+                $d,
+                $e,
+                f2!($b, $c, $d),
+                R_LEFT[$j],
+                S_LEFT[$j],
+                0x6ed9_eba1u32
+            );
+            step_r!(
+                $ra,
+                $rb,
+                $rc,
+                $rd,
+                $re,
+                f2!($rb, $rc, $rd),
+                R_RIGHT[$j],
+                S_RIGHT[$j],
+                0x6d70_3ef3u32
+            );
+        }};
+    }
+    g2!(dl, el, al, bl, cl, dr, er, ar, br, cr, 32);
+    g2!(cl, dl, el, al, bl, cr, dr, er, ar, br, 33);
+    g2!(bl, cl, dl, el, al, br, cr, dr, er, ar, 34);
+    g2!(al, bl, cl, dl, el, ar, br, cr, dr, er, 35);
+    g2!(el, al, bl, cl, dl, er, ar, br, cr, dr, 36);
+    g2!(dl, el, al, bl, cl, dr, er, ar, br, cr, 37);
+    g2!(cl, dl, el, al, bl, cr, dr, er, ar, br, 38);
+    g2!(bl, cl, dl, el, al, br, cr, dr, er, ar, 39);
+    g2!(al, bl, cl, dl, el, ar, br, cr, dr, er, 40);
+    g2!(el, al, bl, cl, dl, er, ar, br, cr, dr, 41);
+    g2!(dl, el, al, bl, cl, dr, er, ar, br, cr, 42);
+    g2!(cl, dl, el, al, bl, cr, dr, er, ar, br, 43);
+    g2!(bl, cl, dl, el, al, br, cr, dr, er, ar, 44);
+    g2!(al, bl, cl, dl, el, ar, br, cr, dr, er, 45);
+    g2!(el, al, bl, cl, dl, er, ar, br, cr, dr, 46);
+    g2!(dl, el, al, bl, cl, dr, er, ar, br, cr, 47);
+
+    // Group 3 (rounds 48..64): left f3 (K=0x8f1bbcdc), right f1 (K=0x7a6d76e9).
+    macro_rules! g3 {
+        ($a:ident, $b:ident, $c:ident, $d:ident, $e:ident, $ra:ident, $rb:ident, $rc:ident, $rd:ident, $re:ident, $j:expr) => {{
+            step_l!(
+                $a,
+                $b,
+                $c,
+                $d,
+                $e,
+                f3!($b, $c, $d),
+                R_LEFT[$j],
+                S_LEFT[$j],
+                0x8f1b_bcdcu32
+            );
+            step_r!(
+                $ra,
+                $rb,
+                $rc,
+                $rd,
+                $re,
+                f1!($rb, $rc, $rd),
+                R_RIGHT[$j],
+                S_RIGHT[$j],
+                0x7a6d_76e9u32
+            );
+        }};
+    }
+    g3!(cl, dl, el, al, bl, cr, dr, er, ar, br, 48);
+    g3!(bl, cl, dl, el, al, br, cr, dr, er, ar, 49);
+    g3!(al, bl, cl, dl, el, ar, br, cr, dr, er, 50);
+    g3!(el, al, bl, cl, dl, er, ar, br, cr, dr, 51);
+    g3!(dl, el, al, bl, cl, dr, er, ar, br, cr, 52);
+    g3!(cl, dl, el, al, bl, cr, dr, er, ar, br, 53);
+    g3!(bl, cl, dl, el, al, br, cr, dr, er, ar, 54);
+    g3!(al, bl, cl, dl, el, ar, br, cr, dr, er, 55);
+    g3!(el, al, bl, cl, dl, er, ar, br, cr, dr, 56);
+    g3!(dl, el, al, bl, cl, dr, er, ar, br, cr, 57);
+    g3!(cl, dl, el, al, bl, cr, dr, er, ar, br, 58);
+    g3!(bl, cl, dl, el, al, br, cr, dr, er, ar, 59);
+    g3!(al, bl, cl, dl, el, ar, br, cr, dr, er, 60);
+    g3!(el, al, bl, cl, dl, er, ar, br, cr, dr, 61);
+    g3!(dl, el, al, bl, cl, dr, er, ar, br, cr, 62);
+    g3!(cl, dl, el, al, bl, cr, dr, er, ar, br, 63);
+
+    // Group 4 (rounds 64..80): left f4 (K=0xa953fd4e), right f0 (K=0).
+    macro_rules! g4 {
+        ($a:ident, $b:ident, $c:ident, $d:ident, $e:ident, $ra:ident, $rb:ident, $rc:ident, $rd:ident, $re:ident, $j:expr) => {{
+            step_l!(
+                $a,
+                $b,
+                $c,
+                $d,
+                $e,
+                f4!($b, $c, $d),
+                R_LEFT[$j],
+                S_LEFT[$j],
+                0xa953_fd4eu32
+            );
+            step_r!(
+                $ra,
+                $rb,
+                $rc,
+                $rd,
+                $re,
+                f0!($rb, $rc, $rd),
+                R_RIGHT[$j],
+                S_RIGHT[$j],
+                0x0000_0000u32
+            );
+        }};
+    }
+    g4!(bl, cl, dl, el, al, br, cr, dr, er, ar, 64);
+    g4!(al, bl, cl, dl, el, ar, br, cr, dr, er, 65);
+    g4!(el, al, bl, cl, dl, er, ar, br, cr, dr, 66);
+    g4!(dl, el, al, bl, cl, dr, er, ar, br, cr, 67);
+    g4!(cl, dl, el, al, bl, cr, dr, er, ar, br, 68);
+    g4!(bl, cl, dl, el, al, br, cr, dr, er, ar, 69);
+    g4!(al, bl, cl, dl, el, ar, br, cr, dr, er, 70);
+    g4!(el, al, bl, cl, dl, er, ar, br, cr, dr, 71);
+    g4!(dl, el, al, bl, cl, dr, er, ar, br, cr, 72);
+    g4!(cl, dl, el, al, bl, cr, dr, er, ar, br, 73);
+    g4!(bl, cl, dl, el, al, br, cr, dr, er, ar, 74);
+    g4!(al, bl, cl, dl, el, ar, br, cr, dr, er, 75);
+    g4!(el, al, bl, cl, dl, er, ar, br, cr, dr, 76);
+    g4!(dl, el, al, bl, cl, dr, er, ar, br, cr, 77);
+    g4!(cl, dl, el, al, bl, cr, dr, er, ar, br, 78);
+    g4!(bl, cl, dl, el, al, br, cr, dr, er, ar, 79);
 
     let t = h[1].wrapping_add(cl).wrapping_add(dr);
     h[1] = h[2].wrapping_add(dl).wrapping_add(er);
@@ -157,8 +387,30 @@ pub fn sum160(data: &[u8]) -> [u8; SIZE] {
     hasher.finalize().into()
 }
 
+/// Fused scalar `hash160` (`RIPEMD160(BLAKE256(pk))`) over a single 33-byte
+/// compressed public key with zero intermediate byte spill.
+pub fn hash160_33(pk: &[u8; 33]) -> [u8; SIZE] {
+    let b_words = blake256::sum256_33_words(pk);
+    let mut x = [0u32; 16];
+    for i in 0..8 {
+        x[i] = b_words[i].swap_bytes();
+    }
+    x[8] = 0x0000_0080;
+    x[14] = 32 * 8;
+    let mut h = IV160;
+    compress_words_scalar(&mut h, &x);
+    let mut out = [0u8; SIZE];
+    for (i, word) in h.iter().enumerate() {
+        out[i * 4..i * 4 + 4].copy_from_slice(&word.to_le_bytes());
+    }
+    out
+}
+
 /// Decred `Hash160(data) = RIPEMD160(BLAKE256(data))`.
 pub fn hash160(data: &[u8]) -> [u8; SIZE] {
+    if let Ok(pk) = <&[u8; 33]>::try_from(data) {
+        return hash160_33(pk);
+    }
     let b = blake256::sum256(data);
     sum160_32(&b)
 }

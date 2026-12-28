@@ -53,8 +53,8 @@ mod scalar;
 mod wnaf;
 
 pub use point::{
-    Affine, Fallback, MAX_BATCH_POINTS, Point, PreparedPoint, ecmult_batch_var,
-    ecmult_prepared_var, ecmult_var,
+    Affine, Fallback, MAX_BATCH_POINTS, Point, PreparedPoint, ecmult_batch_var, ecmult_gen_add_var,
+    ecmult_prepared_var, ecmult_var, points_to_affine_batch_var,
 };
 pub use scalar::Scalar;
 

@@ -122,6 +122,9 @@ impl Affine {
 pub struct Point(Gej);
 
 impl Point {
+    /// The point at infinity.
+    pub const INFINITY: Self = Self(Gej::INFINITY);
+
     /// Wraps a Jacobian point (tests).
     #[cfg(test)]
     #[must_use]
@@ -206,6 +209,52 @@ pub const MAX_BATCH_POINTS: usize = crate::ecmult::MAX_BATCH_POINTS;
 pub fn ecmult_var(a: &Affine, na: &Scalar, ng: &Scalar) -> Option<Point> {
     a.check();
     crate::ecmult::ecmult_var(&a.0, na, ng).map(Point)
+}
+
+/// `ng*G + a` using only the static window-12 generator tables followed by a
+/// single affine addition of `a`.
+#[inline]
+#[must_use]
+pub fn ecmult_gen_add_var(a: &Affine, ng: &Scalar) -> Option<Point> {
+    a.check();
+    crate::ecmult::ecmult_gen_add_var(&a.0, ng).map(Point)
+}
+
+/// Convert a batch of Jacobian [`Point`]s into normalized [`Affine`] points
+/// (or `None` at infinity) using Montgomery's trick (one field inversion per
+/// chunk of up to [`MAX_BATCH_POINTS`] points).
+///
+/// Returns `Err(Fallback)` if `points.len() != out.len()` or if the field
+/// inversion declines past `modinv64`'s iteration cap.
+#[inline]
+pub fn points_to_affine_batch_var(
+    points: &[Point],
+    out: &mut [Option<Affine>],
+) -> Result<(), Fallback> {
+    if points.len() != out.len() {
+        return Err(Fallback);
+    }
+    let mut gej_buf = [Gej::INFINITY; MAX_BATCH_POINTS];
+    let mut ge_buf = [Ge::INFINITY; MAX_BATCH_POINTS];
+    for (p_chunk, out_chunk) in points
+        .chunks(MAX_BATCH_POINTS)
+        .zip(out.chunks_mut(MAX_BATCH_POINTS))
+    {
+        let n = p_chunk.len();
+        for (dst, src) in gej_buf[..n].iter_mut().zip(p_chunk.iter()) {
+            *dst = src.0;
+        }
+        Ge::set_all_gej_var(&mut ge_buf[..n], &gej_buf[..n]).ok_or(Fallback)?;
+        for (dst, g) in out_chunk.iter_mut().zip(ge_buf[..n].iter_mut()) {
+            if g.infinity {
+                *dst = None;
+            } else {
+                g.normalize_var();
+                *dst = Some(Affine::from_ge_unchecked(*g));
+            }
+        }
+    }
+    Ok(())
 }
 
 /// `ng*G + na*A` reusing a precomputed [`PreparedPoint`] for `A` (produced by

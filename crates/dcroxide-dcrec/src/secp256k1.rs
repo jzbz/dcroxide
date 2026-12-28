@@ -776,6 +776,80 @@ pub fn add_public_tweak(tweak: &[u8; 32], parent: &PublicKey) -> Result<PublicPo
         .expect("the tweak sum passes the curve check: k256 refused, after a decline"))
 }
 
+/// Batch variant of [`add_public_tweak`]: computes `tweak_i * G + parent` for
+/// every tweak in `tweaks` into `out`, amortizing the field inversion across a
+/// Montgomery batch inversion per chunk of up to 32 valid tweaks.
+///
+/// Each element of `out` receives the exact same `Result<PublicPoint,
+/// ScalarError>` as calling [`add_public_tweak`] individually.
+///
+/// # Security
+///
+/// Variable time for public tweaks only, under the same contract as
+/// [`add_public_tweak`].
+///
+/// # Panics
+///
+/// Panics if `tweaks.len() != out.len()`, or under the same double-fault
+/// condition as [`add_public_tweak`].
+pub fn add_public_tweaks_batch(
+    tweaks: &[[u8; 32]],
+    parent: &PublicKey,
+    out: &mut [Result<PublicPoint, ScalarError>],
+) {
+    assert_eq!(tweaks.len(), out.len());
+    let mut valid_tweaks = [[0u8; 32]; backend::MAX_TWEAK_BATCH];
+    let mut valid_indices = [0usize; backend::MAX_TWEAK_BATCH];
+    let mut batch_res = [None; backend::MAX_TWEAK_BATCH];
+    let mut count = 0usize;
+
+    let flush = |count: &mut usize,
+                 valid_tweaks: &[[u8; 32]],
+                 valid_indices: &[usize],
+                 batch_res: &mut [Option<PublicPoint>],
+                 out: &mut [Result<PublicPoint, ScalarError>]| {
+        let n = *count;
+        if n == 0 {
+            return;
+        }
+        backend::add_tweaks_batch(&valid_tweaks[..n], parent, &mut batch_res[..n]);
+        for j in 0..n {
+            out[valid_indices[j]] = Ok(batch_res[j]
+                .expect("the tweak sum passes the curve check: k256 refused, after a decline"));
+        }
+        *count = 0;
+    };
+
+    for (i, tweak) in tweaks.iter().enumerate() {
+        match check_scalar(tweak) {
+            Ok(()) => {
+                valid_tweaks[count] = *tweak;
+                valid_indices[count] = i;
+                count = count.saturating_add(1);
+                if count == valid_tweaks.len() {
+                    flush(
+                        &mut count,
+                        &valid_tweaks,
+                        &valid_indices,
+                        &mut batch_res,
+                        out,
+                    );
+                }
+            }
+            Err(err) => {
+                out[i] = Err(err);
+            }
+        }
+    }
+    flush(
+        &mut count,
+        &valid_tweaks,
+        &valid_indices,
+        &mut batch_res,
+        out,
+    );
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;

@@ -1226,13 +1226,80 @@ fn vartime_add_tweak(tweak: &[u8; 32], q: &PublicKey) -> Option<PublicPoint> {
     let t = vartime::Scalar::from_be_bytes(tweak)?;
     #[cfg(test)]
     let t = if skewed_sum() { t + vt_one() } else { t };
-    let mut one = [0u8; 32];
-    one[31] = 1;
-    let one = vartime::Scalar::reduce_be_bytes(&one);
-    match vt_to_affine(&vartime::ecmult_var(&q.point.0, &one, &t)?) {
+    match vt_to_affine(&vartime::ecmult_gen_add_var(&q.point.0, &t)?) {
         Ok(None) => Some(PublicPoint::Infinity),
         Ok(Some(a)) => Some(PublicPoint::Key(PublicKey { point: KeyPoint(a) })),
         Err(vartime::Fallback) => None,
+    }
+}
+
+/// Maximum number of tweaks normalized in a single Montgomery batch inversion.
+pub(crate) const MAX_TWEAK_BATCH: usize = vartime::MAX_BATCH_POINTS;
+
+/// Batch `t_i*G + Q` for multiple valid public tweaks sharing the same parent
+/// public key `q`, amortizing affine conversion across one Montgomery batch
+/// field inversion per chunk of up to `MAX_BATCH_POINTS` tweaks.
+#[allow(
+    clippy::arithmetic_side_effects,
+    reason = "the vartime crate's Scalar operators are arithmetic mod N"
+)]
+pub(crate) fn add_tweaks_batch(
+    tweaks: &[[u8; 32]],
+    q: &PublicKey,
+    out: &mut [Option<PublicPoint>],
+) {
+    debug_assert_eq!(tweaks.len(), out.len());
+    if forced_fallback() || forced_decline() {
+        for (dst, tweak) in out.iter_mut().zip(tweaks.iter()) {
+            *dst = k256_add_tweak(tweak, q);
+        }
+        return;
+    }
+
+    let mut jac_buf = [vartime::Point::INFINITY; vartime::MAX_BATCH_POINTS];
+    let mut aff_buf = [None; vartime::MAX_BATCH_POINTS];
+    for (t_chunk, out_chunk) in tweaks
+        .chunks(vartime::MAX_BATCH_POINTS)
+        .zip(out.chunks_mut(vartime::MAX_BATCH_POINTS))
+    {
+        let n = t_chunk.len();
+        let mut all_ok = true;
+        for (i, tweak) in t_chunk.iter().enumerate() {
+            let Some(t) = vartime::Scalar::from_be_bytes(tweak) else {
+                all_ok = false;
+                break;
+            };
+            #[cfg(test)]
+            let t = if skewed_sum() { t + vt_one() } else { t };
+            let Some(pt) = vartime::ecmult_gen_add_var(&q.point.0, &t) else {
+                all_ok = false;
+                break;
+            };
+            jac_buf[i] = pt;
+        }
+        let batch_ok = all_ok
+            && !forced_cap()
+            && vartime::points_to_affine_batch_var(&jac_buf[..n], &mut aff_buf[..n]).is_ok();
+        if !batch_ok {
+            for (dst, tweak) in out_chunk.iter_mut().zip(t_chunk.iter()) {
+                *dst = k256_add_tweak(tweak, q);
+            }
+            continue;
+        }
+        for (i, (dst, tweak)) in out_chunk.iter_mut().zip(t_chunk.iter()).enumerate() {
+            let v = match aff_buf[i] {
+                None => PublicPoint::Infinity,
+                Some(a) => PublicPoint::Key(PublicKey { point: KeyPoint(a) }),
+            };
+            #[cfg(debug_assertions)]
+            assert_eq!(
+                Some(v),
+                k256_add_tweak(tweak, q),
+                "the batch tweak sum differs from k256's"
+            );
+            let _ = tweak;
+            *dst = Some(v);
+        }
     }
 }
 
@@ -1367,6 +1434,19 @@ fn wrong_oddness() -> bool {
 #[cfg(not(test))]
 #[inline(always)]
 fn forced_fallback() -> bool {
+    false
+}
+
+/// Whether a test has forced the affine conversion cap on this thread.
+#[cfg(test)]
+fn forced_cap() -> bool {
+    FORCE_CAP.with(core::cell::Cell::get)
+}
+
+/// Production never forces the affine conversion cap.
+#[cfg(not(test))]
+#[inline(always)]
+fn forced_cap() -> bool {
     false
 }
 
@@ -3056,5 +3136,48 @@ mod tests {
                 assert_eq!(tweak_shape(add_tweak(&tb, q)), *want);
             }
         });
+    }
+
+    #[test]
+    fn batch_tweak_matches_single_including_infinity_and_invalid() {
+        let cases = tweak_cases();
+        // Take a shared parent key and build >32 tweaks mixing valid, infinity,
+        // zero, and >= N scalars.
+        let parent = cases[0].1;
+        let mut tweaks: Vec<[u8; 32]> = cases
+            .iter()
+            .filter(|(_, q)| q == &parent)
+            .map(|(t, _)| t.to_repr().into())
+            .collect();
+        // Add extra valid tweaks across > 1 batch chunk (> 32 items).
+        for i in 1u8..=40 {
+            let mut tb = [0u8; 32];
+            tb[31] = i;
+            tb[0] = i.wrapping_mul(7);
+            tweaks.push(tb);
+        }
+        tweaks.push([0u8; 32]);
+        tweaks.push(GROUP_ORDER_BYTES);
+
+        let want: Vec<_> = tweaks
+            .iter()
+            .map(|tb| crate::secp256k1::add_public_tweak(tb, &parent))
+            .collect();
+        let mut got = vec![Err(crate::secp256k1::ScalarError::Zero); tweaks.len()];
+        crate::secp256k1::add_public_tweaks_batch(&tweaks, &parent, &mut got);
+        assert_eq!(got, want);
+
+        // Also exercise forced fallback and forced cap on the batch path.
+        let mut got_fb = vec![Err(crate::secp256k1::ScalarError::Zero); tweaks.len()];
+        force_fallback(|| {
+            crate::secp256k1::add_public_tweaks_batch(&tweaks, &parent, &mut got_fb);
+        });
+        assert_eq!(got_fb, want);
+
+        let mut got_cap = vec![Err(crate::secp256k1::ScalarError::Zero); tweaks.len()];
+        force_cap(|| {
+            crate::secp256k1::add_public_tweaks_batch(&tweaks, &parent, &mut got_cap);
+        });
+        assert_eq!(got_cap, want);
     }
 }

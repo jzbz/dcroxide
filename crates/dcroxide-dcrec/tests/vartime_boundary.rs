@@ -45,7 +45,7 @@ const MAY_DEPEND: [&str; 3] = [
 
 /// The functions of dcrec's `src/` that may name the seam module, `backend`
 /// (file under `src/`, function name).  Each must exist and name it.
-const MAY_USE_SEAM: [(&str, &str); 15] = [
+const MAY_USE_SEAM: [(&str, &str); 16] = [
     ("secp256k1/ecdsa.rs", "verify_detailed"),
     ("secp256k1/ecdsa.rs", "verify_prepared"),
     ("secp256k1/ecdsa.rs", "verify_batch"),
@@ -61,6 +61,7 @@ const MAY_USE_SEAM: [(&str, &str); 15] = [
     ("secp256k1.rs", "is_valid_compressed"),
     ("secp256k1.rs", "from_k256_point"),
     ("secp256k1.rs", "add_public_tweak"),
+    ("secp256k1.rs", "add_public_tweaks_batch"),
 ];
 
 /// The structs of dcrec's `src/` whose fields may name the seam's types
