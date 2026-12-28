@@ -888,11 +888,38 @@ pub struct MessageHeader {
 /// The checks run in dcrd's order — global payload limit, network
 /// magic, command form, known command, per-type payload limit — so the
 /// error a peer sees does not depend on how the caller framed the read.
-pub fn read_message_header(
+/// Stack-allocated parsed wire message header, avoiding a heap `String`
+/// allocation for the command name on hot P2P receive paths.
+#[derive(Copy, Clone, Debug, PartialEq, Eq)]
+pub struct ParsedHeader {
+    command: [u8; COMMAND_SIZE],
+    command_len: u8,
+    /// Payload length in bytes.
+    pub payload_len: u32,
+    /// First four bytes of the BLAKE-256 payload checksum.
+    pub checksum: [u8; 4],
+}
+
+impl ParsedHeader {
+    /// The validated ASCII command name as a borrowed string slice.
+    #[inline]
+    pub fn command_str(&self) -> &str {
+        // Strict ASCII validated on construction is valid UTF-8.
+        core::str::from_utf8(&self.command[..usize::from(self.command_len)])
+            .expect("strict ASCII is UTF-8")
+    }
+}
+
+/// Read and validate the 24-byte message header into a stack [`ParsedHeader`]
+/// without allocating a `String` for the command name.
+///
+/// The checks run in dcrd's exact order: global payload limit, network magic,
+/// command form, known command, per-type payload limit.
+pub fn read_message_header_parsed(
     buf: &[u8],
     pver: u32,
     net: CurrencyNet,
-) -> Result<MessageHeader, WireError> {
+) -> Result<ParsedHeader, WireError> {
     let mut r = Cursor::new(buf);
     let magic = r.read_u32()?;
     let command_field: [u8; COMMAND_SIZE] = r.take_array()?;
@@ -922,9 +949,9 @@ pub fn read_message_header(
     if !is_strict_ascii(trimmed) {
         return Err(WireError::MalformedCmd);
     }
-    let command = String::from_utf8(trimmed.to_vec()).expect("strict ASCII is UTF-8");
+    let command_str = core::str::from_utf8(trimmed).expect("strict ASCII is UTF-8");
 
-    let Some(mpl) = max_payload_for_command(&command, pver) else {
+    let Some(mpl) = max_payload_for_command(command_str, pver) else {
         return Err(WireError::UnknownCmd);
     };
     if u64::from(payload_len) > u64::from(mpl) {
@@ -934,10 +961,53 @@ pub fn read_message_header(
         });
     }
 
-    Ok(MessageHeader {
-        command,
+    Ok(ParsedHeader {
+        command: command_field,
+        command_len: trimmed_len as u8,
         payload_len,
         checksum,
+    })
+}
+
+/// Verify the payload checksum and decode the message payload for a header
+/// already validated by [`read_message_header_parsed`], without re-parsing
+/// the 24-byte header.
+pub fn read_message_payload(
+    header: &ParsedHeader,
+    payload: &[u8],
+    pver: u32,
+) -> Result<Message, WireError> {
+    let payload_len = header.payload_len as usize;
+    if payload.len() < payload_len {
+        return Err(WireError::UnexpectedEof);
+    }
+    let payload = &payload[..payload_len];
+    let payload_hash = dcroxide_chainhash::hash_b(payload);
+    if payload_hash[..4] != header.checksum {
+        return Err(WireError::PayloadChecksum);
+    }
+
+    let mut pr = Cursor::new(payload);
+    let msg =
+        decode_payload(header.command_str(), &mut pr, pver).ok_or(WireError::UnknownCmd)??;
+    if pr.remaining() > 0 {
+        return Err(WireError::TrailingBytes);
+    }
+    Ok(msg)
+}
+
+/// Read and validate the 24-byte message header into an owned
+/// [`MessageHeader`] (dcrd `readMessageHeader`).
+pub fn read_message_header(
+    buf: &[u8],
+    pver: u32,
+    net: CurrencyNet,
+) -> Result<MessageHeader, WireError> {
+    let parsed = read_message_header_parsed(buf, pver, net)?;
+    Ok(MessageHeader {
+        command: String::from(parsed.command_str()),
+        payload_len: parsed.payload_len,
+        checksum: parsed.checksum,
     })
 }
 
@@ -951,30 +1021,11 @@ pub fn read_message(
     pver: u32,
     net: CurrencyNet,
 ) -> Result<(Message, usize), WireError> {
-    let MessageHeader {
-        command,
-        payload_len,
-        checksum,
-    } = read_message_header(buf, pver, net)?;
-
+    let parsed = read_message_header_parsed(buf, pver, net)?;
     let mut r = Cursor::new(buf);
     r.take(MESSAGE_HEADER_SIZE)?;
-    let payload = r.take(payload_len as usize)?;
-    let payload_hash = dcroxide_chainhash::hash_b(payload);
-    if payload_hash[..4] != checksum {
-        return Err(WireError::PayloadChecksum);
-    }
-
-    // `read_message_header` accepted the command from the payload-limit
-    // table, and the decode table is a separate match.  Were the two
-    // ever to disagree, the frame fails as dcrd's unknown command would
-    // rather than panicking on a peer's bytes.
-    let mut pr = Cursor::new(payload);
-    let msg = decode_payload(&command, &mut pr, pver).ok_or(WireError::UnknownCmd)??;
-    if pr.remaining() > 0 {
-        return Err(WireError::TrailingBytes);
-    }
-
+    let payload = r.take(parsed.payload_len as usize)?;
+    let msg = read_message_payload(&parsed, payload, pver)?;
     Ok((msg, r.position()))
 }
 

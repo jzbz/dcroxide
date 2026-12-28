@@ -52,7 +52,10 @@ mod point;
 mod scalar;
 mod wnaf;
 
-pub use point::{Affine, Fallback, MAX_BATCH_POINTS, Point, ecmult_batch_var, ecmult_var};
+pub use point::{
+    Affine, Fallback, MAX_BATCH_POINTS, Point, PreparedPoint, ecmult_batch_var,
+    ecmult_prepared_var, ecmult_var,
+};
 pub use scalar::Scalar;
 
 #[cfg(feature = "internals")]

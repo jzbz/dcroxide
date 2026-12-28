@@ -164,10 +164,30 @@ const P2PKH_SCHNORR_LEN: usize = 26;
 /// The length of a pay-to-script-hash script.
 const P2SH_LEN: usize = 23;
 
-/// Number of candidates claimed per worker step in [`BlockJob`] to feed
-/// 16-wide batched ECDSA/Schnorr signature verification and 8-lane SIMD
-/// `hash160_33_x8`.
-const PREVERIFY_BATCH_CLAIM: usize = 16;
+/// Number of non-Schnorr candidates claimed per worker step in [`BlockJob`] to
+/// feed 32-wide batched ECDSA Montgomery inversion (`Scalar::batch_inv_var`)
+/// and 8-lane SIMD `hash160_33_x8`.
+const PREVERIFY_BATCH_CLAIM: usize = 32;
+
+/// Number of Schnorr candidates claimed per worker step (matches
+/// `dcroxide_secp256k1_vartime::MAX_BATCH_POINTS / 2 = 16`).
+#[cfg(any(test, feature = "std"))]
+const SCHNORR_BATCH_CLAIM: usize = 16;
+
+/// When a primary block yields fewer than this many Schnorr tasks, a worker
+/// opportunistically gathers additional Schnorr tasks from queued frontier
+/// blocks so StakeShuffle-era blocks still hit multi-scalar batch verification.
+#[cfg(any(test, feature = "std"))]
+const MIN_CROSS_SCHNORR_TRIGGER: usize = 4;
+
+/// Maximum blocks combined into a single cross-block Schnorr batch (primary +
+/// up to 3 frontier donors).
+#[cfg(any(test, feature = "std"))]
+const MAX_CROSS_BLOCKS: usize = 4;
+
+/// Maximum queued frontier entries scanned per cross-block Schnorr gather.
+#[cfg(any(test, feature = "std"))]
+const MAX_CROSS_FRONTIER_SCAN: usize = 16;
 
 /// Hard upper bound on a `signature_script` considered for bounded P2SH
 /// multisig pre-verification (3 DER `SigHashAll` signatures + 3-key redeem
@@ -416,11 +436,17 @@ fn p2sh_multisig_redeem(sig_script: &[u8]) -> Option<&[u8]> {
     Some(redeem)
 }
 
-/// Whether `sig_script` matches either the P2PKH or bounded P2SH multisig
-/// pre-verification template.
+/// Classify `sig_script` into a supported speculative pre-verification template.
 #[inline]
-fn has_guessable_template(sig_script: &[u8]) -> bool {
-    sig_and_key(sig_script).is_some() || p2sh_multisig_redeem(sig_script).is_some()
+fn classify_candidate(sig_script: &[u8]) -> Option<GuessKind> {
+    if let Some((sig, key)) = sig_and_key(sig_script) {
+        return Some(if is_likely_schnorr_p2pkh(sig, key) {
+            GuessKind::SchnorrP2pkh
+        } else {
+            GuessKind::EcdsaP2pkh
+        });
+    }
+    p2sh_multisig_redeem(sig_script).map(|_| GuessKind::P2sh)
 }
 
 /// Build the [`Guess`] for `sig_script` under `tag`, if it matches any
@@ -440,6 +466,11 @@ fn guess_for_sig_script(tag: Option<u8>, sig_script: &[u8]) -> Option<Guess> {
 /// The stake opcode the script guessed for an input of `spender`
 /// spending `prev` goes behind: `Some(None)` for none, and `None` when
 /// no script is guessed (see the module documentation).
+///
+/// For stake-tree outputs at index `>= 2`: odd indices in an `SStx` are
+/// unspendable `OP_RETURN` commitments, so odd indices `>= 3` can only be vote
+/// payouts (`OP_SSGEN`), while an `SStx` ticket purchase spending an even index
+/// `>= 2` most frequently spends `OP_SSTXCHANGE` change from an earlier ticket.
 fn guessed_tag(spender: &MsgTx, prev: &OutPoint, stake_tree: bool) -> Option<Option<u8>> {
     match prev.tree {
         TX_TREE_REGULAR => Some(None),
@@ -449,6 +480,7 @@ fn guessed_tag(spender: &MsgTx, prev: &OutPoint, stake_tree: bool) -> Option<Opt
             Some(Some(match prev.index {
                 0 if stake_tree && !buys_ticket => OP_SSTX,
                 0 | 1 => OP_SSRTX,
+                idx if idx.is_multiple_of(2) && stake_tree && buys_ticket => OP_SSTXCHANGE,
                 _ => OP_SSGEN,
             }))
         }
@@ -456,15 +488,15 @@ fn guessed_tag(spender: &MsgTx, prev: &OutPoint, stake_tree: bool) -> Option<Opt
     }
 }
 
-/// Optional fallback stake tag tried only when the primary guessed tag fails
-/// verification: stake-tree outputs at index `>= 2` are either vote payouts
-/// (`OP_SSGEN`) or ticket purchase change (`OP_SSTXCHANGE`).
+/// Optional fallback stake tag tried lazily only when the primary guessed tag
+/// fails verification: even stake-tree outputs `>= 2` may be either `OP_SSGEN`
+/// or `OP_SSTXCHANGE`, whereas odd indices `>= 3` never carry `OP_SSTXCHANGE`.
 #[inline]
-fn fallback_tag(primary: Option<u8>) -> Option<u8> {
-    if primary == Some(OP_SSGEN) {
-        Some(OP_SSTXCHANGE)
-    } else {
-        None
+fn fallback_tag(primary: Option<u8>, prev_index: u32) -> Option<u8> {
+    match primary {
+        Some(OP_SSTXCHANGE) => Some(OP_SSGEN),
+        Some(OP_SSGEN) if prev_index >= 2 && prev_index.is_multiple_of(2) => Some(OP_SSTXCHANGE),
+        _ => None,
     }
 }
 
@@ -489,7 +521,7 @@ fn check_p2sh_engine(
 }
 
 /// Run input `tx_in_idx` of `tx` against the script guessed for it,
-/// under `tag` (with optional `OP_SSTXCHANGE` fallback for `OP_SSGEN`),
+/// under `tag` (with optional even-index `OP_SSGEN`/`OP_SSTXCHANGE` fallback),
 /// with the cache and the transaction's hash attached.
 /// `None` when the input has no guess; `Some(Some(guess))` when the
 /// guessed script verified; `Some(None)` when the guess failed.
@@ -498,6 +530,7 @@ fn check_input_guess(
     tx_in_idx: usize,
     tx_hash: &Hash,
     tag: Option<u8>,
+    alt_tag: Option<u8>,
     sig_cache: &SigCache,
 ) -> Option<Option<Guess>> {
     let tx_in = tx.tx_in.get(tx_in_idx)?;
@@ -505,7 +538,7 @@ fn check_input_guess(
     if check_p2sh_engine(tx, tx_in_idx, tx_hash, &guess, FLAGS, sig_cache, true) {
         return Some(Some(guess));
     }
-    if let Some(alt) = fallback_tag(tag) {
+    if let Some(alt) = alt_tag {
         guess.set_tag(alt);
         if check_p2sh_engine(tx, tx_in_idx, tx_hash, &guess, FLAGS, sig_cache, true) {
             return Some(Some(guess));
@@ -523,9 +556,10 @@ fn check_input(
     tx_in_idx: usize,
     tx_hash: &Hash,
     tag: Option<u8>,
+    alt_tag: Option<u8>,
     sig_cache: &SigCache,
 ) -> Option<bool> {
-    check_input_guess(tx, tx_in_idx, tx_hash, tag, sig_cache).map(|res| res.is_some())
+    check_input_guess(tx, tx_in_idx, tx_hash, tag, alt_tag, sig_cache).map(|res| res.is_some())
 }
 
 /// Pre-verify input `tx_in_idx` of `tx`, a transaction of the stake tree
@@ -546,16 +580,19 @@ pub fn preverify_input(
         return None;
     }
     let tag = guessed_tag(tx, prev, stake_tree)?;
-    check_input(tx, tx_in_idx, tx_hash, tag, sig_cache)
+    let alt_tag = fallback_tag(tag, prev.index);
+    check_input(tx, tx_in_idx, tx_hash, tag, alt_tag, sig_cache)
 }
 
 /// An input a script is guessed for.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 struct Candidate {
     stake: bool,
+    kind: GuessKind,
+    tag: Option<u8>,
+    alt_tag: Option<u8>,
     tx_idx: u32,
     tx_in_idx: u32,
-    tag: Option<u8>,
 }
 
 /// Maximum candidate inputs pre-verified per block (bounded by the
@@ -578,21 +615,27 @@ fn candidates(block: &MsgBlock) -> Vec<Candidate> {
             }
             for (tx_in_idx, tx_in) in tx.tx_in.iter().enumerate() {
                 let prev = &tx_in.previous_out_point;
-                if prev.index == u32::MAX || !has_guessable_template(&tx_in.signature_script) {
+                if prev.index == u32::MAX {
                     continue;
                 }
+                let Some(kind) = classify_candidate(&tx_in.signature_script) else {
+                    continue;
+                };
                 let Some(tag) = guessed_tag(tx, prev, stake) else {
                     continue;
                 };
+                let alt_tag = fallback_tag(tag, prev.index);
                 let (Ok(tx_idx), Ok(tx_in_idx)) = (u32::try_from(tx_idx), u32::try_from(tx_in_idx))
                 else {
                     continue;
                 };
                 found.push(Candidate {
                     stake,
+                    kind,
+                    tag,
+                    alt_tag,
                     tx_idx,
                     tx_in_idx,
-                    tag,
                 });
                 if found.len() >= MAX_PREVERIFY_CANDIDATES {
                     break 'trees;
@@ -603,23 +646,59 @@ fn candidates(block: &MsgBlock) -> Vec<Candidate> {
     found
 }
 
-/// Check up to [`PREVERIFY_BATCH_CLAIM`] candidates at once using 8-lane SIMD
-/// `hash160_33_x8` for 33-byte pubkeys and 16-wide batched ECDSA/Schnorr
-/// verification (`verify_canonical_p2pkh_batch`), with `OP_SSTXCHANGE` fallback
-/// for stake outputs guessed as `OP_SSGEN`, and `Engine` for bounded P2SH
-/// multisig candidates.
+/// Partition candidate indices by template kind: `[0..schnorr_end)` Schnorr,
+/// `[schnorr_end..ecdsa_end)` ECDSA, `[ecdsa_end..)` P2SH, while keeping
+/// `candidates` itself in ascending `(stake, tx_idx, tx_in_idx)` order for
+/// `PreverifiedCursor`.
+#[cfg(any(test, feature = "std"))]
+fn build_kind_partition(candidates: &[Candidate]) -> (Vec<u32>, usize) {
+    let mut schnorr_n = 0usize;
+    let mut ecdsa_n = 0usize;
+    for c in candidates {
+        match c.kind {
+            GuessKind::SchnorrP2pkh => schnorr_n = schnorr_n.wrapping_add(1),
+            GuessKind::EcdsaP2pkh => ecdsa_n = ecdsa_n.wrapping_add(1),
+            GuessKind::P2sh => {}
+        }
+    }
+    let mut order = alloc::vec![0u32; candidates.len()];
+    let mut s_cur = 0usize;
+    let mut e_cur = schnorr_n;
+    let mut p_cur = schnorr_n.wrapping_add(ecdsa_n);
+    for (idx, c) in candidates.iter().enumerate() {
+        let idx_u32 = idx as u32;
+        match c.kind {
+            GuessKind::SchnorrP2pkh => {
+                order[s_cur] = idx_u32;
+                s_cur = s_cur.wrapping_add(1);
+            }
+            GuessKind::EcdsaP2pkh => {
+                order[e_cur] = idx_u32;
+                e_cur = e_cur.wrapping_add(1);
+            }
+            GuessKind::P2sh => {
+                order[p_cur] = idx_u32;
+                p_cur = p_cur.wrapping_add(1);
+            }
+        }
+    }
+    (order, schnorr_n)
+}
+
+/// Check up to [`PREVERIFY_BATCH_CLAIM`] `(block, tx_hashes, candidate)` items
+/// at once using 8-lane SIMD `hash160_33_x8` for 33-byte pubkeys and 32-wide
+/// batched ECDSA / 16-wide batched Schnorr verification
+/// (`verify_canonical_p2pkh_batch`) with zero heap allocations.
 #[allow(clippy::too_many_arguments)]
-fn check_candidate_chunk(
-    block: &MsgBlock,
-    tx_hashes: &BlockTxHashes,
-    chunk: &[Candidate],
+fn check_candidate_refs(
+    items: &[(&MsgBlock, &BlockTxHashes, Candidate)],
     script_flags: ScriptFlags,
     sig_cache: &SigCache,
     write_sig_cache: bool,
     out: &mut [Option<Guess>; PREVERIFY_BATCH_CLAIM],
 ) {
-    debug_assert!(chunk.len() <= PREVERIFY_BATCH_CLAIM);
-    for slot in &mut out[..chunk.len()] {
+    debug_assert!(items.len() <= PREVERIFY_BATCH_CLAIM);
+    for slot in &mut out[..items.len()] {
         *slot = None;
     }
 
@@ -644,7 +723,7 @@ fn check_candidate_chunk(
     let mut pk33_len = 0usize;
     let mut hashes20 = [[0u8; 20]; PREVERIFY_BATCH_CLAIM];
 
-    for (chunk_idx, candidate) in chunk.iter().enumerate() {
+    for (chunk_idx, &(block, tx_hashes, candidate)) in items.iter().enumerate() {
         let (txs, hashes) = if candidate.stake {
             (&block.stransactions, tx_hashes.stake())
         } else {
@@ -683,7 +762,7 @@ fn check_candidate_chunk(
                 pk_bytes: key,
                 kind,
                 tag: candidate.tag,
-                alt_tag: fallback_tag(candidate.tag),
+                alt_tag: candidate.alt_tag,
             });
         } else if let Some(redeem) = p2sh_multisig_redeem(sig_script) {
             let mut guess = Guess::new_p2sh(candidate.tag, redeem);
@@ -697,7 +776,7 @@ fn check_candidate_chunk(
                 write_sig_cache,
             ) {
                 out[chunk_idx] = Some(guess);
-            } else if let Some(alt) = fallback_tag(candidate.tag) {
+            } else if let Some(alt) = candidate.alt_tag {
                 guess.set_tag(alt);
                 if check_p2sh_engine(
                     tx,
@@ -754,11 +833,22 @@ fn check_candidate_chunk(
 
     let mut valid = [false; PREVERIFY_BATCH_CLAIM];
     {
-        let mut batch_items: Vec<CanonicalP2pkhItem<'_>> = Vec::with_capacity(p2pkh_len);
-        for i in 0..p2pkh_len {
+        let s0 = p2pkh_slots[0].as_ref().expect("populated first slot");
+        let g0 = guesses[0].as_ref().expect("populated first guess");
+        let first_item = CanonicalP2pkhItem {
+            tx: s0.tx,
+            tx_idx: s0.tx_in_idx,
+            tx_hash: s0.tx_hash,
+            pk_script: g0.script(),
+            sig_bytes: s0.sig_bytes,
+            pk_bytes: s0.pk_bytes,
+            kind: s0.kind,
+        };
+        let mut batch_items = [first_item; PREVERIFY_BATCH_CLAIM];
+        for i in 1..p2pkh_len {
             let slot = p2pkh_slots[i].as_ref().expect("populated p2pkh slot");
             let guess = guesses[i].as_ref().expect("populated guess");
-            batch_items.push(CanonicalP2pkhItem {
+            batch_items[i] = CanonicalP2pkhItem {
                 tx: slot.tx,
                 tx_idx: slot.tx_in_idx,
                 tx_hash: slot.tx_hash,
@@ -766,17 +856,17 @@ fn check_candidate_chunk(
                 sig_bytes: slot.sig_bytes,
                 pk_bytes: slot.pk_bytes,
                 kind: slot.kind,
-            });
+            };
         }
         verify_canonical_p2pkh_batch(
-            &batch_items,
+            &batch_items[..p2pkh_len],
             Some(sig_cache),
             write_sig_cache,
             &mut valid[..p2pkh_len],
         );
     }
 
-    // Record primary winners and collect any `OP_SSGEN -> OP_SSTXCHANGE` retries.
+    // Record primary winners and collect any even-index `OP_SSGEN <-> OP_SSTXCHANGE` retries.
     let mut retry_slots = [0usize; PREVERIFY_BATCH_CLAIM];
     let mut retry_len = 0usize;
     for i in 0..p2pkh_len {
@@ -793,11 +883,23 @@ fn check_candidate_chunk(
     if retry_len > 0 {
         let mut retry_valid = [false; PREVERIFY_BATCH_CLAIM];
         {
-            let mut retry_items: Vec<CanonicalP2pkhItem<'_>> = Vec::with_capacity(retry_len);
-            for &idx in &retry_slots[..retry_len] {
+            let i0 = retry_slots[0];
+            let s0 = p2pkh_slots[i0].as_ref().expect("populated retry slot");
+            let g0 = guesses[i0].as_ref().expect("populated retry guess");
+            let first_item = CanonicalP2pkhItem {
+                tx: s0.tx,
+                tx_idx: s0.tx_in_idx,
+                tx_hash: s0.tx_hash,
+                pk_script: g0.script(),
+                sig_bytes: s0.sig_bytes,
+                pk_bytes: s0.pk_bytes,
+                kind: s0.kind,
+            };
+            let mut retry_items = [first_item; PREVERIFY_BATCH_CLAIM];
+            for (r, &idx) in retry_slots[1..retry_len].iter().enumerate() {
                 let slot = p2pkh_slots[idx].as_ref().expect("populated p2pkh slot");
                 let guess = guesses[idx].as_ref().expect("populated guess");
-                retry_items.push(CanonicalP2pkhItem {
+                retry_items[r.wrapping_add(1)] = CanonicalP2pkhItem {
                     tx: slot.tx,
                     tx_idx: slot.tx_in_idx,
                     tx_hash: slot.tx_hash,
@@ -805,10 +907,10 @@ fn check_candidate_chunk(
                     sig_bytes: slot.sig_bytes,
                     pk_bytes: slot.pk_bytes,
                     kind: slot.kind,
-                });
+                };
             }
             verify_canonical_p2pkh_batch(
-                &retry_items,
+                &retry_items[..retry_len],
                 Some(sig_cache),
                 write_sig_cache,
                 &mut retry_valid[..retry_len],
@@ -821,6 +923,33 @@ fn check_candidate_chunk(
             }
         }
     }
+}
+
+/// Check up to [`PREVERIFY_BATCH_CLAIM`] candidates from a single block.
+#[allow(clippy::too_many_arguments)]
+fn check_candidate_chunk(
+    block: &MsgBlock,
+    tx_hashes: &BlockTxHashes,
+    chunk: &[Candidate],
+    script_flags: ScriptFlags,
+    sig_cache: &SigCache,
+    write_sig_cache: bool,
+    out: &mut [Option<Guess>; PREVERIFY_BATCH_CLAIM],
+) {
+    if chunk.is_empty() {
+        return;
+    }
+    let mut refs = [(block, tx_hashes, chunk[0]); PREVERIFY_BATCH_CLAIM];
+    for (i, &cand) in chunk.iter().enumerate().skip(1) {
+        refs[i] = (block, tx_hashes, cand);
+    }
+    check_candidate_refs(
+        &refs[..chunk.len()],
+        script_flags,
+        sig_cache,
+        write_sig_cache,
+        out,
+    );
 }
 
 /// What pre-verifying some inputs on the calling thread came to.
@@ -1041,6 +1170,13 @@ pub(crate) struct PreverifiedBlock {
     stake_split: usize,
     candidates: Vec<Candidate>,
     slots: Vec<VerifiedSlot>,
+    /// Number of pre-verify workers currently executing batches targeting this
+    /// block (including cross-block Schnorr donors).  Connect waits briefly
+    /// only when non-zero so in-flight 32-wide/cross-block batches publish
+    /// their verified slots before `ScriptPool` runs.
+    active_workers: AtomicU32,
+    idle_lock: std::sync::Mutex<()>,
+    idle_cond: std::sync::Condvar,
 }
 
 #[cfg(any(test, feature = "std"))]
@@ -1073,6 +1209,39 @@ impl PreverifiedBlock {
             stake_split,
             candidates,
             slots,
+            active_workers: AtomicU32::new(0),
+            idle_lock: std::sync::Mutex::new(()),
+            idle_cond: std::sync::Condvar::new(),
+        }
+    }
+
+    #[inline]
+    fn enter_worker(&self) {
+        self.active_workers.fetch_add(1, Ordering::SeqCst);
+    }
+
+    #[inline]
+    fn leave_worker(&self) {
+        if self.active_workers.fetch_sub(1, Ordering::SeqCst) == 1 {
+            let _guard = self.idle_lock.lock().expect("preverify idle lock poisoned");
+            self.idle_cond.notify_all();
+        }
+    }
+
+    /// Wait for any in-flight pre-verification workers currently executing a
+    /// batch on this block to publish their slots and exit.  Single `SeqCst`
+    /// load fast path when idle.
+    #[inline]
+    pub(crate) fn wait_for_active_workers(&self) {
+        if self.active_workers.load(Ordering::SeqCst) == 0 {
+            return;
+        }
+        let mut guard = self.idle_lock.lock().expect("preverify idle lock poisoned");
+        while self.active_workers.load(Ordering::SeqCst) != 0 {
+            guard = self
+                .idle_cond
+                .wait(guard)
+                .expect("preverify idle lock poisoned");
         }
     }
 
@@ -1163,8 +1332,131 @@ impl PreverifiedCursor<'_> {
     }
 }
 
-/// The lane job of one block: its inputs that got a guess, claimed in
-/// bounded chunks for 16-wide batched signature verification.
+/// RAII guard balancing [`PreverifiedBlock::enter_worker`] and
+/// [`PreverifiedBlock::leave_worker`] even if a batch unwinds.
+#[cfg(any(test, feature = "std"))]
+struct WorkerGuard {
+    results: Arc<PreverifiedBlock>,
+}
+
+#[cfg(any(test, feature = "std"))]
+impl WorkerGuard {
+    #[inline]
+    fn enter(results: &Arc<PreverifiedBlock>) -> Self {
+        results.enter_worker();
+        Self {
+            results: Arc::clone(results),
+        }
+    }
+}
+
+#[cfg(any(test, feature = "std"))]
+impl Drop for WorkerGuard {
+    #[inline]
+    fn drop(&mut self) {
+        self.results.leave_worker();
+    }
+}
+
+/// Frontier registry of queued [`BlockJob`]s that contain Schnorr P2PKH tasks,
+/// allowing workers to combine 1..=3-item StakeShuffle Schnorr tails across up
+/// to [`MAX_CROSS_BLOCKS`] queued blocks into a single multi-scalar batch.
+///
+/// Lock-ordering invariant: this mutex is NEVER acquired while holding
+/// `scriptpool::Pool`'s mutex, and `Pool`'s mutex is NEVER acquired while
+/// holding this mutex.
+#[cfg(any(test, feature = "std"))]
+#[derive(Default)]
+struct PreverifyFrontier {
+    entries: alloc::collections::VecDeque<(u64, Weak<BlockJob>)>,
+}
+
+#[cfg(any(test, feature = "std"))]
+impl PreverifyFrontier {
+    fn push(&mut self, seq: u64, job: Weak<BlockJob>) {
+        self.entries.push_back((seq, job));
+    }
+
+    fn withdraw_through(&mut self, seq: u64) {
+        while let Some(&(front_seq, _)) = self.entries.front() {
+            if front_seq <= seq {
+                self.entries.pop_front();
+            } else {
+                break;
+            }
+        }
+    }
+
+    fn clear(&mut self) {
+        self.entries.clear();
+    }
+
+    /// Opportunistically claim up to `max_more` Schnorr tasks from up to
+    /// `MAX_CROSS_BLOCKS - 1` other compatible queued frontier blocks.
+    fn gather_schnorr(
+        &mut self,
+        primary: &BlockJob,
+        mut max_more: usize,
+    ) -> Vec<(Arc<BlockJob>, WorkerGuard, usize, usize)> {
+        let mut donors = Vec::new();
+        if max_more == 0 {
+            return donors;
+        }
+        // Lazily prune dead or finished entries from the front.
+        while let Some((_, front)) = self.entries.front() {
+            let prune = match front.upgrade() {
+                None => true,
+                Some(job) => {
+                    job.withdrawn.load(Ordering::Relaxed)
+                        || job.next_schnorr.load(Ordering::Relaxed) >= job.schnorr_end
+                }
+            };
+            if prune {
+                self.entries.pop_front();
+            } else {
+                break;
+            }
+        }
+        for (_, weak) in self.entries.iter().take(MAX_CROSS_FRONTIER_SCAN) {
+            if donors.len() >= MAX_CROSS_BLOCKS.wrapping_sub(1) || max_more == 0 {
+                break;
+            }
+            let Some(donor) = weak.upgrade() else {
+                continue;
+            };
+            if core::ptr::eq(Arc::as_ptr(&donor), primary) {
+                continue;
+            }
+            if donor.script_flags != primary.script_flags
+                || donor.write_sig_cache != primary.write_sig_cache
+                || !Arc::ptr_eq(&donor.sig_cache, &primary.sig_cache)
+            {
+                continue;
+            }
+            if donor.withdrawn.load(Ordering::Relaxed)
+                || donor.next_schnorr.load(Ordering::Relaxed) >= donor.schnorr_end
+            {
+                continue;
+            }
+            let guard = WorkerGuard::enter(&donor.results);
+            if donor.withdrawn.load(Ordering::SeqCst) {
+                drop(guard);
+                continue;
+            }
+            if let Some((start, end)) = donor.claim_schnorr(max_more) {
+                let got = end.wrapping_sub(start);
+                max_more = max_more.saturating_sub(got);
+                donors.push((donor, guard, start, end));
+            }
+        }
+        donors
+    }
+}
+
+/// The lane job of one block: its candidates partitioned by kind
+/// (`[0..schnorr_end)` Schnorr, `[schnorr_end..ecdsa_end)` ECDSA, trailing
+/// P2SH) so ECDSA chunks maximize 32-wide Montgomery inversion and small
+/// Schnorr tails can batch across up to 4 queued frontier blocks.
 #[cfg(any(test, feature = "std"))]
 struct BlockJob {
     block: Arc<MsgBlock>,
@@ -1174,31 +1466,69 @@ struct BlockJob {
     script_flags: ScriptFlags,
     write_sig_cache: bool,
     chunk_size: usize,
-    /// The next candidate to claim.
-    next: AtomicUsize,
+    /// Candidate indices into `results.candidates` / `results.slots`,
+    /// partitioned `[0..schnorr_end)` Schnorr, `[schnorr_end..)` ECDSA/P2SH.
+    task_order: Vec<u32>,
+    schnorr_end: usize,
+    next_schnorr: AtomicUsize,
+    next_other: AtomicUsize,
     withdrawn: AtomicBool,
+    frontier: Arc<std::sync::Mutex<PreverifyFrontier>>,
     counters: Arc<Counters>,
 }
 
 #[cfg(any(test, feature = "std"))]
-impl LaneJob for BlockJob {
-    fn step(&self) -> bool {
-        if self.withdrawn.load(Ordering::Relaxed) {
-            return false;
+impl BlockJob {
+    /// Claim up to `max_n` Schnorr task indices from `[0..schnorr_end)`.
+    fn claim_schnorr(&self, max_n: usize) -> Option<(usize, usize)> {
+        let mut cur = self.next_schnorr.load(Ordering::Relaxed);
+        while cur < self.schnorr_end {
+            let end = cur.saturating_add(max_n).min(self.schnorr_end);
+            match self.next_schnorr.compare_exchange_weak(
+                cur,
+                end,
+                Ordering::Relaxed,
+                Ordering::Relaxed,
+            ) {
+                Ok(_) => return Some((cur, end)),
+                Err(actual) => cur = actual,
+            }
         }
-        let step_n = self.chunk_size.clamp(1, PREVERIFY_BATCH_CLAIM);
-        let start = self.next.fetch_add(step_n, Ordering::Relaxed);
-        let total = self.results.candidates.len();
-        if start >= total {
-            return false;
+        None
+    }
+
+    /// Claim up to `max_n` non-Schnorr task indices from `[schnorr_end..total)`.
+    fn claim_other(&self, max_n: usize) -> Option<(usize, usize)> {
+        let total = self.task_order.len();
+        let mut cur = self.next_other.load(Ordering::Relaxed);
+        while cur < total {
+            let end = cur.saturating_add(max_n).min(total);
+            match self.next_other.compare_exchange_weak(
+                cur,
+                end,
+                Ordering::Relaxed,
+                Ordering::Relaxed,
+            ) {
+                Ok(_) => return Some((cur, end)),
+                Err(actual) => cur = actual,
+            }
         }
-        let end = start.saturating_add(step_n).min(total);
-        let chunk = &self.results.candidates[start..end];
+        None
+    }
+
+    /// Verify a single-block slice of `task_order[start..end]` and publish
+    /// verified guesses into `self.results.slots`.
+    fn run_local_slice(&self, start: usize, end: usize) {
+        let order_slice = &self.task_order[start..end];
+        let mut chunk = [self.results.candidates[0]; PREVERIFY_BATCH_CLAIM];
+        for (i, &cand_idx) in order_slice.iter().enumerate() {
+            chunk[i] = self.results.candidates[cand_idx as usize];
+        }
         let mut out = [None; PREVERIFY_BATCH_CLAIM];
         check_candidate_chunk(
             &self.block,
             &self.tx_hashes,
-            chunk,
+            &chunk[..order_slice.len()],
             self.script_flags,
             &self.sig_cache,
             self.write_sig_cache,
@@ -1206,11 +1536,12 @@ impl LaneJob for BlockJob {
         );
         self.counters
             .checked
-            .fetch_add(chunk.len() as u64, Ordering::Relaxed);
+            .fetch_add(order_slice.len() as u64, Ordering::Relaxed);
         let mut verified = 0u64;
-        for (i, slot) in out[..chunk.len()].iter().enumerate() {
+        for (i, slot) in out[..order_slice.len()].iter().enumerate() {
             if let Some(guess) = slot {
-                self.results.slots[start.wrapping_add(i)].store_guess(guess);
+                let cand_idx = order_slice[i] as usize;
+                self.results.slots[cand_idx].store_guess(guess);
                 verified = verified.wrapping_add(1);
             }
         }
@@ -1219,17 +1550,109 @@ impl LaneJob for BlockJob {
                 .verified
                 .fetch_add(verified, Ordering::Relaxed);
         }
-        true
+    }
+}
+
+#[cfg(any(test, feature = "std"))]
+impl LaneJob for BlockJob {
+    fn step(&self) -> bool {
+        if self.withdrawn.load(Ordering::SeqCst) {
+            return false;
+        }
+        let _guard = WorkerGuard::enter(&self.results);
+        if self.withdrawn.load(Ordering::SeqCst) {
+            return false;
+        }
+
+        let schnorr_step = self.chunk_size.clamp(1, SCHNORR_BATCH_CLAIM);
+        if let Some((s_start, s_end)) = self.claim_schnorr(schnorr_step) {
+            let primary_n = s_end.wrapping_sub(s_start);
+            if schnorr_step > 1 && primary_n < MIN_CROSS_SCHNORR_TRIGGER {
+                let donors = {
+                    let mut f = self
+                        .frontier
+                        .lock()
+                        .expect("preverify frontier lock poisoned");
+                    f.gather_schnorr(self, SCHNORR_BATCH_CLAIM.saturating_sub(primary_n))
+                };
+                if !donors.is_empty() {
+                    let first_cand = self.results.candidates[self.task_order[s_start] as usize];
+                    let mut refs: [(&MsgBlock, &BlockTxHashes, Candidate); PREVERIFY_BATCH_CLAIM] =
+                        [(&self.block, &self.tx_hashes, first_cand); PREVERIFY_BATCH_CLAIM];
+                    let mut owners: [(
+                        usize, /* 0 = self, 1.. = donor+1 */
+                        usize, /* cand_idx */
+                    ); PREVERIFY_BATCH_CLAIM] = [(0, 0); PREVERIFY_BATCH_CLAIM];
+                    let mut total = 0usize;
+                    for &cand_idx in &self.task_order[s_start..s_end] {
+                        let c = self.results.candidates[cand_idx as usize];
+                        refs[total] = (&self.block, &self.tx_hashes, c);
+                        owners[total] = (0, cand_idx as usize);
+                        total = total.wrapping_add(1);
+                    }
+                    for (d_idx, (donor, _, d_start, d_end)) in donors.iter().enumerate() {
+                        for &cand_idx in &donor.task_order[*d_start..*d_end] {
+                            let c = donor.results.candidates[cand_idx as usize];
+                            refs[total] = (&donor.block, &donor.tx_hashes, c);
+                            owners[total] = (d_idx.wrapping_add(1), cand_idx as usize);
+                            total = total.wrapping_add(1);
+                        }
+                    }
+                    let mut out = [None; PREVERIFY_BATCH_CLAIM];
+                    check_candidate_refs(
+                        &refs[..total],
+                        self.script_flags,
+                        &self.sig_cache,
+                        self.write_sig_cache,
+                        &mut out,
+                    );
+                    self.counters
+                        .checked
+                        .fetch_add(total as u64, Ordering::Relaxed);
+                    let mut verified = 0u64;
+                    for (i, slot) in out[..total].iter().enumerate() {
+                        if let Some(guess) = slot {
+                            let (owner, cand_idx) = owners[i];
+                            if owner == 0 {
+                                self.results.slots[cand_idx].store_guess(guess);
+                            } else {
+                                donors[owner.wrapping_sub(1)].0.results.slots[cand_idx]
+                                    .store_guess(guess);
+                            }
+                            verified = verified.wrapping_add(1);
+                        }
+                    }
+                    if verified > 0 {
+                        self.counters
+                            .verified
+                            .fetch_add(verified, Ordering::Relaxed);
+                    }
+                    // Donor WorkerGuards drop here, notifying any frontier waiters immediately.
+                    return true;
+                }
+            }
+            self.run_local_slice(s_start, s_end);
+            return true;
+        }
+
+        let other_step = self.chunk_size.clamp(1, PREVERIFY_BATCH_CLAIM);
+        if let Some((o_start, o_end)) = self.claim_other(other_step) {
+            self.run_local_slice(o_start, o_end);
+            return true;
+        }
+        false
     }
 
     fn exhausted(&self) -> bool {
         self.withdrawn.load(Ordering::Relaxed)
-            || self.next.load(Ordering::Relaxed) >= self.results.candidates.len()
+            || (self.next_schnorr.load(Ordering::Relaxed) >= self.schnorr_end
+                && self.next_other.load(Ordering::Relaxed) >= self.task_order.len())
     }
 
     fn withdraw(&self) {
-        if !self.withdrawn.swap(true, Ordering::Relaxed)
-            && self.next.load(Ordering::Relaxed) < self.results.candidates.len()
+        if !self.withdrawn.swap(true, Ordering::SeqCst)
+            && (self.next_schnorr.load(Ordering::Relaxed) < self.schnorr_end
+                || self.next_other.load(Ordering::Relaxed) < self.task_order.len())
         {
             self.counters.cut_short.fetch_add(1, Ordering::Relaxed);
         }
@@ -1255,6 +1678,9 @@ pub struct Preverifier {
     /// `sig_cache` (`false` deep in IBD avoids cache lock contention since
     /// connect skips pre-verified slots directly via `PreverifiedBlock`).
     write_sig_cache: AtomicBool,
+    /// Queued frontier blocks containing Schnorr tasks, for cross-block
+    /// Schnorr batching across up to [`MAX_CROSS_BLOCKS`] blocks.
+    frontier: Arc<std::sync::Mutex<PreverifyFrontier>>,
     counters: Arc<Counters>,
 }
 
@@ -1289,6 +1715,7 @@ impl Preverifier {
             floor: AtomicI64::new(i64::MAX),
             network: AtomicU32::new(0),
             write_sig_cache: AtomicBool::new(true),
+            frontier: Arc::new(std::sync::Mutex::new(PreverifyFrontier::default())),
             counters: Arc::default(),
         })
     }
@@ -1382,6 +1809,7 @@ impl Preverifier {
             return None;
         }
         let inputs = candidates.len();
+        let (task_order, schnorr_end) = build_kind_partition(&candidates);
         let results = Arc::new(PreverifiedBlock::new(
             block,
             tx_hashes,
@@ -1396,16 +1824,31 @@ impl Preverifier {
             script_flags,
             write_sig_cache: self.write_sig_cache.load(Ordering::Relaxed),
             chunk_size: PREVERIFY_BATCH_CLAIM,
-            next: AtomicUsize::new(0),
+            task_order,
+            schnorr_end,
+            next_schnorr: AtomicUsize::new(0),
+            next_other: AtomicUsize::new(schnorr_end),
             withdrawn: AtomicBool::new(false),
+            frontier: Arc::clone(&self.frontier),
             counters: Arc::clone(&self.counters),
         });
-        let units = inputs.div_ceil(PREVERIFY_BATCH_CLAIM);
+        let weak_job = Arc::downgrade(&job);
+        let units = schnorr_end.div_ceil(SCHNORR_BATCH_CLAIM).saturating_add(
+            inputs
+                .saturating_sub(schnorr_end)
+                .div_ceil(PREVERIFY_BATCH_CLAIM),
+        );
         match self
             .lane
             .submit_with_priority(block.serialize_size(), units, priority, job)
         {
             Ok(seq) => {
+                if schnorr_end > 0 {
+                    self.frontier
+                        .lock()
+                        .expect("preverify frontier lock poisoned")
+                        .push(seq, weak_job);
+                }
                 tx_hashes.set_preverified(results);
                 self.counters.blocks.fetch_add(1, Ordering::Relaxed);
                 self.counters
@@ -1429,12 +1872,20 @@ impl Preverifier {
     /// holds.
     pub fn withdraw_through(&self, ticket: Ticket) {
         self.lane.withdraw_through(ticket.0);
+        self.frontier
+            .lock()
+            .expect("preverify frontier lock poisoned")
+            .withdraw_through(ticket.0);
     }
 
     /// Refuse every later block, withdraw the queued ones, and return
     /// once no helper is checking one of them.  A helper inside an input
     /// finishes it first.
     pub fn shutdown(&self) {
+        self.frontier
+            .lock()
+            .expect("preverify frontier lock poisoned")
+            .clear();
         self.lane.close();
     }
 
@@ -1966,7 +2417,14 @@ mod tests {
             (&ticket, out(TX_TREE_STAKE, 0), true, Some(Some(OP_SSRTX))),
             (&vote, out(TX_TREE_STAKE, 0), false, Some(Some(OP_SSRTX))),
             (&plain, out(TX_TREE_STAKE, 1), true, Some(Some(OP_SSRTX))),
-            (&ticket, out(TX_TREE_STAKE, 2), true, Some(Some(OP_SSGEN))),
+            (
+                &ticket,
+                out(TX_TREE_STAKE, 2),
+                true,
+                Some(Some(OP_SSTXCHANGE)),
+            ),
+            (&ticket, out(TX_TREE_STAKE, 3), true, Some(Some(OP_SSGEN))),
+            (&plain, out(TX_TREE_STAKE, 2), false, Some(Some(OP_SSGEN))),
             (&plain, out(TX_TREE_STAKE, 9), false, Some(Some(OP_SSGEN))),
             (&plain, out(2, 0), false, None),
             (&plain, out(-1, 0), true, None),
@@ -1977,6 +2435,10 @@ mod tests {
                 "{prev:?} from the stake tree: {stake_tree}"
             );
         }
+        assert_eq!(fallback_tag(Some(OP_SSTXCHANGE), 2), Some(OP_SSGEN));
+        assert_eq!(fallback_tag(Some(OP_SSGEN), 2), Some(OP_SSTXCHANGE));
+        assert_eq!(fallback_tag(Some(OP_SSGEN), 3), None);
+        assert_eq!(fallback_tag(Some(OP_SSTX), 0), None);
 
         // A coinbase-style input gets no guess, whatever its signature
         // script holds: no script of it is ever checked.
@@ -2219,17 +2681,24 @@ mod tests {
         let block = Arc::new(block);
         let tx_hashes = Arc::new(BlockTxHashes::compute(&block));
         let counters = Arc::new(Counters::default());
-        let job = |candidates: Vec<Candidate>| BlockJob {
-            block: Arc::clone(&block),
-            tx_hashes: Arc::clone(&tx_hashes),
-            results: Arc::new(PreverifiedBlock::new(&block, &tx_hashes, FLAGS, candidates)),
-            sig_cache: Arc::new(SigCache::new(100)),
-            script_flags: FLAGS,
-            write_sig_cache: true,
-            chunk_size: 1,
-            next: AtomicUsize::new(0),
-            withdrawn: AtomicBool::new(false),
-            counters: Arc::clone(&counters),
+        let job = |candidates: Vec<Candidate>| {
+            let (task_order, schnorr_end) = build_kind_partition(&candidates);
+            BlockJob {
+                block: Arc::clone(&block),
+                tx_hashes: Arc::clone(&tx_hashes),
+                results: Arc::new(PreverifiedBlock::new(&block, &tx_hashes, FLAGS, candidates)),
+                sig_cache: Arc::new(SigCache::new(100)),
+                script_flags: FLAGS,
+                write_sig_cache: true,
+                chunk_size: 1,
+                task_order,
+                schnorr_end,
+                next_schnorr: AtomicUsize::new(0),
+                next_other: AtomicUsize::new(schnorr_end),
+                withdrawn: AtomicBool::new(false),
+                frontier: Arc::new(std::sync::Mutex::new(PreverifyFrontier::default())),
+                counters: Arc::clone(&counters),
+            }
         };
         let all = candidates(&block);
 
@@ -3115,6 +3584,205 @@ mod tests {
                 .get()
                 .wrapping_sub(before_skipped),
             2
+        );
+        preverifier.shutdown();
+    }
+
+    #[test]
+    fn cross_block_schnorr_batching_verifies_four_frontier_blocks() {
+        let schnorr_p2pkh = |tag: Option<u8>, pubkey: &[u8]| -> Vec<u8> {
+            let b = match tag {
+                Some(t) => ScriptBuilder::new().add_op(t),
+                None => ScriptBuilder::new(),
+            };
+            b.add_op(OP_DUP)
+                .add_op(OP_HASH160)
+                .add_data(&dcroxide_txscript::stdaddr::hash160(pubkey))
+                .add_op(OP_EQUALVERIFY)
+                .add_op(OP_2)
+                .add_op(OP_CHECKSIGALT)
+                .script()
+                .expect("schnorr p2pkh")
+        };
+
+        let make_mixed_block = |b_id: u8| -> (HashedBlock, UtxoView) {
+            let (priv_e1, pub_e1) = secp_key(0x10 + b_id * 4);
+            let (priv_s1, pub_s1) = secp_key(0x11 + b_id * 4);
+            let (priv_e2, pub_e2) = secp_key(0x12 + b_id * 4);
+            let (priv_s2, pub_s2) = secp_key(0x13 + b_id * 4);
+            let pk_e1 = p2pkh(None, &pub_e1);
+            let pk_s1 = schnorr_p2pkh(None, &pub_s1);
+            let pk_e2 = p2pkh(Some(OP_SSGEN), &pub_e2);
+            let pk_s2 = schnorr_p2pkh(Some(OP_SSTXCHANGE), &pub_s2);
+
+            let mut tx = MsgTx {
+                tx_in: vec![
+                    TxIn {
+                        previous_out_point: OutPoint {
+                            hash: Hash([0xb0 + b_id; 32]),
+                            index: 0,
+                            tree: TX_TREE_REGULAR,
+                        },
+                        sequence: u32::MAX,
+                        ..TxIn::default()
+                    },
+                    TxIn {
+                        previous_out_point: OutPoint {
+                            hash: Hash([0xc0 + b_id; 32]),
+                            index: 0,
+                            tree: TX_TREE_REGULAR,
+                        },
+                        sequence: u32::MAX,
+                        ..TxIn::default()
+                    },
+                    TxIn {
+                        previous_out_point: OutPoint {
+                            hash: Hash([0xd0 + b_id; 32]),
+                            index: 3,
+                            tree: TX_TREE_STAKE,
+                        },
+                        sequence: u32::MAX,
+                        ..TxIn::default()
+                    },
+                    TxIn {
+                        previous_out_point: OutPoint {
+                            hash: Hash([0xe0 + b_id; 32]),
+                            index: 2,
+                            tree: TX_TREE_STAKE,
+                        },
+                        sequence: u32::MAX,
+                        ..TxIn::default()
+                    },
+                ],
+                tx_out: vec![TxOut {
+                    value: 1_000,
+                    version: 0,
+                    pk_script: null_data(),
+                }],
+                ..MsgTx::default()
+            };
+            let sigs = [
+                (
+                    raw_tx_in_signature(
+                        &tx,
+                        0,
+                        &pk_e1,
+                        SIG_HASH_ALL,
+                        &priv_e1,
+                        SignatureType::EcdsaSecp256k1,
+                    )
+                    .expect("e1"),
+                    &pub_e1,
+                ),
+                (
+                    raw_tx_in_signature(
+                        &tx,
+                        1,
+                        &pk_s1,
+                        SIG_HASH_ALL,
+                        &priv_s1,
+                        SignatureType::SchnorrSecp256k1,
+                    )
+                    .expect("s1"),
+                    &pub_s1,
+                ),
+                (
+                    raw_tx_in_signature(
+                        &tx,
+                        2,
+                        &pk_e2,
+                        SIG_HASH_ALL,
+                        &priv_e2,
+                        SignatureType::EcdsaSecp256k1,
+                    )
+                    .expect("e2"),
+                    &pub_e2,
+                ),
+                (
+                    raw_tx_in_signature(
+                        &tx,
+                        3,
+                        &pk_s2,
+                        SIG_HASH_ALL,
+                        &priv_s2,
+                        SignatureType::SchnorrSecp256k1,
+                    )
+                    .expect("s2"),
+                    &pub_s2,
+                ),
+            ];
+            for (i, (sig, pk)) in sigs.into_iter().enumerate() {
+                tx.tx_in[i].signature_script = ScriptBuilder::new()
+                    .add_data(&sig)
+                    .add_data(pk)
+                    .script()
+                    .expect("sig script");
+            }
+            let mut view = UtxoView::new();
+            for (i, pk_script) in [pk_e1, pk_s1, pk_e2, pk_s2].into_iter().enumerate() {
+                view.insert_entry(
+                    &tx.tx_in[i].previous_out_point,
+                    UtxoEntry::new(
+                        100_000_000,
+                        pk_script,
+                        100,
+                        0,
+                        0,
+                        false,
+                        false,
+                        TxType::Regular,
+                        None,
+                    ),
+                );
+            }
+            let mut header = BlockHeader::from_bytes(&[0u8; 180]).expect("zero header").0;
+            header.height = 600_000 + u32::from(b_id);
+            let block = MsgBlock {
+                header,
+                transactions: vec![tx],
+                stransactions: Vec::new(),
+            };
+            (HashedBlock::new(Arc::new(block)), view)
+        };
+
+        let blocks: Vec<(HashedBlock, UtxoView)> = (0..4u8).map(make_mixed_block).collect();
+        let pool = Pool::for_tests(2);
+        let cache = Arc::new(SigCache::new(100));
+        let preverifier =
+            Preverifier::on_pool(&pool, Arc::clone(&cache), 1, usize::MAX).expect("lane");
+        preverifier.set_floor(-1);
+        for (hashed, _) in &blocks {
+            assert!(preverifier.submit(hashed).is_some());
+        }
+        wait_until("all 4 mixed frontier blocks preverified", || {
+            let c = preverifier.counts();
+            c.checked == c.inputs
+        });
+        assert_eq!(preverifier.counts().inputs, 16);
+        assert_eq!(preverifier.counts().verified, 16);
+
+        let before_skipped = crate::validate::PREVERIFIED_SCRIPTS_SKIPPED.get();
+        for (hashed, view) in &blocks {
+            let res = crate::validate::check_block_scripts_with_hashes(
+                hashed.block(),
+                hashed.tx_hashes(),
+                view,
+                true,
+                FLAGS,
+                crate::validate::ScriptRunner::Pooled {
+                    block: hashed.block(),
+                    tx_hashes: hashed.tx_hashes(),
+                    sig_cache: Some(&cache),
+                },
+                true,
+            );
+            assert_eq!(res, Ok(()));
+        }
+        assert_eq!(
+            crate::validate::PREVERIFIED_SCRIPTS_SKIPPED
+                .get()
+                .wrapping_sub(before_skipped),
+            16
         );
         preverifier.shutdown();
     }

@@ -40,7 +40,7 @@ use crate::field::{BETA, Fe};
 use crate::g_tables::{PRE_G, PRE_G_128, WINDOW_G};
 use crate::group::{Ge, GeStorage, Gej};
 use crate::scalar::Scalar;
-use crate::wnaf::{WNAF_LEN, try_wnaf};
+use crate::wnaf::{WNAF_LEN, try_wnaf_u128_zeroed};
 
 /// The window of A's wNAF (ecmult_impl.h:31-32, "optimal for 128-bit and
 /// 256-bit exponents"; also libsecp256k1's value for the order-199 test
@@ -126,42 +126,63 @@ fn table_verify(n: i32, w: u32) {
     debug_assert!(n < (1 << (w - 1)));
 }
 
-/// `ecmult_table_get_ge` (ecmult_impl.h:125-133): the entry for digit n,
-/// y negated for a negative n.
+/// `ecmult_table_get_ge` from split coordinate arrays, y negated for negative n.
 #[inline(always)]
 #[allow(
     clippy::arithmetic_side_effects,
     reason = "n is an odd wNAF digit with |n| <= 2^(w-1) - 1 \
               (table_verify), so (n-1)/2 and (-n-1)/2 are table indices"
 )]
-fn table_get_ge(pre: &[Ge; TABLE_SIZE_A], n: i32, w: u32) -> Ge {
+fn table_get_ge_xy(xs: &[Fe; TABLE_SIZE_A], ys: &[Fe; TABLE_SIZE_A], n: i32, w: u32) -> Ge {
     table_verify(n, w);
     if n > 0 {
-        pre[((n - 1) / 2) as usize]
+        let k = ((n - 1) / 2) as usize;
+        Ge::set_xy(&xs[k], &ys[k])
     } else {
-        let mut r = pre[((-n - 1) / 2) as usize];
+        let k = ((-n - 1) / 2) as usize;
+        let mut r = Ge::set_xy(&xs[k], &ys[k]);
         r.y = r.y.negate(1);
         r
     }
 }
 
-/// `ecmult_table_get_ge_lambda` (ecmult_impl.h:135-143): lambda times the
-/// entry for digit n, as (x * beta, y), y negated for a negative n.
-#[inline(always)]
-#[allow(
-    clippy::arithmetic_side_effects,
-    reason = "as table_get_ge: the index is in the table"
-)]
-fn table_get_ge_lambda(pre: &[Ge; TABLE_SIZE_A], x: &[Fe; TABLE_SIZE_A], n: i32, w: u32) -> Ge {
-    table_verify(n, w);
-    if n > 0 {
-        let k = ((n - 1) / 2) as usize;
-        Ge::set_xy(&x[k], &pre[k].y)
-    } else {
-        let k = ((-n - 1) / 2) as usize;
-        let mut r = Ge::set_xy(&x[k], &pre[k].y);
-        r.y = r.y.negate(1);
-        r
+/// Precomputed window-5 odd-multiple tables `(1Q, 3Q, ..., 15Q)` and
+/// `lambda * (1Q, ..., 15Q)` sharing a single `global_z` denominator and shared
+/// `y` coordinates (~1,000 bytes in release builds), allowing repeated
+/// verifications against the same public key to skip both `odd_multiples_table`
+/// and `table_set_globalz`.
+#[derive(Clone, Copy, Debug)]
+pub struct PreparedPoint {
+    pre_a_x: [Fe; TABLE_SIZE_A],
+    pre_a_y: [Fe; TABLE_SIZE_A],
+    pre_a_lam_x: [Fe; TABLE_SIZE_A],
+    global_z: Fe,
+}
+
+impl PreparedPoint {
+    /// Build precomputed tables for an on-curve, non-infinity group element `a`.
+    #[inline]
+    pub(crate) fn from_ge(a: &Ge) -> Self {
+        debug_assert!(!a.infinity);
+        let aj = Gej::set_ge(a);
+        let mut pre_a = [Ge::INFINITY; TABLE_SIZE_A];
+        let mut aux = [Fe::ZERO; TABLE_SIZE_A];
+        let global_z = odd_multiples_table(&mut pre_a, &mut aux, &aj);
+        Ge::table_set_globalz(&mut pre_a, &aux);
+        let mut pre_a_x = [Fe::ZERO; TABLE_SIZE_A];
+        let mut pre_a_y = [Fe::ZERO; TABLE_SIZE_A];
+        let mut pre_a_lam_x = [Fe::ZERO; TABLE_SIZE_A];
+        for j in 0..TABLE_SIZE_A {
+            pre_a_x[j] = pre_a[j].x;
+            pre_a_y[j] = pre_a[j].y;
+            pre_a_lam_x[j] = pre_a[j].x.mul(&BETA);
+        }
+        Self {
+            pre_a_x,
+            pre_a_y,
+            pre_a_lam_x,
+            global_z,
+        }
     }
 }
 
@@ -220,58 +241,32 @@ impl Digits {
     }
 }
 
-/// The body of `ecmult_strauss_wnaf` (ecmult_impl.h:252-363) for one point,
-/// once the scalars are split and written as wNAFs.  `a` is `None` when na
-/// is zero (the C skips the point, :270-272, and its strings must be
-/// empty).  `pre_g` and `pre_g_128` hold the odd multiples of G and
-/// 2^128*G for window `w_g`; `beta` is the field's cube root of unity that
-/// matches the lambda na was split by.
+/// Shared inner Straus doubling/addition loop over precomputed `A` tables
+/// (with shared `z` denominator) and static generator tables.
 #[inline(always)]
 #[allow(
     clippy::arithmetic_side_effects,
-    reason = "loop indices below bits <= 129; j below TABLE_SIZE_A"
+    reason = "loop indices below bits <= 129"
 )]
-pub(crate) fn strauss_core(
-    a: Option<&Gej>,
+#[allow(clippy::too_many_arguments)]
+fn strauss_loop(
+    pre_a_x: &[Fe; TABLE_SIZE_A],
+    pre_a_y: &[Fe; TABLE_SIZE_A],
+    pre_a_lam_x: &[Fe; TABLE_SIZE_A],
+    z: &Fe,
+    have_a: bool,
     d: &Digits,
     pre_g: &[GeStorage],
     pre_g_128: &[GeStorage],
     w_g: u32,
-    beta: &Fe,
 ) -> Gej {
-    let mut pre_a = [Ge::INFINITY; TABLE_SIZE_A];
-    let mut aux = [Fe::ZERO; TABLE_SIZE_A];
-    let mut z = Fe::ONE;
-    let mut bits = 0usize;
-
-    let have_a = if let Some(a) = a {
+    let mut bits = d.bits_ng_1.max(d.bits_ng_128);
+    if have_a {
         debug_assert!(d.bits_na_1 <= WNAF_LEN && d.bits_na_lam <= WNAF_LEN);
         bits = bits.max(d.bits_na_1).max(d.bits_na_lam);
-
-        // Calculate odd multiples of a.
-        // All multiples are brought to the same Z 'denominator', which is stored
-        // in Z. Due to secp256k1' isomorphism we can do all operations pretending
-        // that the Z coordinate was 1, use affine addition formulae, and correct
-        // the Z coordinate of the result once at the end.
-        // The exception is the precomputed G table points, which are actually
-        // affine. Compared to the base used for other points, they have a Z ratio
-        // of 1/Z, so we can use secp256k1_gej_add_zinv_var, which uses the same
-        // isomorphism to efficiently add with a known Z inverse.
-        z = odd_multiples_table(&mut pre_a, &mut aux, a);
-
-        // Bring them to the same Z denominator.
-        Ge::table_set_globalz(&mut pre_a, &aux);
-
-        for j in 0..TABLE_SIZE_A {
-            aux[j] = pre_a[j].x.mul(beta);
-        }
-        true
     } else {
         debug_assert!(d.bits_na_1 == 0 && d.bits_na_lam == 0);
-        false
-    };
-
-    bits = bits.max(d.bits_ng_1).max(d.bits_ng_128);
+    }
     debug_assert!(bits <= WNAF_LEN);
     debug_assert!(pre_g.len() == 1 << (w_g - 2) && pre_g_128.len() == pre_g.len());
 
@@ -283,13 +278,13 @@ pub(crate) fn strauss_core(
         if have_a {
             let n = i32::from(d.na_1[i]);
             if i < d.bits_na_1 && n != 0 {
-                let tmpa = table_get_ge(&pre_a, n, WINDOW_A);
+                let tmpa = table_get_ge_xy(pre_a_x, pre_a_y, n, WINDOW_A);
                 r = r.add_ge_var(&tmpa, None);
                 site!(A);
             }
             let n = i32::from(d.na_lam[i]);
             if i < d.bits_na_lam && n != 0 {
-                let tmpa = table_get_ge_lambda(&pre_a, &aux, n, WINDOW_A);
+                let tmpa = table_get_ge_xy(pre_a_lam_x, pre_a_y, n, WINDOW_A);
                 r = r.add_ge_var(&tmpa, None);
                 site!(LambdaA);
             }
@@ -297,21 +292,70 @@ pub(crate) fn strauss_core(
         let n = i32::from(d.ng_1[i]);
         if i < d.bits_ng_1 && n != 0 {
             let tmpa = table_get_ge_storage(pre_g, n, w_g);
-            r = r.add_zinv_var(&tmpa, &z);
+            r = r.add_zinv_var(&tmpa, z);
             site!(G);
         }
         let n = i32::from(d.ng_128[i]);
         if i < d.bits_ng_128 && n != 0 {
             let tmpa = table_get_ge_storage(pre_g_128, n, w_g);
-            r = r.add_zinv_var(&tmpa, &z);
+            r = r.add_zinv_var(&tmpa, z);
             site!(G128);
         }
     }
 
     if !r.is_infinity() {
-        r.z = r.z.mul(&z);
+        r.z = r.z.mul(z);
     }
     r
+}
+
+/// The body of `ecmult_strauss_wnaf` (ecmult_impl.h:252-363) for one point,
+/// once the scalars are split and written as wNAFs.  `a` is `None` when na
+/// is zero (the C skips the point, :270-272, and its strings must be
+/// empty).  `pre_g` and `pre_g_128` hold the odd multiples of G and
+/// 2^128*G for window `w_g`; `beta` is the field's cube root of unity that
+/// matches the lambda na was split by.
+#[inline(always)]
+#[allow(clippy::arithmetic_side_effects, reason = "j below TABLE_SIZE_A")]
+pub(crate) fn strauss_core(
+    a: Option<&Gej>,
+    d: &Digits,
+    pre_g: &[GeStorage],
+    pre_g_128: &[GeStorage],
+    w_g: u32,
+    beta: &Fe,
+) -> Gej {
+    let mut pre_a_x = [Fe::ZERO; TABLE_SIZE_A];
+    let mut pre_a_y = [Fe::ZERO; TABLE_SIZE_A];
+    let mut pre_a_lam_x = [Fe::ZERO; TABLE_SIZE_A];
+    let mut z = Fe::ONE;
+
+    let have_a = if let Some(a) = a {
+        let mut pre_a = [Ge::INFINITY; TABLE_SIZE_A];
+        let mut aux = [Fe::ZERO; TABLE_SIZE_A];
+        z = odd_multiples_table(&mut pre_a, &mut aux, a);
+        Ge::table_set_globalz(&mut pre_a, &aux);
+        for j in 0..TABLE_SIZE_A {
+            pre_a_x[j] = pre_a[j].x;
+            pre_a_y[j] = pre_a[j].y;
+            pre_a_lam_x[j] = pre_a[j].x.mul(beta);
+        }
+        true
+    } else {
+        false
+    };
+
+    strauss_loop(
+        &pre_a_x,
+        &pre_a_y,
+        &pre_a_lam_x,
+        &z,
+        have_a,
+        d,
+        pre_g,
+        pre_g_128,
+        w_g,
+    )
 }
 
 /// `ecmult` (ecmult_impl.h:365-375, through `ecmult_strauss_wnaf`):
@@ -325,24 +369,50 @@ pub(crate) fn ecmult_var(a: &Ge, na: &Scalar, ng: &Scalar) -> Option<Gej> {
     let a_opt = if na.is_zero() || a.infinity {
         None
     } else {
-        // split na into na_1 and na_lam (where na = na_1 + na_lam*lambda, and na_1 and na_lam are ~128 bit)
-        let (na_1, na_lam) = na.split_lambda();
-
-        // build wnaf representation for na_1 and na_lam.
-        d.bits_na_1 = try_wnaf(&mut d.na_1, &na_1, WINDOW_A)?;
-        d.bits_na_lam = try_wnaf(&mut d.na_lam, &na_lam, WINDOW_A)?;
+        let sp = na.split_lambda_u128();
+        d.bits_na_1 = try_wnaf_u128_zeroed(&mut d.na_1, sp.k1, sp.k1_neg, WINDOW_A)?;
+        d.bits_na_lam = try_wnaf_u128_zeroed(&mut d.na_lam, sp.k2, sp.k2_neg, WINDOW_A)?;
         aj = Gej::set_ge(a);
         Some(&aj)
     };
 
-    // split ng into ng_1 and ng_128 (where gn = gn_1 + gn_128*2^128, and gn_1 and gn_128 are ~128 bit)
-    let (ng_1, ng_128) = ng.split_128();
-
-    // Build wnaf representation for ng_1 and ng_128
-    d.bits_ng_1 = try_wnaf(&mut d.ng_1, &ng_1, WINDOW_G)?;
-    d.bits_ng_128 = try_wnaf(&mut d.ng_128, &ng_128, WINDOW_G)?;
+    let (ng_1, ng_128) = ng.split_128_u128();
+    d.bits_ng_1 = try_wnaf_u128_zeroed(&mut d.ng_1, ng_1, false, WINDOW_G)?;
+    d.bits_ng_128 = try_wnaf_u128_zeroed(&mut d.ng_128, ng_128, false, WINDOW_G)?;
 
     Some(strauss_core(a_opt, &d, &PRE_G, &PRE_G_128, WINDOW_G, &BETA))
+}
+
+/// `na*A + ng*G` reusing precomputed [`PreparedPoint`] tables for `A` (skipping
+/// `odd_multiples_table`, `table_set_globalz`, and 8 `beta` multiplications).
+#[inline]
+pub(crate) fn ecmult_prepared_var(prep: &PreparedPoint, na: &Scalar, ng: &Scalar) -> Option<Gej> {
+    let mut d = Digits::new();
+    let have_a = if na.is_zero() {
+        false
+    } else {
+        let sp = na.split_lambda_u128();
+        d.bits_na_1 = try_wnaf_u128_zeroed(&mut d.na_1, sp.k1, sp.k1_neg, WINDOW_A)?;
+        d.bits_na_lam = try_wnaf_u128_zeroed(&mut d.na_lam, sp.k2, sp.k2_neg, WINDOW_A)?;
+        true
+    };
+
+    let (ng_1, ng_128) = ng.split_128_u128();
+    d.bits_ng_1 = try_wnaf_u128_zeroed(&mut d.ng_1, ng_1, false, WINDOW_G)?;
+    d.bits_ng_128 = try_wnaf_u128_zeroed(&mut d.ng_128, ng_128, false, WINDOW_G)?;
+
+    let z = if have_a { prep.global_z } else { Fe::ONE };
+    Some(strauss_loop(
+        &prep.pre_a_x,
+        &prep.pre_a_y,
+        &prep.pre_a_lam_x,
+        &z,
+        have_a,
+        &d,
+        &PRE_G,
+        &PRE_G_128,
+        WINDOW_G,
+    ))
 }
 
 /// Maximum number of arbitrary points in a single [`ecmult_batch_var`] call
@@ -423,9 +493,9 @@ pub(crate) fn ecmult_batch_var(points: &[Ge], scalars: &[Scalar], ng: &Scalar) -
 
     let mut ng_1_wnaf = [0i16; WNAF_LEN];
     let mut ng_128_wnaf = [0i16; WNAF_LEN];
-    let (ng_1, ng_128) = ng.split_128();
-    let bits_ng_1 = try_wnaf(&mut ng_1_wnaf, &ng_1, WINDOW_G)?;
-    let bits_ng_128 = try_wnaf(&mut ng_128_wnaf, &ng_128, WINDOW_G)?;
+    let (ng_1, ng_128) = ng.split_128_u128();
+    let bits_ng_1 = try_wnaf_u128_zeroed(&mut ng_1_wnaf, ng_1, false, WINDOW_G)?;
+    let bits_ng_128 = try_wnaf_u128_zeroed(&mut ng_128_wnaf, ng_128, false, WINDOW_G)?;
     let mut bits = bits_ng_1.max(bits_ng_128);
 
     let mut pre = [[Ge::INFINITY; TABLE_SIZE_B]; MAX_BATCH_POINTS];
@@ -442,9 +512,9 @@ pub(crate) fn ecmult_batch_var(points: &[Ge], scalars: &[Scalar], ng: &Scalar) -
         if s.is_zero() || p.infinity {
             continue;
         }
-        let (s1, s_lam) = s.split_lambda();
-        let b1 = try_wnaf(&mut wnaf_1[active], &s1, WINDOW_B)?;
-        let bl = try_wnaf(&mut wnaf_lam[active], &s_lam, WINDOW_B)?;
+        let sp = s.split_lambda_u128();
+        let b1 = try_wnaf_u128_zeroed(&mut wnaf_1[active], sp.k1, sp.k1_neg, WINDOW_B)?;
+        let bl = try_wnaf_u128_zeroed(&mut wnaf_lam[active], sp.k2, sp.k2_neg, WINDOW_B)?;
         bits_1[active] = b1;
         bits_lam[active] = bl;
         bits = bits.max(b1).max(bl);

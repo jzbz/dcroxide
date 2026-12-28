@@ -45,23 +45,33 @@ const MAY_DEPEND: [&str; 3] = [
 
 /// The functions of dcrec's `src/` that may name the seam module, `backend`
 /// (file under `src/`, function name).  Each must exist and name it.
-const MAY_USE_SEAM: [(&str, &str); 10] = [
+const MAY_USE_SEAM: [(&str, &str); 15] = [
     ("secp256k1/ecdsa.rs", "verify_detailed"),
+    ("secp256k1/ecdsa.rs", "verify_prepared"),
     ("secp256k1/ecdsa.rs", "verify_batch"),
+    ("secp256k1/ecdsa.rs", "verify_batch_prepared"),
+    ("secp256k1/ecdsa.rs", "verify_batch_each"),
     ("secp256k1/ecdsa.rs", "recover_compact"),
     ("secp256k1/schnorr.rs", "verify"),
+    ("secp256k1/schnorr.rs", "verify_prepared"),
     ("secp256k1/schnorr.rs", "verify_detailed"),
     ("secp256k1/schnorr.rs", "verify_batch"),
     ("secp256k1.rs", "parse"),
+    ("secp256k1.rs", "prepare"),
     ("secp256k1.rs", "is_valid_compressed"),
     ("secp256k1.rs", "from_k256_point"),
     ("secp256k1.rs", "add_public_tweak"),
 ];
 
 /// The structs of dcrec's `src/` whose fields may name the seam's types
-/// (file under `src/`, struct name): the public key holds the seam's key
-/// point.  Each must exist and name it.
-const MAY_NAME_SEAM_TYPE: [(&str, &str); 1] = [("secp256k1.rs", "PublicKey")];
+/// (file under `src/`, struct name): the public key, its prepared table
+/// wrapper, and the batch-check handle hold the seam's types.  Each must
+/// exist and name it.
+const MAY_NAME_SEAM_TYPE: [(&str, &str); 3] = [
+    ("secp256k1.rs", "PublicKey"),
+    ("secp256k1.rs", "PreparedPublicKey"),
+    ("secp256k1/ecdsa.rs", "BatchCheck"),
+];
 
 /// dcrec's signing functions (file under `src/secp256k1/`, function
 /// names), each of which must exist; none is in [`MAY_USE_SEAM`].

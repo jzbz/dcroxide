@@ -196,6 +196,17 @@ pub trait VoteChainView: VersionChainView {
     /// `agenda.activeAnchor` assignment).  The anchor is per chain,
     /// not per view: every later query on any branch consults it.
     fn cache_active_anchor(&self, _agenda_id: &str, _height: i64, _choice_id: &'static str) {}
+
+    /// O(1) cached lookup for one of the statically known consensus agendas
+    /// (indexed by `agendas::known_agenda_slot`), avoiding repeated deployment
+    /// scans and historical-choice validation on every block query.
+    fn resolve_known_agenda<'a>(
+        &self,
+        _slot: usize,
+        _params: &'a Params,
+    ) -> Option<crate::agendas::ConsensusAgenda<'a>> {
+        None
+    }
 }
 
 /// The highest deployment version defined by the network (dcrd

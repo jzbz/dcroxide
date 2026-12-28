@@ -41,12 +41,39 @@ pub(crate) fn chunk_key(bucket: &[u8], p: u8, lvl: u8, last: &Key) -> Vec<u8> {
     key
 }
 
+/// Stack-encoded `B || 'R' || p || lvl` prefix (7 bytes for a 4-byte bucket ID).
+fn level_prefix_buf(bucket: &[u8], p: u8, lvl: u8) -> [u8; 7] {
+    debug_assert_eq!(bucket.len(), 4);
+    [bucket[0], bucket[1], bucket[2], bucket[3], RUN_TAG, p, lvl]
+}
+
+/// Stack-encoded chunk row key `B || 'R' || p || lvl || last || 0xFF`.
+fn chunk_key_buf(bucket: &[u8], p: u8, lvl: u8, last: &Key) -> [u8; CHUNK_KEY_LEN] {
+    debug_assert_eq!(bucket.len(), 4);
+    let mut key = [0u8; CHUNK_KEY_LEN];
+    key[..4].copy_from_slice(bucket);
+    key[4] = RUN_TAG;
+    key[5] = p;
+    key[6] = lvl;
+    key[7..7 + ADDR_KEY_SIZE].copy_from_slice(last);
+    key[7 + ADDR_KEY_SIZE] = ROW_END;
+    key
+}
+
+/// Append a chunk's keys into `out` (reusing its allocation).
+pub(crate) fn encode_chunk_into(keys: &[Key], out: &mut Vec<u8>) {
+    out.clear();
+    out.reserve(keys.len().saturating_mul(ADDR_KEY_SIZE));
+    for key in keys {
+        out.extend_from_slice(key);
+    }
+}
+
 /// A chunk row's value: its keys, concatenated.
+#[cfg(test)]
 pub(crate) fn encode_chunk(keys: &[Key]) -> Vec<u8> {
     let mut value = Vec::with_capacity(keys.len().saturating_mul(ADDR_KEY_SIZE));
-    for key in keys {
-        value.extend_from_slice(key);
-    }
+    encode_chunk_into(keys, &mut value);
     value
 }
 
@@ -239,6 +266,37 @@ pub(crate) fn union(a: &[Key], b: &[Key]) -> Vec<Key> {
     out
 }
 
+/// Single-pass sorted union of three sorted lists, each key once, avoiding
+/// the intermediate `Vec` allocation of `union(&union(a, b), c)`.
+pub(crate) fn union3(a: &[Key], b: &[Key], c: &[Key]) -> Vec<Key> {
+    let mut out = Vec::with_capacity(a.len().saturating_add(b.len()).saturating_add(c.len()));
+    let (mut i, mut j, mut k) = (0usize, 0usize, 0usize);
+    while i < a.len() || j < b.len() || k < c.len() {
+        let mut min_key: Option<&Key> = None;
+        if i < a.len() {
+            min_key = Some(&a[i]);
+        }
+        if j < b.len() && min_key.is_none_or(|m| cmp_keys(&b[j], m).is_lt()) {
+            min_key = Some(&b[j]);
+        }
+        if k < c.len() && min_key.is_none_or(|m| cmp_keys(&c[k], m).is_lt()) {
+            min_key = Some(&c[k]);
+        }
+        let chosen = *min_key.expect("at least one slice is non-empty");
+        out.push(chosen);
+        if i < a.len() && cmp_keys(&a[i], &chosen).is_eq() {
+            i = i.saturating_add(1);
+        }
+        if j < b.len() && cmp_keys(&b[j], &chosen).is_eq() {
+            j = j.saturating_add(1);
+        }
+        if k < c.len() && cmp_keys(&c[k], &chosen).is_eq() {
+            k = k.saturating_add(1);
+        }
+    }
+    out
+}
+
 /// One level of one partition as read inside a flush: the row keys, for
 /// removal, and the keys, checked.
 #[derive(Default)]
@@ -255,28 +313,34 @@ pub(crate) fn read_level(
     p: u8,
     lvl: u8,
 ) -> Result<Level, Error> {
-    let bucket = w.prefix().to_vec();
-    let rows = w.range_prefix(&level_prefix(&bucket, p, lvl))?;
+    let bucket_vec = w.prefix().to_vec();
+    let prefix = if bucket_vec.len() == 4 {
+        level_prefix_buf(&bucket_vec, p, lvl).to_vec()
+    } else {
+        level_prefix(&bucket_vec, p, lvl)
+    };
     let mut level = Level::default();
-    for (row_key, value) in rows {
-        let chunk = decode_chunk(part, Filing::Every, &bucket, &row_key, &value)?;
-        if chunk.p != p || chunk.lvl != lvl {
+    w.for_each_prefix(&prefix, |row_key, value| -> Result<(), Error> {
+        let (chunk_p, chunk_lvl, keys) =
+            check_chunk_slice(part, Filing::Every, &bucket_vec, row_key, value)?;
+        if chunk_p != p || chunk_lvl != lvl {
             return Err(corrupt(format!(
                 "the run row {} is filed under the wrong level",
-                hex(&row_key)
+                hex(row_key)
             )));
         }
-        if let (Some(prev), Some(first)) = (level.keys.last(), chunk.keys.first())
-            && prev >= first
+        if let (Some(prev), Some(first)) = (level.keys.last(), keys.first())
+            && cmp_keys(prev, first).is_ge()
         {
             return Err(corrupt(format!(
                 "the run chunks of partition {p} level {lvl} overlap at {}",
-                hex(&row_key)
+                hex(row_key)
             )));
         }
-        level.keys.extend_from_slice(&chunk.keys);
-        level.rows.push(row_key);
-    }
+        level.keys.extend_from_slice(keys);
+        level.rows.push(row_key.to_vec());
+        Ok(())
+    })??;
     Ok(level)
 }
 
@@ -301,11 +365,18 @@ pub(crate) fn write_level(
     let bucket = w.prefix().to_vec();
     let mut at = 0usize;
     let sizes = chunk_sizes(keys.len());
+    let mut val_buf = Vec::with_capacity(CHUNK.saturating_mul(ADDR_KEY_SIZE));
     for &size in &sizes {
         let end = at.saturating_add(size);
         let chunk = &keys[at..end];
         let last = chunk.last().expect("chunk sizes are positive");
-        w.insert(&chunk_key(&bucket, p, lvl, last), &encode_chunk(chunk))?;
+        encode_chunk_into(chunk, &mut val_buf);
+        if bucket.len() == 4 {
+            let key_buf = chunk_key_buf(&bucket, p, lvl, last);
+            w.insert(&key_buf, &val_buf)?;
+        } else {
+            w.insert(&chunk_key(&bucket, p, lvl, last), &val_buf)?;
+        }
         at = end;
     }
     Ok(sizes.len())

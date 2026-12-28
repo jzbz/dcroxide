@@ -135,6 +135,16 @@ fn put_ticket(t: &mut Immutable, k: Key, v: Value) -> Result<(), RuleError> {
     }
 }
 
+/// [`put_ticket`] using the single-pass monotonic fast path for maturing
+/// tickets whose height is at least every existing live ticket's height.
+fn put_ticket_monotonic(t: &mut Immutable, k: Key, v: Value) -> Result<(), RuleError> {
+    if t.put_new_monotonic_in_place(k, v) {
+        Ok(())
+    } else {
+        Err(duplicate_ticket(k))
+    }
+}
+
 /// [`safe_delete`] made in the treap itself, returning the value the
 /// ticket held: a refused ticket leaves the treap as it was.
 fn delete_ticket(t: &mut Immutable, k: &Key) -> Result<Value, RuleError> {
@@ -242,6 +252,17 @@ impl ParentRestore {
         )
     }
 
+    /// Recycle the parent's four owned per-block vectors into `scratch` once
+    /// the child block has committed and rollback is no longer needed.
+    pub fn recycle_into(self, scratch: &mut ConnectScratch) {
+        scratch.recycle(
+            self.database_undo_update,
+            self.database_block_tickets,
+            self.next_winners,
+            self.moves,
+        );
+    }
+
     /// The parent node from the child's treaps, with the recorded moves
     /// undone.
     fn undo_moves(
@@ -283,6 +304,54 @@ impl ParentRestore {
             next_winners: self.next_winners,
             final_state: self.final_state,
             params,
+        }
+    }
+}
+
+/// Reusable owned `Vec` buffers cycled across consecutive
+/// [`Node::connect_in_place_with_scratch`] calls via
+/// [`ParentRestore::recycle_into`], eliminating 4 heap alloc/free cycles per
+/// block with zero lifetime or aliasing hazards.
+#[derive(Debug, Default)]
+pub struct ConnectScratch {
+    undo: Vec<UndoTicketData>,
+    block_tickets: Vec<Hash>,
+    next_winners: Vec<Hash>,
+    moves: Vec<TicketMove>,
+}
+
+impl ConnectScratch {
+    /// Maximum capacity retained per recycled buffer so an unusually busy
+    /// block does not pin excess heap memory indefinitely.
+    const MAX_RETAINED_CAP: usize = 4096;
+
+    /// Create an empty scratch buffer set.
+    pub fn new() -> Self {
+        Self::default()
+    }
+
+    fn recycle(
+        &mut self,
+        mut undo: Vec<UndoTicketData>,
+        mut block_tickets: Vec<Hash>,
+        mut next_winners: Vec<Hash>,
+        mut moves: Vec<TicketMove>,
+    ) {
+        undo.clear();
+        if undo.capacity() <= Self::MAX_RETAINED_CAP {
+            self.undo = undo;
+        }
+        block_tickets.clear();
+        if block_tickets.capacity() <= Self::MAX_RETAINED_CAP {
+            self.block_tickets = block_tickets;
+        }
+        next_winners.clear();
+        if next_winners.capacity() <= Self::MAX_RETAINED_CAP {
+            self.next_winners = next_winners;
+        }
+        moves.clear();
+        if moves.capacity() <= Self::MAX_RETAINED_CAP {
+            self.moves = moves;
         }
     }
 }
@@ -698,6 +767,28 @@ impl Node {
         revoked_tickets: &[Hash],
         new_tickets: &[Hash],
     ) -> Result<(Node, ParentRestore), Box<InPlaceRefusal>> {
+        let mut scratch = ConnectScratch::new();
+        self.connect_in_place_with_scratch(
+            &mut scratch,
+            lottery_iv,
+            tickets_voted,
+            revoked_tickets,
+            new_tickets,
+        )
+    }
+
+    /// [`Self::connect_in_place`] reusing pre-allocated per-block vectors from
+    /// `scratch`.  On success, the caller can return the parent's vectors to
+    /// `scratch` via [`ParentRestore::recycle_into`] once rollback is no longer
+    /// needed.
+    pub fn connect_in_place_with_scratch(
+        self,
+        scratch: &mut ConnectScratch,
+        lottery_iv: Hash,
+        tickets_voted: &[Hash],
+        revoked_tickets: &[Hash],
+        new_tickets: &[Hash],
+    ) -> Result<(Node, ParentRestore), Box<InPlaceRefusal>> {
         let Node {
             height,
             live_tickets,
@@ -709,14 +800,21 @@ impl Node {
             final_state,
             params,
         } = self;
+        let mut undo_buf = core::mem::take(&mut scratch.undo);
+        undo_buf.clear();
+        let mut tickets_buf = core::mem::take(&mut scratch.block_tickets);
+        tickets_buf.clear();
+        tickets_buf.extend_from_slice(new_tickets);
+        let mut winners_buf = core::mem::take(&mut scratch.next_winners);
+        winners_buf.clear();
         let mut connected = Node {
             height: height.wrapping_add(1),
             live_tickets,
             missed_tickets,
             revoked_tickets: revoked,
-            database_undo_update: Vec::new(),
-            database_block_tickets: new_tickets.to_vec(),
-            next_winners: Vec::new(),
+            database_undo_update: undo_buf,
+            database_block_tickets: tickets_buf,
+            next_winners: winners_buf,
             final_state: [0u8; 6],
             params,
         };
@@ -724,8 +822,12 @@ impl Node {
             clippy::arithmetic_side_effects,
             reason = "the lengths of three in-memory slices, which cannot overflow usize"
         )]
-        let moves =
-            Vec::with_capacity(next_winners.len() + revoked_tickets.len() + new_tickets.len());
+        let moves_need = next_winners.len() + revoked_tickets.len() + new_tickets.len();
+        let mut moves = core::mem::take(&mut scratch.moves);
+        moves.clear();
+        if moves.capacity() < moves_need {
+            moves.reserve(moves_need);
+        }
         let mut restore = ParentRestore {
             height,
             database_undo_update,
@@ -895,7 +997,7 @@ impl Node {
         for new_ticket in new_tickets {
             let k = new_ticket.0;
             let v = Value::new(self.height);
-            put_ticket(&mut self.live_tickets, k, v)?;
+            put_ticket_monotonic(&mut self.live_tickets, k, v)?;
             record(&mut moves, Move::Bought, k, v);
             self.database_undo_update.push(undo_entry(*new_ticket, v));
         }

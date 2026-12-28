@@ -296,6 +296,10 @@ pub struct UtxoCacheMap {
     /// Bitmask of shards that may contain modified entries since the last flush.
     #[cfg(feature = "std")]
     dirty_shards: u64,
+    /// Bitmask of shards that may contain `None` tombstones, spent entries, or
+    /// fresh entries needing eviction/bit clearing on a non-evicting flush.
+    #[cfg(feature = "std")]
+    tombstone_shards: u64,
     #[cfg(not(feature = "std"))]
     entries: BTreeMap<UtxoKey, Option<UtxoEntry>>,
     #[cfg(not(feature = "std"))]
@@ -328,6 +332,7 @@ impl Default for UtxoCacheMap {
                 len: 0,
                 removed_since_compact: [0; UTXO_CACHE_SHARDS],
                 dirty_shards: 0,
+                tombstone_shards: 0,
             }
         }
         #[cfg(not(feature = "std"))]
@@ -416,6 +421,7 @@ impl UtxoCacheMap {
             let idx = self.shard_index(key);
             let slot = self.shards[idx].get_mut(&UtxoKey(*key))?;
             self.dirty_shards |= 1u64 << idx;
+            self.tombstone_shards |= 1u64 << idx;
             Some(slot)
         }
         #[cfg(not(feature = "std"))]
@@ -441,6 +447,9 @@ impl UtxoCacheMap {
             if is_dirty {
                 self.dirty_shards |= 1u64 << idx;
             }
+            if entry.as_ref().is_none_or(|e| e.is_spent() || e.is_fresh()) {
+                self.tombstone_shards |= 1u64 << idx;
+            }
             let prev = self.shards[idx].insert(UtxoKey(key), entry);
             if prev.is_none() {
                 self.len = self.len.saturating_add(1);
@@ -464,6 +473,7 @@ impl UtxoCacheMap {
         {
             let idx = self.shard_index(&key);
             self.dirty_shards |= 1u64 << idx;
+            self.tombstone_shards |= 1u64 << idx;
             match self.shards[idx].entry(UtxoKey(key)) {
                 UtxoKeyMapEntry::Occupied(slot) => slot.into_mut(),
                 UtxoKeyMapEntry::Vacant(slot) => {
@@ -494,6 +504,9 @@ impl UtxoCacheMap {
                 let val = entry();
                 if val.as_ref().is_some_and(UtxoEntry::is_modified) {
                     self.dirty_shards |= 1u64 << idx;
+                }
+                if val.as_ref().is_none_or(|e| e.is_spent() || e.is_fresh()) {
+                    self.tombstone_shards |= 1u64 << idx;
                 }
                 self.len = self.len.saturating_add(1);
                 slot.insert(val);
@@ -539,6 +552,7 @@ impl UtxoCacheMap {
         #[cfg(feature = "std")]
         {
             self.dirty_shards = 0;
+            self.tombstone_shards = 0;
         }
         #[cfg(not(feature = "std"))]
         {
@@ -593,6 +607,52 @@ impl UtxoCacheMap {
                 // live entries (minimum 32) or when it empties completely,
                 // amortizing compaction across single-block caught-up flushes
                 // while still preventing hashbrown tombstone buildup.
+                if (after == 0 && before > 0) || *removed >= (after / 16).max(32) {
+                    let mut fresh =
+                        UtxoKeyMap::with_capacity_and_hasher(after, shard.hasher().clone());
+                    fresh.extend(shard.drain());
+                    *shard = fresh;
+                    *removed = 0;
+                }
+            }
+            self.len = total_len;
+        }
+        #[cfg(not(feature = "std"))]
+        {
+            self.entries.retain(keep);
+        }
+    }
+
+    /// Like [`Self::retain_and_compact`], but under `std` visits only shards
+    /// that may contain modified entries, fresh entries, spent entries, or
+    /// `None` tombstones (`dirty_shards | tombstone_shards`).  Used when
+    /// `eviction_height == 0` so steady-state single-block flushes skip
+    /// untouched shards.
+    pub(crate) fn retain_dirty_and_compact(
+        &mut self,
+        #[cfg_attr(not(feature = "std"), allow(unused_mut))] mut keep: impl FnMut(
+            &UtxoKey,
+            &mut Option<UtxoEntry>,
+        ) -> bool,
+    ) {
+        #[cfg(feature = "std")]
+        {
+            let mut bits = self.dirty_shards | self.tombstone_shards;
+            if bits == 0 {
+                return;
+            }
+            let mut total_len = self.len;
+            while bits != 0 {
+                let idx = bits.trailing_zeros() as usize;
+                bits &= bits.wrapping_sub(1);
+                let shard = &mut self.shards[idx];
+                let removed = &mut self.removed_since_compact[idx];
+                let before = shard.len();
+                shard.retain(|k, v| keep(k, v));
+                let after = shard.len();
+                let evicted = before.saturating_sub(after);
+                total_len = total_len.saturating_sub(evicted);
+                *removed = removed.saturating_add(evicted);
                 if (after == 0 && before > 0) || *removed >= (after / 16).max(32) {
                     let mut fresh =
                         UtxoKeyMap::with_capacity_and_hasher(after, shard.hasher().clone());
@@ -682,10 +742,19 @@ struct AcceptedHashes {
     block: Arc<MsgBlock>,
     tx_hashes: Arc<BlockTxHashes>,
     block_hash: Hash,
+    lottery_iv: Option<Hash>,
     sig_ops: Option<BlockSigOps>,
     tx_types: Arc<BlockTxTypes>,
     reg_outputs_stake_op_clean: Option<(bool, bool)>,
     speculative_filter: Option<Arc<SpeculativeFilter>>,
+}
+
+/// Reusable scratch buffers for [`Chain::fetch_utxo_entries_into`].
+#[derive(Default)]
+struct UtxoFetchScratch {
+    missing: Vec<usize>,
+    miss_outpoints: Vec<OutPoint>,
+    fetched: Vec<Option<UtxoEntry>>,
 }
 
 /// A committed filter as the chain's recent window shares it
@@ -952,6 +1021,10 @@ pub struct Chain {
     accepted_tx_hashes: Option<AcceptedHashes>,
     /// The buffers each attached block fills, kept between blocks.
     attach_scratch: AttachScratch,
+    /// Reusable scratch buffers for batched UTXO cache-miss lookups.
+    utxo_fetch_scratch: RefCell<UtxoFetchScratch>,
+    /// Reusable scratch buffers for in-place stake-node connection.
+    stake_connect_scratch: dcroxide_stake::ticketnode::ConnectScratch,
     /// How many connects hashed their block's transactions again
     /// because the block was not the one being processed: the other
     /// blocks a reorganization attaches, a block linked by a later
@@ -1422,6 +1495,8 @@ impl Chain {
             recent_merkle_checks: LruHashSet::new(MERKLE_CHECK_CACHE_SIZE),
             accepted_tx_hashes: None,
             attach_scratch: AttachScratch::default(),
+            utxo_fetch_scratch: RefCell::new(UtxoFetchScratch::default()),
+            stake_connect_scratch: dcroxide_stake::ticketnode::ConnectScratch::default(),
             tx_hash_recomputes: 0,
             arrivals_hashed: 0,
             arrivals_checked: 0,
@@ -1941,6 +2016,7 @@ impl Chain {
         let genesis_hash = params.genesis_block.header.block_hash();
         let mut first = true;
         let mut last_node: Option<NodeId> = None;
+        let mut active_chain: Vec<NodeId> = Vec::new();
         chaindb::db_load_block_index_with_hashes(tx, |key_hash, entry| {
             let key_hash = key_hash.unwrap_or_else(|| entry.header.block_hash());
             debug_assert_eq!(
@@ -1959,6 +2035,9 @@ impl Chain {
                     ));
                 }
                 last_node = self.index.lookup_node(&genesis_hash);
+                if let Some(gen_id) = last_node {
+                    active_chain.push(gen_id);
+                }
                 return Ok(());
             }
             // Rows arrive in height order, so the previous one is very
@@ -1974,9 +2053,16 @@ impl Chain {
                         ))
                     })?,
             };
-            let node = self
-                .store
-                .new_node_with_hash(&entry.header, key_hash, Some(parent));
+            let node = self.store.new_node_with_hash_and_chain(
+                &entry.header,
+                key_hash,
+                Some(parent),
+                &active_chain,
+            );
+            let h = usize::try_from(self.store.node(node).height).unwrap_or(usize::MAX);
+            if h == active_chain.len() && active_chain.last().copied() == Some(parent) {
+                active_chain.push(node);
+            }
             {
                 // Only the votes come back from the row.  The voted and
                 // revoked tickets stay unpopulated, exactly as dcrd's
@@ -3107,30 +3193,61 @@ impl Chain {
     fn utxo_flush_finish(&mut self, eviction_height: u32, last_flush_hash: Hash) {
         let mut total = self.utxo_total_entry_size.get();
         let retain_tickets = eviction_height != 0 && self.utxo_cache_max_bytes > 1;
-        self.utxo_cache.get_mut().retain_and_compact(|_, entry| {
-            let evict = match entry {
-                None => true,
-                Some(e) => {
-                    e.is_spent()
-                        || (e.block_height() < i64::from(eviction_height)
-                            && !(retain_tickets && e.ticket_minimal_outputs_data().is_some()))
+        let cache = self.utxo_cache.get_mut();
+        if eviction_height == 0 {
+            cache.retain_dirty_and_compact(|_, entry| {
+                let evict = match entry {
+                    None => true,
+                    Some(e) => e.is_spent(),
+                };
+                if evict {
+                    if let Some(e) = entry {
+                        total = total.saturating_sub(utxo_entry_size(e));
+                    }
+                    return false;
                 }
-            };
-            if evict {
                 if let Some(e) = entry {
-                    total = total.saturating_sub(utxo_entry_size(e));
+                    e.set_state_bits(
+                        e.state_bits()
+                            & !(crate::utxoentry::UTXO_STATE_MODIFIED
+                                | crate::utxoentry::UTXO_STATE_FRESH),
+                    );
                 }
-                return false;
-            }
-            if let Some(e) = entry {
-                e.set_state_bits(
-                    e.state_bits()
-                        & !(crate::utxoentry::UTXO_STATE_MODIFIED
-                            | crate::utxoentry::UTXO_STATE_FRESH),
-                );
-            }
-            true
-        });
+                true
+            });
+            #[cfg(test)]
+            debug_assert!(
+                cache.iter().all(|(_, entry)| entry
+                    .as_ref()
+                    .is_some_and(|e| !e.is_spent() && !e.is_modified() && !e.is_fresh())),
+                "retain_dirty_and_compact missed a spent/tombstone/modified/fresh entry"
+            );
+        } else {
+            cache.retain_and_compact(|_, entry| {
+                let evict = match entry {
+                    None => true,
+                    Some(e) => {
+                        e.is_spent()
+                            || (e.block_height() < i64::from(eviction_height)
+                                && !(retain_tickets && e.ticket_minimal_outputs_data().is_some()))
+                    }
+                };
+                if evict {
+                    if let Some(e) = entry {
+                        total = total.saturating_sub(utxo_entry_size(e));
+                    }
+                    return false;
+                }
+                if let Some(e) = entry {
+                    e.set_state_bits(
+                        e.state_bits()
+                            & !(crate::utxoentry::UTXO_STATE_MODIFIED
+                                | crate::utxoentry::UTXO_STATE_FRESH),
+                    );
+                }
+                true
+            });
+        }
         if retain_tickets && total >= self.utxo_cache_max_bytes {
             self.utxo_cache.get_mut().retain_and_compact(|_, entry| {
                 let evict = match entry {
@@ -3555,7 +3672,8 @@ impl Chain {
         // borrow across the pass; the counters update in bulk after).
         results.clear();
         results.reserve(outpoints.len());
-        let mut missing: Vec<usize> = Vec::new();
+        let mut scratch = self.utxo_fetch_scratch.borrow_mut();
+        scratch.missing.clear();
         {
             let cache = self.utxo_cache.borrow();
             for (i, op) in outpoints.iter().enumerate() {
@@ -3572,7 +3690,7 @@ impl Chain {
                         }));
                     }
                     None => {
-                        missing.push(i);
+                        scratch.missing.push(i);
                         results.push(None);
                     }
                 }
@@ -3581,14 +3699,14 @@ impl Chain {
         self.utxo_cache_misses.set(
             self.utxo_cache_misses
                 .get()
-                .wrapping_add(missing.len() as u64),
+                .wrapping_add(scratch.missing.len() as u64),
         );
         self.utxo_cache_hits.set(
             self.utxo_cache_hits
                 .get()
-                .wrapping_add((outpoints.len().wrapping_sub(missing.len())) as u64),
+                .wrapping_add((outpoints.len().wrapping_sub(scratch.missing.len())) as u64),
         );
-        if missing.is_empty() {
+        if scratch.missing.is_empty() {
             return;
         }
 
@@ -3596,27 +3714,32 @@ impl Chain {
         // (or the in-memory map for the pure-memory test chains),
         // with [`Self::backend_fetch_entry`]'s exact panic semantics
         // for corruption and read failures.
-        let miss_outpoints: Vec<OutPoint> = missing.iter().map(|&i| outpoints[i]).collect();
-        let fetched: Vec<Option<UtxoEntry>> = match &self.db {
+        let UtxoFetchScratch {
+            missing,
+            miss_outpoints,
+            fetched,
+        } = &mut *scratch;
+        miss_outpoints.clear();
+        miss_outpoints.extend(missing.iter().map(|&i| outpoints[i]));
+        fetched.clear();
+        match &self.db {
             Some(db) => {
-                let mut fetched = Vec::new();
                 db.view(|tx| {
-                    fetched = crate::chaindb::db_fetch_utxo_entries(tx, &miss_outpoints)
+                    crate::chaindb::db_fetch_utxo_entries_into(tx, miss_outpoints, fetched)
                         .expect("corrupt utxo backend entry");
                     Ok(())
                 })
                 .expect("utxo backend read");
-                fetched
             }
-            None => miss_outpoints
-                .iter()
-                .map(|op| {
+            None => {
+                fetched.reserve(miss_outpoints.len());
+                fetched.extend(miss_outpoints.iter().map(|op| {
                     self.utxo_backend
                         .get(&(op.hash.0, op.index, op.tree))
                         .cloned()
-                })
-                .collect(),
-        };
+                }));
+            }
+        }
 
         // Cache each fetched entry (or its absence) and fill in the
         // result slots, exactly as the per-outpoint path does.  A
@@ -3625,7 +3748,7 @@ impl Chain {
         // present from an earlier duplicate in this same loop, since
         // the first pass saw it missing.
         let mut cache = self.utxo_cache.borrow_mut();
-        for (&i, entry) in missing.iter().zip(fetched) {
+        for (&i, entry) in missing.iter().zip(fetched.drain(..)) {
             let op = &outpoints[i];
             let key = (op.hash.0, op.index, op.tree);
             if cache.insert_if_vacant(key, || entry.clone())
@@ -4299,6 +4422,7 @@ impl Chain {
     fn fetch_stake_node_taking_parent(
         &mut self,
         node: NodeId,
+        precomputed_iv: Option<Hash>,
         params: &Params,
     ) -> Result<(Arc<StakeNode>, Option<ParentRestore>), dcroxide_stake::RuleError> {
         let parent = match self.store.node(node).parent {
@@ -4324,10 +4448,21 @@ impl Chain {
                 return Ok((self.fetch_stake_node(node, params)?, None));
             }
         };
+        let iv = match precomputed_iv {
+            Some(iv) => {
+                debug_assert_eq!(
+                    iv,
+                    self.store.lottery_iv(node),
+                    "precomputed lottery_iv disagreed with node header"
+                );
+                iv
+            }
+            None => self.store.lottery_iv(node),
+        };
         let n = self.store.node(node);
         let new_tickets = n.new_tickets.as_deref().expect("new tickets loaded");
-        let iv = self.store.lottery_iv(node);
-        match parent_stake_node.connect_in_place(
+        match parent_stake_node.connect_in_place_with_scratch(
+            &mut self.stake_connect_scratch,
             iv,
             &n.tickets_voted,
             &n.tickets_revoked,
@@ -4721,7 +4856,7 @@ impl Chain {
             view,
             &stxos,
             num_spent_outputs,
-            filter,
+            Arc::new(filter),
             None,
             params,
         )
@@ -4747,7 +4882,7 @@ impl Chain {
         view: &mut UtxoView,
         stxos: &[SpentTxOut],
         num_spent_outputs: usize,
-        filter: FilterV2,
+        filter: SharedFilter,
         filter_hash: Option<Hash>,
         params: &Params,
     ) -> Result<(), RuleError> {
@@ -4796,8 +4931,9 @@ impl Chain {
         // header moves only on a header's acceptance, a block marked
         // invalid or reconsidered, or the load at startup, never in a connect.
         let prunes_parent = self.connect_prunes_parent(node);
+        let precomputed_iv = self.accepted_block_lottery_iv(block);
         let (stake_node, parent_restore) = if prunes_parent {
-            self.fetch_stake_node_taking_parent(node, params)
+            self.fetch_stake_node_taking_parent(node, precomputed_iv, params)
         } else {
             self.fetch_stake_node(node, params)
                 .map(|stake_node| (stake_node, None))
@@ -4822,12 +4958,15 @@ impl Chain {
         // needs its stake node: every later fetch starts from it.  When
         // the block's node was made of the parent's, the parent's is
         // rebuilt from it; the block's stays in the index, as it does
-        // when it was made of a copy.
-        if connected.is_err()
-            && let Some(restore) = parent_restore
-        {
-            let parent_stake_node = restore.rebuild(&stake_node);
-            self.store.node_mut(parent_id).stake_node = Some(Arc::new(parent_stake_node));
+        // when it was made of a copy.  On success, recycle the restore's
+        // buffers into `stake_connect_scratch` for the next block.
+        if let Some(restore) = parent_restore {
+            if connected.is_err() {
+                let parent_stake_node = restore.rebuild(&stake_node);
+                self.store.node_mut(parent_id).stake_node = Some(Arc::new(parent_stake_node));
+            } else {
+                restore.recycle_into(&mut self.stake_connect_scratch);
+            }
         }
         connected
     }
@@ -4847,7 +4986,7 @@ impl Chain {
         tx_hashes: Arc<BlockTxHashes>,
         view: &mut UtxoView,
         stxos: &[SpentTxOut],
-        filter: FilterV2,
+        filter: SharedFilter,
         filter_hash: Option<Hash>,
         params: &Params,
         check_tx_flags: crate::validate::AgendaFlags,
@@ -4935,7 +5074,6 @@ impl Chain {
         // leaves no partially-mutated mirror state behind.
         let serialized_journal =
             crate::chainio::serialize_spend_journal_entry(stxos).unwrap_or_default();
-        let filter = Arc::new(filter);
         // The treasury account and spend rows when the agenda is active
         // (dcrd `connectBlock` taking the flag once at `chain.go:602`).
         // Computed before the transaction opens and published after it
@@ -5277,7 +5415,7 @@ impl Chain {
         view: &UtxoView,
     ) -> Result<FilterV2, RuleError> {
         self.load_or_create_filter_with_hash_and_speculative(block, None, None, None, None, view)
-            .map(|(f, _)| f)
+            .map(|(f, _)| Arc::unwrap_or_clone(f))
     }
 
     /// [`Self::load_or_create_filter`] given the block's hash, transaction
@@ -5290,7 +5428,7 @@ impl Chain {
         journal: Option<(&[SpentTxOut], &crate::journalscripts::BlockJournalStarts)>,
         speculative: Option<&SpeculativeFilter>,
         view: &UtxoView,
-    ) -> Result<(FilterV2, Option<Hash>), RuleError> {
+    ) -> Result<(SharedFilter, Option<Hash>), RuleError> {
         let block_hash = match block_hash {
             Some(block_hash) => {
                 crate::validate::debug_assert_block_hash(&block.header, block_hash);
@@ -5299,7 +5437,7 @@ impl Chain {
             None => block.header.block_hash(),
         };
         if let Some(filter) = self.filters.get(&block_hash.0) {
-            return Ok((FilterV2::clone(filter), None));
+            return Ok((Arc::clone(filter), None));
         }
         let built = match tx_types {
             Some(tx_types) => {
@@ -5880,7 +6018,7 @@ impl Chain {
     ) -> Result<bool, RuleError> {
         let leaves = BlockMerkleLeaves::compute(block);
         self.check_block_data_preconditions_with_leaves(
-            block, &leaves, None, None, prev_node, params,
+            block, &leaves, None, None, None, prev_node, params,
         )
     }
 
@@ -5894,11 +6032,13 @@ impl Chain {
     /// holds it, the key a proven commitment is recorded under (dcrd
     /// `block.Hash()`, `validate.go:2031`).  Without it the header is
     /// hashed here once the commitment is proven.
+    #[allow(clippy::too_many_arguments)]
     fn check_block_data_preconditions_with_leaves(
         &mut self,
         block: &MsgBlock,
         leaves: &BlockMerkleLeaves,
         roots: Option<&BlockMerkleRoots>,
+        combined_root: Option<Hash>,
         block_hash: Option<&Hash>,
         prev_node: Option<NodeId>,
         params: &Params,
@@ -5906,10 +6046,11 @@ impl Chain {
         if let Some(block_hash) = block_hash {
             crate::validate::debug_assert_block_hash(&block.header, block_hash);
         }
-        let proven = crate::validate::check_block_data_preconditions_with_leaves(
+        let proven = crate::validate::check_block_data_preconditions_with_roots(
             block,
             leaves,
             roots,
+            combined_root,
             || {
                 self.is_agenda_active_positional_by_id(
                     prev_node,
@@ -6091,6 +6232,7 @@ impl Chain {
             }
         }
         let sig_ops = arriving.hashed().map(|hashed| *hashed.sig_ops());
+        let lottery_iv = arriving.hashed().map(HashedBlock::lottery_iv);
         let pre_tx_types = arriving
             .hashed()
             .map(|hashed| Arc::clone(hashed.tx_types()));
@@ -6120,6 +6262,7 @@ impl Chain {
                 block: Arc::clone(&mirrored),
                 tx_hashes: Arc::clone(tx_hashes),
                 block_hash,
+                lottery_iv,
                 sig_ops,
                 tx_types,
                 reg_outputs_stake_op_clean,
@@ -6419,23 +6562,25 @@ impl Chain {
         // below then compares with the header in place of building the
         // trees; for any other block it builds them, as it compares.
         let computed_leaves;
-        let (tx_hashes, merkle_leaves, merkle_roots) = match arriving.hashed() {
+        let (tx_hashes, merkle_leaves, merkle_roots, combined_root) = match arriving.hashed() {
             Some(hashed) => (
                 Arc::clone(hashed.tx_hashes()),
                 hashed.merkle_leaves(),
                 Some(hashed.merkle_roots()),
+                Some(hashed.combined_merkle_root()),
             ),
             None => {
                 let (tx_hashes, leaves) = BlockTxHashes::compute_with_merkle_leaves(block);
                 self.arrivals_hashed = self.arrivals_hashed.wrapping_add(1);
                 computed_leaves = leaves;
-                (Arc::new(tx_hashes), &computed_leaves, None)
+                (Arc::new(tx_hashes), &computed_leaves, None, None)
             }
         };
         let data_commit_proven = match self.check_block_data_preconditions_with_leaves(
             block,
             merkle_leaves,
             merkle_roots,
+            combined_root,
             Some(&hash),
             parent,
             params,
@@ -7471,6 +7616,13 @@ impl Chain {
             Some(accepted) if Arc::ptr_eq(&accepted.block, block) => {
                 accepted.reg_outputs_stake_op_clean
             }
+            _ => None,
+        }
+    }
+
+    fn accepted_block_lottery_iv(&self, block: &Arc<MsgBlock>) -> Option<Hash> {
+        match &self.accepted_tx_hashes {
+            Some(accepted) if Arc::ptr_eq(&accepted.block, block) => accepted.lottery_iv,
             _ => None,
         }
     }
@@ -12669,6 +12821,7 @@ mod tests {
             block: Arc::clone(&arc_a),
             tx_hashes: Arc::clone(&filed),
             block_hash: hash_a,
+            lottery_iv: None,
             sig_ops: Some(counts_a),
             tx_types: Arc::clone(&types_a),
             reg_outputs_stake_op_clean: None,
@@ -12770,6 +12923,7 @@ mod tests {
             block: Arc::clone(&arc_a),
             tx_hashes: Arc::clone(&filed),
             block_hash: hash_a,
+            lottery_iv: None,
             sig_ops: None,
             tx_types: Arc::clone(&types_a),
             reg_outputs_stake_op_clean: None,
@@ -12820,7 +12974,7 @@ mod tests {
             &mut view,
             &[],
             0,
-            filter,
+            Arc::new(filter),
             None,
             &params,
         );
@@ -12893,7 +13047,7 @@ mod tests {
             &mut view,
             &[],
             count,
-            filter,
+            Arc::new(filter),
             None,
             &params,
         );
@@ -12916,7 +13070,7 @@ mod tests {
             &mut view,
             &vec![SpentTxOut::default(); count + 1],
             count + 1,
-            filter,
+            Arc::new(filter),
             None,
             &params,
         );
@@ -13595,7 +13749,7 @@ mod tests {
                 )
             });
             let (made, restore) = chain
-                .fetch_stake_node_taking_parent(tip, &params)
+                .fetch_stake_node_taking_parent(tip, None, &params)
                 .expect("connect");
             let kept = chain.store.node(tip).stake_node.as_ref().expect("kept");
             assert!(Arc::ptr_eq(&made, kept));
@@ -13745,7 +13899,7 @@ mod tests {
                             .expect("loaded"),
                     )
                 });
-                let error = match chain.fetch_stake_node_taking_parent(tip, &params) {
+                let error = match chain.fetch_stake_node_taking_parent(tip, None, &params) {
                     Ok(_) => panic!("block {number}: {kind:?} accepted"),
                     Err(error) => error,
                 };

@@ -1116,3 +1116,47 @@ fn batch_inv_ecmult_batch_and_affine_y_is_odd_match_scalar_paths() {
         }
     }
 }
+
+/// `PreparedPoint` + `ecmult_prepared_var` matches `ecmult_var` across
+/// general, zero-scalar, cancellation-to-infinity, and boundary scalars.
+#[test]
+fn prepared_point_matches_ecmult_var() {
+    let mut r = SplitMix64(0x7072_6570_6172_6564);
+    let mut walk = Walk::new(&mut r);
+    for _ in 0..32 {
+        let kp = walk.next(&mut r);
+        let g = ge_from_k(&kp);
+        let aff = crate::Affine::from_be_coordinates(&g.x.get_b32(), &g.y.get_b32())
+            .expect("valid affine");
+        let prep = aff.prepare();
+        let a = rand_scalar(&mut r);
+        let b = rand_scalar(&mut r);
+        let cases = [
+            (a, b),
+            (Scalar::ZERO, b),
+            (a, Scalar::ZERO),
+            (Scalar::ZERO, Scalar::ZERO),
+            (Scalar::ONE, Scalar::ONE),
+            (-Scalar::ONE, -Scalar::ONE),
+            (crate::scalar::LAMBDA, b),
+        ];
+        for (na, ng) in cases {
+            let want = crate::ecmult_var(&aff, &na, &ng)
+                .expect("ecmult_var")
+                .to_affine_var()
+                .expect("to_affine");
+            let got = crate::ecmult_prepared_var(&prep, &na, &ng)
+                .expect("ecmult_prepared_var")
+                .to_affine_var()
+                .expect("to_affine");
+            assert_eq!(got, want, "prepared mismatch for na={na:?} ng={ng:?}");
+        }
+    }
+    // Exact cancellation to infinity: k*G + (-k)*G = O.
+    let g_aff =
+        crate::Affine::from_be_coordinates(&G.x.get_b32(), &G.y.get_b32()).expect("generator");
+    let g_prep = g_aff.prepare();
+    let k = rand_scalar(&mut r);
+    let cancelled = crate::ecmult_prepared_var(&g_prep, &k, &-k).expect("prepared cancel");
+    assert!(cancelled.is_infinity());
+}

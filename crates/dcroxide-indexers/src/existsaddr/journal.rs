@@ -12,7 +12,9 @@
 use dcroxide_database::{Error, FlushWriter, Transaction};
 
 use super::policy::{CHUNK, PARTITIONS};
-use super::runs::{check_keys, encode_chunk, hex};
+#[cfg(test)]
+use super::runs::encode_chunk;
+use super::runs::{check_keys, encode_chunk_into, hex};
 use super::{Key, cmp_keys, corrupt};
 
 /// Keys a flush gathers before it sorts and writes them: 256 full rows,
@@ -75,6 +77,7 @@ pub(crate) struct Appender {
     rows: u32,
     keys: u64,
     batch: Vec<Key>,
+    val_buf: Vec<u8>,
 }
 
 impl Appender {
@@ -86,6 +89,7 @@ impl Appender {
             rows: 0,
             keys: 0,
             batch: Vec::new(),
+            val_buf: Vec::new(),
         }
     }
 
@@ -109,11 +113,21 @@ impl Appender {
     fn write_batch(&mut self, w: &mut FlushWriter<'_, '_>) -> Result<(), Error> {
         self.batch.sort_unstable_by(cmp_keys);
         debug_assert!(self.batch.windows(2).all(|pair| pair[0] < pair[1]));
+        let mut key_buf = [0u8; JOURNAL_KEY_LEN];
+        let use_stack = self.bucket.len() == 4;
+        if use_stack {
+            key_buf[..4].copy_from_slice(&self.bucket);
+            key_buf[4] = JOURNAL_TAG;
+            key_buf[5..9].copy_from_slice(&self.jseq.to_be_bytes());
+        }
         for row in self.batch.chunks(CHUNK) {
-            w.insert(
-                &row_key(&self.bucket, self.jseq, self.rows),
-                &encode_chunk(row),
-            )?;
+            encode_chunk_into(row, &mut self.val_buf);
+            if use_stack {
+                key_buf[9..13].copy_from_slice(&self.rows.to_be_bytes());
+                w.insert(&key_buf, &self.val_buf)?;
+            } else {
+                w.insert(&row_key(&self.bucket, self.jseq, self.rows), &self.val_buf)?;
+            }
             self.rows = self
                 .rows
                 .checked_add(1)

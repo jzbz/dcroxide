@@ -183,6 +183,7 @@ impl Scalar {
     }
 
     /// The limbs, little-endian.
+    #[cfg(test)]
     #[inline(always)]
     #[must_use]
     pub(crate) const fn limbs(&self) -> &[u64; 4] {
@@ -206,6 +207,7 @@ impl Scalar {
 
     /// `scalar_get_bits_limb32` (scalar_4x64_impl.h:41-48): `count` bits
     /// at `offset`, within one 32-bit-aligned word.
+    #[cfg(test)]
     #[inline(always)]
     #[must_use]
     #[allow(
@@ -395,6 +397,7 @@ impl Scalar {
     /// flag where the C masks: adds 2^bit when `flag`.  The sum must stay
     /// below 2^256 (and below N, as `verify` checks), which
     /// `mul_shift_var`, the one caller, guarantees.
+    #[cfg(test)]
     #[inline(always)]
     #[allow(
         clippy::arithmetic_side_effects,
@@ -422,6 +425,7 @@ impl Scalar {
 
     /// `scalar_split_128` (scalar_4x64_impl.h:870-884): the low and high
     /// 128-bit halves, so that self = lo + 2^128 * hi.
+    #[cfg(test)]
     #[inline(always)]
     #[must_use]
     pub(crate) fn split_128(&self) -> (Self, Self) {
@@ -436,9 +440,21 @@ impl Scalar {
         )
     }
 
+    /// The low and high 128-bit halves directly as `(lo, hi)` `u128`s.
+    #[inline(always)]
+    #[must_use]
+    pub(crate) fn split_128_u128(&self) -> (u128, u128) {
+        self.verify();
+        (
+            u128::from(self.d[0]) | (u128::from(self.d[1]) << 64),
+            u128::from(self.d[2]) | (u128::from(self.d[3]) << 64),
+        )
+    }
+
     /// `scalar_mul_shift_var` (scalar_4x64_impl.h:893-913): round(self * b
     /// / 2^shift) for shift >= 256, rounding half up by adding the bit just
     /// below the cut.
+    #[cfg(test)]
     #[inline]
     #[must_use]
     #[allow(
@@ -486,32 +502,56 @@ impl Scalar {
         r
     }
 
-    /// `scalar_split_lambda` (scalar_impl.h:142-180): (r1, r2) with r1 +
-    /// lambda * r2 = self mod N, each of r1 and r2 either below 2^128 or
-    /// with its negation below 2^128 (the proof at :182-286).  Builds with
-    /// debug assertions check both properties on every call.
+    /// Signed 128-bit GLV decomposition `self = (+/- k1) + (+/- k2) * lambda
+    /// (mod N)` using `mul_shift_384` and exact signed lattice reconstruction
+    /// modulo 2^129 (zero modular `Scalar::mul` reductions since `|r1|, |r2| <
+    /// 2^128 << N/2` and `a1 = b2`, `a2 = b2 + (-b1)`).
     #[inline]
     #[must_use]
-    #[allow(
-        clippy::arithmetic_side_effects,
-        reason = "Scalar's operators are arithmetic mod N, as the C's \
-                  scalar_mul, scalar_add and scalar_negate"
-    )]
-    pub(crate) fn split_lambda(&self) -> (Self, Self) {
-        let k = self;
-        k.verify();
-        // these _var calls are constant time since the shift amount is constant
-        let c1 = k.mul_shift_var(&G1, 384);
-        let c2 = k.mul_shift_var(&G2, 384);
-        let c1 = c1 * MINUS_B1;
-        let c2 = c2 * MINUS_B2;
-        let r2 = c1 + c2;
-        let r1 = -(r2 * LAMBDA) + *k;
-        r1.verify();
-        r2.verify();
+    pub(crate) fn split_lambda_u128(&self) -> SplitLambda {
+        self.verify();
+        let c1 = mul_shift_384(&self.d, &G1.d);
+        let c2 = mul_shift_384(&self.d, &G2.d);
+
+        // Exact signed lattice remainders in (-2^128, 2^128):
+        //   r2 = c1*(-b1) - c2*b2
+        //   r1 = k - (c1*a1 + c2*a2) = k - (c1*b2 + c2*b2 + c2*(-b1))
+        let p_c1_mb1 = mul_mod_129(c1, MINUS_B1_U128);
+        let p_c2_b2 = mul_mod_129(c2, B2_U128);
+        let r2 = p_c1_mb1.sub(p_c2_b2);
+
+        let p_c1_b2 = mul_mod_129(c1, B2_U128);
+        let p_c2_mb1 = mul_mod_129(c2, MINUS_B1_U128);
+        let k129 = U129 {
+            lo: u128::from(self.d[0]) | (u128::from(self.d[1]) << 64),
+            hi: (self.d[2] & 1) as u8,
+        };
+        let r1 = k129.sub(p_c1_b2.add(p_c2_b2).add(p_c2_mb1));
+
+        let k1_neg = r1.hi != 0;
+        let k2_neg = r2.hi != 0;
+        let split = SplitLambda {
+            k1: if k1_neg { r1.lo.wrapping_neg() } else { r1.lo },
+            k1_neg,
+            k2: if k2_neg { r2.lo.wrapping_neg() } else { r2.lo },
+            k2_neg,
+        };
         #[cfg(debug_assertions)]
-        split_lambda_verify(&r1, &r2, k);
-        (r1, r2)
+        {
+            let (s1, s2) = split.to_scalars();
+            split_lambda_verify(&s1, &s2, self);
+        }
+        split
+    }
+
+    /// `scalar_split_lambda` (scalar_impl.h:142-180): (r1, r2) with r1 +
+    /// lambda * r2 = self mod N, each of r1 and r2 either below 2^128 or
+    /// with its negation below 2^128 (the proof at :182-286).
+    #[cfg(test)]
+    #[inline]
+    #[must_use]
+    pub(crate) fn split_lambda(&self) -> (Self, Self) {
+        self.split_lambda_u128().to_scalars()
     }
 
     /// `scalar_to_signed62` (:952-962).
@@ -688,8 +728,131 @@ pub(crate) const MODINFO_SCALAR: crate::modinv64::ModInfo = crate::modinv64::Mod
     modulus_inv62: 0x34F2_0099_AA77_4EC1,
 };
 
+/// Signed 128-bit GLV decomposition `k = (+/- k1) + (+/- k2) * lambda (mod N)`.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub(crate) struct SplitLambda {
+    pub(crate) k1: u128,
+    pub(crate) k1_neg: bool,
+    pub(crate) k2: u128,
+    pub(crate) k2_neg: bool,
+}
+
+impl SplitLambda {
+    #[cfg(any(debug_assertions, test))]
+    pub(crate) fn to_scalars(self) -> (Scalar, Scalar) {
+        let from_u128 = |v: u128, neg: bool| {
+            let s = Scalar {
+                d: [v as u64, (v >> 64) as u64, 0, 0],
+            };
+            if neg { s.negate() } else { s }
+        };
+        (
+            from_u128(self.k1, self.k1_neg),
+            from_u128(self.k2, self.k2_neg),
+        )
+    }
+}
+
+/// 129-bit unsigned integer mod 2^129 for exact signed GLV lattice reconstruction.
+#[derive(Clone, Copy)]
+struct U129 {
+    lo: u128,
+    hi: u8,
+}
+
+impl U129 {
+    #[inline(always)]
+    fn add(self, rhs: Self) -> Self {
+        let (lo, carry) = self.lo.overflowing_add(rhs.lo);
+        Self {
+            lo,
+            hi: (self.hi ^ rhs.hi ^ u8::from(carry)) & 1,
+        }
+    }
+
+    #[inline(always)]
+    fn sub(self, rhs: Self) -> Self {
+        let (lo, borrow) = self.lo.overflowing_sub(rhs.lo);
+        Self {
+            lo,
+            hi: (self.hi ^ rhs.hi ^ u8::from(borrow)) & 1,
+        }
+    }
+}
+
+/// Exact low 129 bits `(x * y) mod 2^129` using 3 `64x64 -> 128` products.
+#[inline(always)]
+fn mul_mod_129(x: u128, y: u128) -> U129 {
+    let x0 = x as u64;
+    let x1 = (x >> 64) as u64;
+    let y0 = y as u64;
+    let y1 = (y >> 64) as u64;
+
+    let p00 = u128::from(x0).wrapping_mul(u128::from(y0));
+    let p01 = u128::from(x0).wrapping_mul(u128::from(y1));
+    let p10 = u128::from(x1).wrapping_mul(u128::from(y0));
+
+    let mid = (p00 >> 64)
+        .wrapping_add(u128::from(p01 as u64))
+        .wrapping_add(u128::from(p10 as u64));
+    let lo = u128::from(p00 as u64) | (u128::from(mid as u64) << 64);
+    let top = ((mid >> 64) as u64) ^ ((p01 >> 64) as u64) ^ ((p10 >> 64) as u64) ^ (x1 & y1);
+    U129 {
+        lo,
+        hi: (top & 1) as u8,
+    }
+}
+
+/// `round((a * b) / 2^384)` for 4x64 limbs `a < N` and `b in {G1, G2}`,
+/// extracting only limbs `l5..l7` without storing `l0..l4`.
+#[inline(always)]
+fn mul_shift_384(a: &[u64; 4], b: &[u64; 4]) -> u128 {
+    let mut c = Acc {
+        c0: 0,
+        c1: 0,
+        c2: 0,
+    };
+
+    c.muladd_fast(a[0], b[0]);
+    let _ = c.extract_fast();
+    c.muladd(a[0], b[1]);
+    c.muladd(a[1], b[0]);
+    let _ = c.extract();
+    c.muladd(a[0], b[2]);
+    c.muladd(a[1], b[1]);
+    c.muladd(a[2], b[0]);
+    let _ = c.extract();
+    c.muladd(a[0], b[3]);
+    c.muladd(a[1], b[2]);
+    c.muladd(a[2], b[1]);
+    c.muladd(a[3], b[0]);
+    let _ = c.extract();
+    c.muladd(a[1], b[3]);
+    c.muladd(a[2], b[2]);
+    c.muladd(a[3], b[1]);
+    let _ = c.extract();
+    c.muladd(a[2], b[3]);
+    c.muladd(a[3], b[2]);
+    let l5 = c.extract();
+    c.muladd_fast(a[3], b[3]);
+    let l6 = c.extract_fast();
+    debug_assert!(c.c1 == 0);
+    let l7 = c.c0;
+
+    let base = (u128::from(l7) << 64) | u128::from(l6);
+    let round = u128::from(l5 >> 63);
+    debug_assert!(base.checked_add(round).is_some());
+    base.wrapping_add(round)
+}
+
+/// `-b1` of the GLV lattice basis as a `u128`.
+const MINUS_B1_U128: u128 = 0xE443_7ED6_010E_8828_6F54_7FA9_0ABF_E4C3;
+/// `b2` of the GLV lattice basis as a `u128`.
+const B2_U128: u128 = 0x3086_D221_A7D4_6BCD_E86C_90E4_9284_EB15;
+
 /// lambda, a primitive cube root of unity mod N, the scalar of the
 /// endomorphism (x, y) -> (beta*x, y) (scalar_impl.h:83-86).
+#[cfg(any(debug_assertions, test))]
 pub(crate) const LAMBDA: Scalar = Scalar::from_be_u32([
     0x5363_AD4C,
     0xC05C_30E0,
@@ -701,6 +864,7 @@ pub(crate) const LAMBDA: Scalar = Scalar::from_be_u32([
     0x1B23_BD72,
 ]);
 /// -b1 of the lattice basis (scalar_impl.h:144-147).
+#[cfg(test)]
 pub(crate) const MINUS_B1: Scalar = Scalar::from_be_u32([
     0,
     0,
@@ -712,6 +876,7 @@ pub(crate) const MINUS_B1: Scalar = Scalar::from_be_u32([
     0x0ABF_E4C3,
 ]);
 /// -b2 of the lattice basis (scalar_impl.h:148-151).
+#[cfg(test)]
 pub(crate) const MINUS_B2: Scalar = Scalar::from_be_u32([
     0xFFFF_FFFF,
     0xFFFF_FFFF,

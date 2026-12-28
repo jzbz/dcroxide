@@ -73,8 +73,9 @@ pub use cursor::Cursor;
 pub use error::{MessageText, WireError};
 pub use invvect::{InvType, InvVect, MAX_INV_PER_MSG};
 pub use message::{
-    COMMAND_SIZE, MESSAGE_HEADER_SIZE, Message, MessageHeader, decode_message_payload,
-    decode_message_payload_prefix, read_message, read_message_header, write_message,
+    COMMAND_SIZE, MESSAGE_HEADER_SIZE, Message, MessageHeader, ParsedHeader,
+    decode_message_payload, decode_message_payload_prefix, read_message, read_message_header,
+    read_message_header_parsed, read_message_payload, write_message,
 };
 pub use msg_cf::{
     FilterType, MAX_CFHEADERS_PER_MSG, MAX_CFILTER_DATA_SIZE, MAX_CFILTERS_V2_PER_BATCH,

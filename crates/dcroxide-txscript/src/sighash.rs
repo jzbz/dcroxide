@@ -284,11 +284,13 @@ fn hash_prefix_commitment(
     Hash(prefix_hasher.finalize())
 }
 
-/// Compute the witness commitment hash using a 1 KiB stack buffer fast path
-/// and 64-byte chunked zero-run streaming fallback for large transactions.
+/// Compute the witness commitment hash using tiered 256 B / 1 KiB stack
+/// buffers and 64-byte chunked zero-run streaming fallback for large
+/// transactions.
 #[allow(
     clippy::arithmetic_side_effects,
-    reason = "stack path is bounded by witness_size <= 1024; streaming counts are <= tx_ins_len"
+    reason = "stack paths are bounded by witness_size <= SMALL_STACK_CAP / STACK_CAP; streaming \
+              counts are <= tx_ins_len"
 )]
 fn hash_witness_commitment(
     tx_version: u16,
@@ -296,14 +298,22 @@ fn hash_witness_commitment(
     sign_tx_in_idx: usize,
     sign_script: &[u8],
 ) -> Hash {
+    const SMALL_STACK_CAP: usize = 256;
     const STACK_CAP: usize = 1024;
     const ZEROS: [u8; 64] = [0u8; 64];
 
     let version = u32::from(tx_version) | (SIG_HASH_SERIALIZE_WITNESS << 16);
     let witness_size = sig_hash_witness_serialize_size(tx_ins_len, sign_script);
 
-    if witness_size <= STACK_CAP {
-        let mut buf = [0u8; STACK_CAP];
+    #[inline(always)]
+    fn fill_and_hash(
+        buf: &mut [u8],
+        version: u32,
+        tx_ins_len: usize,
+        sign_tx_in_idx: usize,
+        sign_script: &[u8],
+        witness_size: usize,
+    ) -> Hash {
         buf[0..4].copy_from_slice(&version.to_le_bytes());
         let mut off = 4 + put_var_int_slice(&mut buf[4..], tx_ins_len as u64);
         if sign_tx_in_idx < tx_ins_len {
@@ -313,7 +323,31 @@ fn hash_witness_commitment(
             off += put_var_int_slice(&mut buf[off..], sign_script.len() as u64);
             buf[off..off + sign_script.len()].copy_from_slice(sign_script);
         }
-        return hash_h(&buf[..witness_size]);
+        hash_h(&buf[..witness_size])
+    }
+
+    if witness_size <= SMALL_STACK_CAP {
+        let mut buf = [0u8; SMALL_STACK_CAP];
+        return fill_and_hash(
+            &mut buf,
+            version,
+            tx_ins_len,
+            sign_tx_in_idx,
+            sign_script,
+            witness_size,
+        );
+    }
+
+    if witness_size <= STACK_CAP {
+        let mut buf = [0u8; STACK_CAP];
+        return fill_and_hash(
+            &mut buf,
+            version,
+            tx_ins_len,
+            sign_tx_in_idx,
+            sign_script,
+            witness_size,
+        );
     }
 
     let mut witness_hasher = Blake256::new();

@@ -13,7 +13,6 @@
 //! outputs tail is present exactly when the entry is the submission
 //! output of a ticket purchase.
 
-use alloc::vec;
 use alloc::vec::Vec;
 
 use dcroxide_chainhash::{HASH_SIZE, Hash};
@@ -108,11 +107,9 @@ pub fn decode_outpoint_key(serialized: &[u8]) -> Result<OutPoint, Error> {
     })
 }
 
-/// Serialize a UTXO entry into a caller-supplied reusable byte buffer,
-/// clearing any previous contents; returns `false` (leaving `out` empty)
-/// when the entry is spent.
-pub fn serialize_utxo_entry_into(entry: &UtxoEntry, out: &mut Vec<u8>) -> bool {
-    out.clear();
+/// Append a serialized UTXO entry onto `out` without clearing existing bytes;
+/// returns `false` (leaving `out` unchanged) when the entry is spent.
+pub fn append_serialized_utxo_entry(entry: &UtxoEntry, out: &mut Vec<u8>) -> bool {
     if entry.is_spent() {
         return false;
     }
@@ -140,6 +137,14 @@ pub fn serialize_utxo_entry_into(entry: &UtxoEntry, out: &mut Vec<u8>) -> bool {
         out.extend_from_slice(min_outs);
     }
     true
+}
+
+/// Serialize a UTXO entry into a caller-supplied reusable byte buffer,
+/// clearing any previous contents; returns `false` (leaving `out` empty)
+/// when the entry is spent.
+pub fn serialize_utxo_entry_into(entry: &UtxoEntry, out: &mut Vec<u8>) -> bool {
+    out.clear();
+    append_serialized_utxo_entry(entry, out)
 }
 
 /// Serialize a UTXO entry for storage; a spent entry serializes to
@@ -266,7 +271,7 @@ pub fn deserialize_utxo_entry(serialized: &[u8], tx_out_index: u32) -> Result<Ut
         let sz = read_deserialize_size_of_minimal_outputs(&serialized[offset..]).map_err(|e| {
             deserialize_error(alloc::format!("unable to decode ticket outputs: {e}"))
         })?;
-        entry.ticket_min_outs = Some(alloc::boxed::Box::new(
+        entry.ticket_min_outs = Some(alloc::sync::Arc::new(
             serialized[offset..offset + sz].into(),
         ));
     }
@@ -328,6 +333,13 @@ pub struct UtxoSetState {
     pub last_flush_hash: Hash,
 }
 
+/// Append the serialized UTXO set state onto `out` (dcrd
+/// `serializeUtxoSetState`): VLQ(height) || hash.
+pub fn serialize_utxo_set_state_into(state: &UtxoSetState, out: &mut Vec<u8>) {
+    append_vlq(out, u64::from(state.last_flush_height));
+    out.extend_from_slice(&state.last_flush_hash.0);
+}
+
 /// Serialize the UTXO set state (dcrd `serializeUtxoSetState`):
 /// VLQ(height) || hash.
 pub fn serialize_utxo_set_state(state: &UtxoSetState) -> Vec<u8> {
@@ -336,9 +348,8 @@ pub fn serialize_utxo_set_state(state: &UtxoSetState) -> Vec<u8> {
         reason = "a u32 VLQ is at most 5 bytes, plus the 32-byte hash"
     )]
     let size = serialize_size_vlq(u64::from(state.last_flush_height)) + HASH_SIZE;
-    let mut serialized = vec![0u8; size];
-    let offset = put_vlq(&mut serialized, u64::from(state.last_flush_height));
-    serialized[offset..].copy_from_slice(&state.last_flush_hash.0);
+    let mut serialized = Vec::with_capacity(size);
+    serialize_utxo_set_state_into(state, &mut serialized);
     serialized
 }
 

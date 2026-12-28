@@ -918,7 +918,7 @@ impl UtxoView {
                 let mut data =
                     alloc::vec![0u8; crate::chainio::serialize_size_for_minimal_outputs(tx)];
                 crate::chainio::put_tx_to_minimal_outputs(&mut data, tx);
-                Some(alloc::boxed::Box::new(data.into_boxed_slice()))
+                Some(alloc::sync::Arc::new(data.into_boxed_slice()))
             } else {
                 None
             };
@@ -5078,7 +5078,7 @@ mod tests {
                     view.entries
                         .get_mut(&key(&coinbase_out))
                         .expect("output")
-                        .ticket_min_outs = Some(alloc::boxed::Box::new(Box::default()));
+                        .ticket_min_outs = Some(alloc::sync::Arc::new(Box::default()));
                 }),
                 alloc::format!(
                     "{coinbase_output}: ticket minimal outputs presence mismatch (entry present \
@@ -5089,7 +5089,9 @@ mod tests {
                 "a ticket's minimal outputs differ",
                 Box::new(move |_: &mut MsgBlock, view: &mut UtxoView| {
                     let entry = view.entries.get_mut(&key(&ticket_out)).expect("output");
-                    entry.ticket_min_outs.as_mut().expect("minimal outputs")[0] ^= 1;
+                    alloc::sync::Arc::make_mut(
+                        entry.ticket_min_outs.as_mut().expect("minimal outputs"),
+                    )[0] ^= 1;
                 }),
                 alloc::format!(
                     "{ticket_output}: ticket minimal outputs data mismatch (entry size \

@@ -340,6 +340,36 @@ impl<'a, 'txn> FlushWriter<'a, 'txn> {
         self.collect((Bound::Included(sub), upper))
     }
 
+    /// Visit every row whose key starts with `sub`, in key order, passing
+    /// borrowed key and value slices to `f` without cloning into a `Vec`.
+    /// `sub` must start with the prefix.
+    pub fn for_each_prefix<E>(
+        &mut self,
+        sub: &[u8],
+        mut f: impl FnMut(&[u8], &[u8]) -> Result<(), E>,
+    ) -> Result<Result<(), E>, Error> {
+        if !sub.starts_with(self.prefix) {
+            return Err(self.outside("range over", sub));
+        }
+        let past = Transaction::prefix_upper_bound(sub);
+        let upper = match past.as_deref() {
+            Some(past) => Bound::Excluded(past),
+            None => Bound::Unbounded,
+        };
+        for entry in self
+            .table
+            .range((Bound::Included(sub), upper))
+            .map_err(crate::storage_error)?
+        {
+            let (key, value) = entry.map_err(crate::storage_error)?;
+            self.rows_read = self.rows_read.saturating_add(1);
+            if let Err(err) = f(key.value(), value.value()) {
+                return Ok(Err(err));
+            }
+        }
+        Ok(Ok(()))
+    }
+
     /// Insert or replace the row under `key`.
     pub fn insert(&mut self, key: &[u8], value: &[u8]) -> Result<(), Error> {
         self.check_key(key, "insert")?;

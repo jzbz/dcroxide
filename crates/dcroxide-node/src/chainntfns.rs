@@ -1047,42 +1047,56 @@ impl ChainNtfnHandler {
             regular.len() == regular_tail_hashes.len() && stake.len() == stake_tail_hashes.len(),
             "connected block's transactions and hashes were not skipped together"
         );
-        for (tx, tx_hash) in regular
-            .iter()
-            .zip(regular_tail_hashes)
-            .chain(stake.iter().zip(stake_tail_hashes))
-        {
-            // The accepted orphans come back as values (dcrd's
-            // `ProcessOrphans` returning the `*dcrutil.Tx` orphans it
-            // accepted) and are announced from those, so nothing the
-            // pool accepted can go unannounced and the announcement
-            // carries the orphan dcrd announces rather than the pool's
-            // fraud-proof-updated copy.
-            let accepted = self
-                .tx_pool
-                .lock()
-                .expect("tx pool mutex poisoned")
-                .with_event_height(event_height, |pool| {
-                    pool.remove_transaction(tx, tx_hash, false);
-                    pool.maybe_accept_dependents(tx, tx_hash, is_treasury_enabled);
-                    pool.remove_double_spends(tx, tx_hash);
-                    pool.remove_orphan_pub(tx_hash);
-                    pool.process_orphans_accepted_in_batch(tx, tx_hash, check_tx_flags, mined_later)
+        // Hoist `tx_pool` lock once per connected block (skipping per-tx work
+        // entirely when main, staged, and orphan pools are all empty, as during
+        // IBD), then announce any accepted orphans in exact transaction order
+        // after releasing the pool lock.
+        let accepted_batches = {
+            let mut pool = self.tx_pool.lock().expect("tx pool mutex poisoned");
+            if pool.is_empty_with_orphans() {
+                Vec::new()
+            } else {
+                let mut batches = Vec::new();
+                pool.with_event_height(event_height, |pool| {
+                    for (tx, tx_hash) in regular
+                        .iter()
+                        .zip(regular_tail_hashes)
+                        .chain(stake.iter().zip(stake_tail_hashes))
+                    {
+                        pool.remove_transaction(tx, tx_hash, false);
+                        pool.maybe_accept_dependents(tx, tx_hash, is_treasury_enabled);
+                        pool.remove_double_spends(tx, tx_hash);
+                        pool.remove_orphan_pub(tx_hash);
+                        let accepted = pool.process_orphans_accepted_in_batch(
+                            tx,
+                            tx_hash,
+                            check_tx_flags,
+                            mined_later,
+                        );
+                        if !accepted.is_empty() {
+                            batches.push(accepted);
+                        }
+                    }
                 });
-            self.announce_transactions(accepted);
-
-            // Now that this block is in the blockchain, mark the
-            // transaction as no longer needing rebroadcasting and
-            // keep track of it for use when avoiding requests for
-            // recently confirmed transactions (dcrd
-            // `TransactionConfirmed`).
-            if let Some(filter) = &self.recently_confirmed {
-                filter
-                    .lock()
-                    .expect("recently confirmed filter poisoned")
-                    .add(&tx_hash.0);
+                batches
             }
-            if let Some(rebroadcast) = &self.rebroadcast {
+        };
+        for accepted in accepted_batches {
+            self.announce_transactions(accepted);
+        }
+
+        // Batch-update recently confirmed filter under a single lock hold per
+        // block and skip rebroadcast removals when nothing is tracked.
+        if let Some(filter) = &self.recently_confirmed {
+            let mut filter = filter.lock().expect("recently confirmed filter poisoned");
+            for tx_hash in regular_tail_hashes.iter().chain(stake_tail_hashes.iter()) {
+                filter.add(&tx_hash.0);
+            }
+        }
+        if let Some(rebroadcast) = &self.rebroadcast
+            && !rebroadcast.tracks_nothing()
+        {
+            for tx_hash in regular_tail_hashes.iter().chain(stake_tail_hashes.iter()) {
                 rebroadcast.remove_rebroadcast_inventory(tx_hash);
             }
         }

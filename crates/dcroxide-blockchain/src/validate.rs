@@ -2643,6 +2643,16 @@ pub(crate) fn check_merkle_roots_with_leaves(
     roots: Option<&crate::blockhashes::BlockMerkleRoots>,
     variant: MerkleRootVariant,
 ) -> Result<(), RuleError> {
+    check_merkle_roots_with_leaves_and_combined(block, leaves, roots, None, variant)
+}
+
+pub(crate) fn check_merkle_roots_with_leaves_and_combined(
+    block: &MsgBlock,
+    leaves: &crate::blockhashes::BlockMerkleLeaves,
+    roots: Option<&crate::blockhashes::BlockMerkleRoots>,
+    combined_root: Option<Hash>,
+    variant: MerkleRootVariant,
+) -> Result<(), RuleError> {
     leaves.assert_for(block);
     if let Some(roots) = roots {
         roots.assert_for(leaves);
@@ -2695,10 +2705,23 @@ pub(crate) fn check_merkle_roots_with_leaves(
             // header.  dcrd `CalcCombinedTxTreeMerkleRoot` hashes the
             // concatenation of the two roots, which is the root of a
             // tree of those two leaves.
-            let regular_root = regular_tree_root();
-            let stake_root = stake_tree_root();
-            let want_merkle_root =
-                dcroxide_standalone::combine_merkle_roots(regular_root, stake_root);
+            let want_merkle_root = match combined_root {
+                Some(combined) => {
+                    debug_assert_eq!(
+                        combined,
+                        dcroxide_standalone::combine_merkle_roots(
+                            regular_tree_root(),
+                            stake_tree_root()
+                        ),
+                        "precomputed combined merkle root disagreed with tree roots"
+                    );
+                    combined
+                }
+                None => dcroxide_standalone::combine_merkle_roots(
+                    regular_tree_root(),
+                    stake_tree_root(),
+                ),
+            };
             if header.merkle_root != want_merkle_root {
                 return Err(rule_error(
                     RuleErrorKind::BadMerkleRoot,
@@ -2793,6 +2816,16 @@ pub(crate) fn check_block_data_preconditions_with_leaves(
     roots: Option<&crate::blockhashes::BlockMerkleRoots>,
     hdr_cmts_positional: impl FnOnce() -> Result<crate::agendas::AgendaActiveInfo, RuleError>,
 ) -> Result<bool, RuleError> {
+    check_block_data_preconditions_with_roots(block, leaves, roots, None, hdr_cmts_positional)
+}
+
+pub(crate) fn check_block_data_preconditions_with_roots(
+    block: &MsgBlock,
+    leaves: &crate::blockhashes::BlockMerkleLeaves,
+    roots: Option<&crate::blockhashes::BlockMerkleRoots>,
+    combined_root: Option<Hash>,
+    hdr_cmts_positional: impl FnOnce() -> Result<crate::agendas::AgendaActiveInfo, RuleError>,
+) -> Result<bool, RuleError> {
     // A block must not exceed the maximum allowed block payload when
     // serialized.  This is the quick, context-free check against the
     // wire protocol's limit; the consensus block size, which depends on
@@ -2818,7 +2851,7 @@ pub(crate) fn check_block_data_preconditions_with_leaves(
         } else {
             MerkleRootVariant::Original
         };
-        check_merkle_roots_with_leaves(block, leaves, roots, variant)?;
+        check_merkle_roots_with_leaves_and_combined(block, leaves, roots, combined_root, variant)?;
 
         // The trees alone do not prove the data is the header's: a tree
         // with the last nodes of an odd level repeated has the same
@@ -2837,8 +2870,22 @@ pub(crate) fn check_block_data_preconditions_with_leaves(
     // return reports the data commitment as not definitively known to
     // be valid: it is only provisionally valid.  When both variants
     // fail, the error is the DCP0005 variant's, as dcrd returns it.
-    if check_merkle_roots_with_leaves(block, leaves, roots, MerkleRootVariant::Original).is_err() {
-        check_merkle_roots_with_leaves(block, leaves, roots, MerkleRootVariant::Dcp0005)?;
+    if check_merkle_roots_with_leaves_and_combined(
+        block,
+        leaves,
+        roots,
+        combined_root,
+        MerkleRootVariant::Original,
+    )
+    .is_err()
+    {
+        check_merkle_roots_with_leaves_and_combined(
+            block,
+            leaves,
+            roots,
+            combined_root,
+            MerkleRootVariant::Dcp0005,
+        )?;
     }
     Ok(false)
 }
@@ -5747,6 +5794,7 @@ pub fn check_transactions_and_connect<SP: dcroxide_standalone::SubsidyParams>(
         view,
         stxos,
         None,
+        None,
         stake_tree,
         is_treasury_enabled,
         is_auto_revocations_enabled,
@@ -5781,6 +5829,7 @@ pub(crate) fn check_transactions_and_connect_typed<SP: dcroxide_standalone::Subs
     view: &mut crate::utxoview::UtxoView,
     mut stxos: Option<&mut Vec<crate::chainio::SpentTxOut>>,
     mut journal_starts: Option<&mut crate::journalscripts::JournalStarts>,
+    mut inline_filter: Option<&mut crate::blockhashes::InlineFilterVerifier<'_>>,
     stake_tree: bool,
     is_treasury_enabled: bool,
     is_auto_revocations_enabled: bool,
@@ -5973,6 +6022,43 @@ pub(crate) fn check_transactions_and_connect_typed<SP: dcroxide_standalone::Subs
                 RuleErrorKind::BadFees,
                 "total fees for block overflows accumulator",
             ));
+        }
+
+        // Verify speculatively predicted filter inputs inline while the
+        // resolved UTXO entries are already hot in registers/L1.
+        if let Some(verifier) = inline_filter.as_deref_mut() {
+            let committed_tx = if stake_tree {
+                matches!(
+                    tx_type,
+                    dcroxide_stake::TxType::SStx | dcroxide_stake::TxType::TAdd
+                )
+            } else {
+                !is_coin_base
+            };
+            if committed_tx {
+                let tree = if stake_tree {
+                    dcroxide_wire::TX_TREE_STAKE
+                } else {
+                    dcroxide_wire::TX_TREE_REGULAR
+                };
+                for (tx_in_idx, tx_in) in tx.tx_in.iter().enumerate() {
+                    let entry = match resolved_slice {
+                        Some(slice) => slice[tx_in_idx],
+                        None => view.lookup_entry(&tx_in.previous_out_point),
+                    };
+                    match entry {
+                        Some(e) => verifier.check_input(
+                            tree,
+                            idx,
+                            tx_in_idx,
+                            tx_in.previous_out_point.tree,
+                            e.script_version(),
+                            e.pk_script(),
+                        ),
+                        None => verifier.fail(),
+                    }
+                }
+            }
         }
 
         // Where the transaction's entries will begin in the spend
@@ -7029,6 +7115,161 @@ impl crate::scriptpool::Batch for OwnedBatch {
             self.sig_cache.as_deref(),
         )
     }
+
+    fn chunk_size(&self) -> usize {
+        let n = self.items.len();
+        if n < 16 {
+            1
+        } else if n < 64 {
+            4
+        } else if n < 256 {
+            16
+        } else {
+            32
+        }
+    }
+
+    #[allow(
+        clippy::arithmetic_side_effects,
+        reason = "chunk size <= MAX_CHUNK = 32 and indices are bounded by start..end <= self.items.len()"
+    )]
+    fn check_range(&self, start: usize, end: usize) -> Result<(), (usize, RuleError)> {
+        const MAX_CHUNK: usize = 32;
+        let len = end.saturating_sub(start);
+        if len <= 1 {
+            return self.check(start).map_err(|e| (start, e));
+        }
+        debug_assert!(len <= MAX_CHUNK);
+
+        let mut passed = [false; MAX_CHUNK];
+        let mut cand_pos = [0usize; MAX_CHUNK];
+        let mut cand_views: [Option<dcroxide_txscript::CanonicalP2pkhView<'_>>; MAX_CHUNK] =
+            [None; MAX_CHUNK];
+        let mut cand_len = 0usize;
+
+        let mut pk33_bufs = [[0u8; 33]; MAX_CHUNK];
+        let mut pk33_cand_idx = [0usize; MAX_CHUNK];
+        let mut pk33_len = 0usize;
+        let mut hashes20 = [[0u8; 20]; MAX_CHUNK];
+
+        for offset in 0..len {
+            let idx = start + offset;
+            let it = self.item(idx);
+            if it.script_version != 0 {
+                continue;
+            }
+            let Some(tx_in) = it.tx.tx_in.get(it.tx_in_idx) else {
+                continue;
+            };
+            let Some(view) = dcroxide_txscript::match_canonical_p2pkh(
+                &tx_in.signature_script,
+                it.pk_script,
+                self.script_flags,
+            ) else {
+                continue;
+            };
+            let slot = cand_len;
+            cand_len += 1;
+            cand_pos[slot] = offset;
+            cand_views[slot] = Some(view);
+            if view.pk_bytes.len() == 33 {
+                pk33_bufs[pk33_len].copy_from_slice(view.pk_bytes);
+                pk33_cand_idx[pk33_len] = slot;
+                pk33_len += 1;
+            } else {
+                hashes20[slot] = dcroxide_txscript::stdaddr::hash160(view.pk_bytes);
+            }
+        }
+
+        if cand_len > 0 {
+            let mut off = 0usize;
+            while pk33_len - off >= 8 {
+                let pks: [[u8; 33]; 8] = core::array::from_fn(|j| pk33_bufs[off + j]);
+                let h8 = dcroxide_txscript::stdaddr::hash160_33_x8(&pks);
+                for (j, h) in h8.into_iter().enumerate() {
+                    hashes20[pk33_cand_idx[off + j]] = h;
+                }
+                off += 8;
+            }
+            while pk33_len - off >= 4 {
+                let pks: [[u8; 33]; 4] = core::array::from_fn(|j| pk33_bufs[off + j]);
+                let h4 = dcroxide_txscript::stdaddr::hash160_33_x4(&pks);
+                for (j, h) in h4.into_iter().enumerate() {
+                    hashes20[pk33_cand_idx[off + j]] = h;
+                }
+                off += 4;
+            }
+            while off < pk33_len {
+                hashes20[pk33_cand_idx[off]] = dcroxide_txscript::stdaddr::hash160(&pk33_bufs[off]);
+                off += 1;
+            }
+
+            let (txs, hashes) = tree(&self.block, &self.tx_hashes, self.tx_tree_regular);
+            let mut batch_offsets = [0usize; MAX_CHUNK];
+            let mut batch_items: [Option<dcroxide_txscript::CanonicalP2pkhItem<'_>>; MAX_CHUNK] =
+                [None; MAX_CHUNK];
+            let mut b_len = 0usize;
+            for slot in 0..cand_len {
+                let view = cand_views[slot].expect("populated view");
+                if hashes20[slot] != view.pubkey_hash20 {
+                    continue;
+                }
+                let offset = cand_pos[slot];
+                let idx = start + offset;
+                let owned = &self.items[idx];
+                let tx_idx = owned.tx_idx as usize;
+                let s_start = owned.script_start as usize;
+                let s_end = s_start + owned.script_len as usize;
+                batch_offsets[b_len] = offset;
+                batch_items[b_len] = Some(dcroxide_txscript::CanonicalP2pkhItem {
+                    kind: view.kind,
+                    pk_script: &self.scripts[s_start..s_end],
+                    tx: &txs[tx_idx],
+                    tx_idx: owned.tx_in_idx as usize,
+                    tx_hash: &hashes[tx_idx],
+                    sig_bytes: view.sig_bytes,
+                    pk_bytes: view.pk_bytes,
+                });
+                b_len += 1;
+            }
+            if b_len > 0 {
+                let first = batch_items[0].expect("populated first batch item");
+                let mut dense = [first; MAX_CHUNK];
+                for i in 1..b_len {
+                    dense[i] = batch_items[i].expect("populated batch item");
+                }
+                let mut valid = [false; MAX_CHUNK];
+                dcroxide_txscript::verify_canonical_p2pkh_batch(
+                    &dense[..b_len],
+                    self.sig_cache.as_deref(),
+                    true,
+                    &mut valid[..b_len],
+                );
+                for i in 0..b_len {
+                    if valid[i] {
+                        passed[batch_offsets[i]] = true;
+                    }
+                }
+            }
+        }
+
+        // Walk in strictly ascending index order so any failure returned is
+        // guaranteed to be the lowest failing index in `start..end`.
+        for (offset, &was_passed) in passed.iter().enumerate().take(len) {
+            let idx = start + offset;
+            if was_passed {
+                debug_assert!(
+                    validate_item(&self.item(idx), self.script_flags, None).is_ok(),
+                    "batched OwnedBatch verdict disagreed with full Engine execution"
+                );
+                continue;
+            }
+            if let Err(err) = self.check(idx) {
+                return Err((idx, err));
+            }
+        }
+        Ok(())
+    }
 }
 
 /// Validate every script in one of the block's transaction trees
@@ -7342,7 +7583,10 @@ fn check_block_scripts_inner(
                 .filter(|pv| {
                     pv.matches_alloc(shared_block, shared_hashes) && pv.matches_flags(script_flags)
                 })
-                .map(|pv| pv.cursor(tx_tree_regular))
+                .map(|pv| {
+                    pv.wait_for_active_workers();
+                    pv.cursor(tx_tree_regular)
+                })
         }
         _ => None,
     };
@@ -7462,7 +7706,8 @@ pub(crate) fn connected_block_filter_with_speculative(
         &crate::journalscripts::BlockJournalStarts,
     )>,
     speculative: Option<&crate::blockhashes::SpeculativeFilter>,
-) -> Result<(dcroxide_gcs::FilterV2, Hash), dcroxide_gcs::blockcf2::RegularError> {
+) -> Result<(alloc::sync::Arc<dcroxide_gcs::FilterV2>, Hash), dcroxide_gcs::blockcf2::RegularError>
+{
     if let Some(spec) = speculative {
         let view_scripts = ViewScripts(view);
         let matched = match journal {
@@ -7494,14 +7739,14 @@ pub(crate) fn connected_block_filter_with_speculative(
             }
         };
         if matched {
-            let filter = spec.filter().clone();
+            let filter = spec.filter_arc();
             let filter_hash = spec.filter_hash();
             #[cfg(debug_assertions)]
             {
                 let ref_filter = connected_block_filter(block, stake_types, view, journal)
                     .expect("verified speculative filter must match connected_block_filter");
                 debug_assert_eq!(
-                    filter, ref_filter,
+                    *filter, ref_filter,
                     "speculative filter disagreed with fresh build"
                 );
                 debug_assert_eq!(
@@ -7515,7 +7760,7 @@ pub(crate) fn connected_block_filter_with_speculative(
     }
     let filter = connected_block_filter(block, stake_types, view, journal)?;
     let filter_hash = filter.hash();
-    Ok((filter, filter_hash))
+    Ok((alloc::sync::Arc::new(filter), filter_hash))
 }
 
 pub(crate) fn connected_block_filter(
@@ -7622,7 +7867,7 @@ pub fn check_connect_block<SP: dcroxide_standalone::SubsidyParams>(
         full_tspend_checks,
         params,
     )
-    .map(|(filter, _)| filter)
+    .map(|(filter, _)| alloc::sync::Arc::unwrap_or_clone(filter))
 }
 
 /// [`check_connect_block`] given the hashes of the block's transactions
@@ -7657,7 +7902,7 @@ pub(crate) fn check_connect_block_with_hashes<SP: dcroxide_standalone::SubsidyPa
     script_runner: ScriptRunner<'_>,
     full_tspend_checks: FullTspendChecks<'_>,
     params: &Params,
-) -> Result<(dcroxide_gcs::FilterV2, Hash), RuleError> {
+) -> Result<(alloc::sync::Arc<dcroxide_gcs::FilterV2>, Hash), RuleError> {
     #[allow(
         clippy::arithmetic_side_effects,
         reason = "node_height is a u32 header height widened to i64, so - 1 cannot overflow"
@@ -7773,6 +8018,7 @@ pub(crate) fn check_connect_block_with_hashes<SP: dcroxide_standalone::SubsidyPa
     let prev_header = &parent.header;
     let stake_pre_sig_ops = sig_ops.and_then(|s| s.for_tree(true, is_treasury_enabled));
     let reg_pre_sig_ops = sig_ops.and_then(|s| s.for_tree(false, is_treasury_enabled));
+    let mut stake_filter_check = speculative_filter.map(|s| s.stake_inline_verifier());
     let stake_tree_fees = check_transactions_and_connect_typed(
         subsidy_cache,
         0,
@@ -7787,6 +8033,7 @@ pub(crate) fn check_connect_block_with_hashes<SP: dcroxide_standalone::SubsidyPa
         view,
         stxos.as_deref_mut(),
         Some(&mut journal_starts.stake),
+        stake_filter_check.as_mut(),
         true,
         is_treasury_enabled,
         is_auto_revocations_enabled,
@@ -7865,6 +8112,9 @@ pub(crate) fn check_connect_block_with_hashes<SP: dcroxide_standalone::SubsidyPa
 
     // Connect the regular tree with full checks, carrying the stake
     // tree fees forward.
+    let mut reg_filter_check = speculative_filter
+        .filter(|_| stake_filter_check.as_ref().is_some_and(|v| v.is_complete()))
+        .map(|s| s.regular_inline_verifier());
     let _ = check_transactions_and_connect_typed(
         subsidy_cache,
         stake_tree_fees,
@@ -7879,6 +8129,7 @@ pub(crate) fn check_connect_block_with_hashes<SP: dcroxide_standalone::SubsidyPa
         view,
         stxos.as_deref_mut(),
         Some(&mut journal_starts.regular),
+        reg_filter_check.as_mut(),
         false,
         is_treasury_enabled,
         is_auto_revocations_enabled,
@@ -7921,16 +8172,46 @@ pub(crate) fn check_connect_block_with_hashes<SP: dcroxide_standalone::SubsidyPa
         }
     }
 
-    let (filter, filter_hash) = connected_block_filter_with_speculative(
-        block,
-        tx_types.stake(),
-        view,
-        stxos
-            .as_deref()
-            .map(|journal| (journal.as_slice(), &journal_starts)),
-        speculative_filter,
-    )
-    .map_err(|e| rule_error(RuleErrorKind::MissingTxOut, format!("{e}")))?;
+    let (filter, filter_hash) = if let Some(spec) = speculative_filter
+        && stake_filter_check.as_ref().is_some_and(|v| v.is_complete())
+        && reg_filter_check.as_ref().is_some_and(|v| v.is_complete())
+    {
+        let filter = spec.filter_arc();
+        let filter_hash = spec.filter_hash();
+        #[cfg(debug_assertions)]
+        {
+            let ref_filter = connected_block_filter(
+                block,
+                tx_types.stake(),
+                view,
+                stxos
+                    .as_deref()
+                    .map(|journal| (journal.as_slice(), &journal_starts)),
+            )
+            .expect("inline-verified speculative filter must match connected_block_filter");
+            debug_assert_eq!(
+                *filter, ref_filter,
+                "inline-verified speculative filter disagreed with fresh build"
+            );
+            debug_assert_eq!(
+                filter_hash,
+                ref_filter.hash(),
+                "inline-verified speculative filter hash disagreed with fresh build"
+            );
+        }
+        (filter, filter_hash)
+    } else {
+        connected_block_filter_with_speculative(
+            block,
+            tx_types.stake(),
+            view,
+            stxos
+                .as_deref()
+                .map(|journal| (journal.as_slice(), &journal_starts)),
+            None,
+        )
+        .map_err(|e| rule_error(RuleErrorKind::MissingTxOut, format!("{e}")))?
+    };
 
     let hdr_commitments_active =
         crate::agendas::is_header_commitments_agenda_active(view_chain, Some(prev_height), params)?;

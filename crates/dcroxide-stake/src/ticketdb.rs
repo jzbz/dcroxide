@@ -13,7 +13,6 @@
 //! and the empty-slice behavior is the one reproduced.
 
 use alloc::string::String;
-use alloc::vec;
 use alloc::vec::Vec;
 
 use dcroxide_chainhash::Hash;
@@ -150,7 +149,7 @@ pub fn deserialize_database_info(bytes: &[u8]) -> Result<DatabaseInfo, TicketDbE
 }
 
 /// The minimum size of the serialized best chain state.
-const MINIMUM_BEST_CHAIN_STATE_SIZE: usize = 32 + 4 + 4 + 8 + 8 + 2;
+pub(crate) const MINIMUM_BEST_CHAIN_STATE_SIZE: usize = 32 + 4 + 4 + 8 + 8 + 2;
 
 /// The best chain state of the ticket database (dcrd ticketdb
 /// `BestChainState`).
@@ -176,7 +175,9 @@ pub struct BestChainState {
 /// Serialize the best chain state (dcrd `serializeBestChainState`);
 /// panics when `per_block` is less than the number of winners exactly
 /// like dcrd, and zero-fills winner slots past the provided list.
-pub fn serialize_best_chain_state(state: &BestChainState) -> Vec<u8> {
+/// Append the serialized best chain state onto `out` (dcrd
+/// `serializeBestChainState`).
+pub fn serialize_best_chain_state_into(state: &BestChainState, out: &mut Vec<u8>) {
     assert!(
         state.per_block as usize >= state.next_winners.len(),
         "PerBlock:{} < NextWinners:{}",
@@ -188,7 +189,9 @@ pub fn serialize_best_chain_state(state: &BestChainState) -> Vec<u8> {
         reason = "per_block is a u16, so at most 58 + 32 * 65535"
     )]
     let len = MINIMUM_BEST_CHAIN_STATE_SIZE + 32 * state.per_block as usize;
-    let mut data = vec![0u8; len];
+    let start = out.len();
+    out.resize(start.saturating_add(len), 0);
+    let data = &mut out[start..];
     data[0..32].copy_from_slice(&state.hash.0);
     data[32..36].copy_from_slice(&state.height.to_le_bytes());
     data[36..40].copy_from_slice(&state.live.to_le_bytes());
@@ -204,6 +207,17 @@ pub fn serialize_best_chain_state(state: &BestChainState) -> Vec<u8> {
         data[offset..offset + 32].copy_from_slice(&winner.0);
         offset += 32;
     }
+}
+
+/// Serialize the best chain state (dcrd `serializeBestChainState`).
+pub fn serialize_best_chain_state(state: &BestChainState) -> Vec<u8> {
+    #[allow(
+        clippy::arithmetic_side_effects,
+        reason = "per_block is a u16, so at most 58 + 32 * 65535"
+    )]
+    let mut data =
+        Vec::with_capacity(MINIMUM_BEST_CHAIN_STATE_SIZE + 32 * state.per_block as usize);
+    serialize_best_chain_state_into(state, &mut data);
     data
 }
 
@@ -260,7 +274,7 @@ pub fn deserialize_best_chain_state(data: &[u8]) -> Result<BestChainState, Ticke
 }
 
 /// The size of a single serialized undo ticket entry.
-const UNDO_TICKET_DATA_SIZE: usize = 37;
+pub(crate) const UNDO_TICKET_DATA_SIZE: usize = 37;
 
 /// The state of a ticket for per-block undo purposes (dcrd
 /// `UndoTicketData`).
@@ -297,13 +311,15 @@ pub fn undo_bit_flags_from_byte(b: u8) -> (bool, bool, bool, bool) {
 }
 
 /// Serialize the per-block undo data (dcrd `serializeBlockUndoData`).
-pub fn serialize_block_undo_data(utds: &[UndoTicketData]) -> Vec<u8> {
+/// Append the serialized per-block undo data onto `b` (dcrd
+/// `serializeBlockUndoData`).
+pub fn serialize_block_undo_data_into(utds: &[UndoTicketData], b: &mut Vec<u8>) {
     #[allow(
         clippy::arithmetic_side_effects,
         reason = "utds is a slice of 40-byte UndoTicketData, so len * 37 stays below \
                   isize::MAX"
     )]
-    let mut b = Vec::with_capacity(utds.len() * UNDO_TICKET_DATA_SIZE);
+    b.reserve(utds.len() * UNDO_TICKET_DATA_SIZE);
     for utd in utds {
         b.extend_from_slice(&utd.ticket_hash.0);
         b.extend_from_slice(&utd.ticket_height.to_le_bytes());
@@ -314,6 +330,17 @@ pub fn serialize_block_undo_data(utds: &[UndoTicketData]) -> Vec<u8> {
             utd.expired,
         ));
     }
+}
+
+/// Serialize the per-block undo data (dcrd `serializeBlockUndoData`).
+pub fn serialize_block_undo_data(utds: &[UndoTicketData]) -> Vec<u8> {
+    #[allow(
+        clippy::arithmetic_side_effects,
+        reason = "utds is a slice of 40-byte UndoTicketData, so len * 37 stays below \
+                  isize::MAX"
+    )]
+    let mut b = Vec::with_capacity(utds.len() * UNDO_TICKET_DATA_SIZE);
+    serialize_block_undo_data_into(utds, &mut b);
     b
 }
 
@@ -364,15 +391,26 @@ pub fn deserialize_block_undo_data(b: &[u8]) -> Result<Vec<UndoTicketData>, Tick
 }
 
 /// Serialize a list of ticket hashes (dcrd `serializeTicketHashes`).
+/// Append serialized ticket hashes onto `b` (dcrd `serializeTicketHashes`).
+pub fn serialize_ticket_hashes_into(ths: &[Hash], b: &mut Vec<u8>) {
+    #[allow(
+        clippy::arithmetic_side_effects,
+        reason = "ths is a slice of 32-byte hashes, so len * 32 stays below isize::MAX"
+    )]
+    b.reserve(ths.len() * 32);
+    for th in ths {
+        b.extend_from_slice(&th.0);
+    }
+}
+
+/// Serialize ticket hashes (dcrd `serializeTicketHashes`).
 pub fn serialize_ticket_hashes(ths: &[Hash]) -> Vec<u8> {
     #[allow(
         clippy::arithmetic_side_effects,
         reason = "ths is a slice of 32-byte hashes, so len * 32 stays below isize::MAX"
     )]
     let mut b = Vec::with_capacity(ths.len() * 32);
-    for th in ths {
-        b.extend_from_slice(&th.0);
-    }
+    serialize_ticket_hashes_into(ths, &mut b);
     b
 }
 

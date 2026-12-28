@@ -488,3 +488,43 @@ fn wnaf_properties_and_guard() {
     }
     assert!(some > 0 && none > 0);
 }
+
+/// Bit-exact parity of the U129 / `mul_shift_384` `split_lambda_u128` against
+/// the reference `mul_shift_var` + 3x modular `Scalar::mul` decomposition
+/// across boundary values, rounding midpoints, and random scalars.
+#[test]
+fn split_lambda_u128_matches_reference() {
+    let ref_split = |k: &Scalar| -> (Scalar, Scalar) {
+        let c1 = k.mul_shift_var(&G1, 384);
+        let c2 = k.mul_shift_var(&G2, 384);
+        let r2 = c1 * MINUS_B1 + c2 * MINUS_B2;
+        let r1 = -(r2 * LAMBDA) + *k;
+        (r1, r2)
+    };
+    let mut ks = vec![
+        Scalar::ZERO,
+        Scalar::ONE,
+        -Scalar::ONE,
+        LAMBDA,
+        LAMBDA + Scalar::ONE,
+        Scalar::from_u32(2),
+        -Scalar::from_u32(2),
+    ];
+    for v in super::vectors::SCALARS_NEAR_SPLIT_BOUNDS {
+        let s = Scalar::from_be_bytes(&hex32(v)).expect("below N");
+        ks.push(s);
+        ks.push(s + Scalar::ONE);
+        ks.push(-s);
+    }
+    let mut r = SplitMix64(0x5531_3239_676c_7600);
+    for _ in 0..4096 {
+        ks.push(sc(&rand_sc(&mut r)));
+    }
+    for k in &ks {
+        let (want_r1, want_r2) = ref_split(k);
+        let sp = k.split_lambda_u128();
+        let (got_r1, got_r2) = sp.to_scalars();
+        assert_eq!(got_r1, want_r1, "r1 mismatch for k={k:?}");
+        assert_eq!(got_r2, want_r2, "r2 mismatch for k={k:?}");
+    }
+}

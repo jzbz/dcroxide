@@ -50,15 +50,17 @@ pub use consensus::{
     is_strict_signature_encoding,
 };
 pub use engine::{
-    CanonicalP2pkhItem, CanonicalP2pkhKind, Engine, ScriptFlags, verify_canonical_p2pkh_batch,
+    CanonicalP2pkhItem, CanonicalP2pkhKind, CanonicalP2pkhView, Engine, ScriptFlags,
+    match_canonical_p2pkh, verify_canonical_p2pkh_batch,
 };
 pub use error::{ErrorKind, ScriptError};
 pub use opcode_table::*;
 pub use opcodes::{opcode_by_name, opcode_name};
 pub use script::{
-    as_small_int, contains_stake_op_codes, disasm_string, extract_script_hash,
-    generate_ssgen_block_ref, generate_ssgen_votes, get_precise_sig_op_count, get_sig_op_count,
-    is_pay_to_script_hash, is_push_only_script, is_small_int, is_unspendable,
+    ScriptSigOpAndStakeAnalysis, analyze_v0_sig_ops_and_stake, as_small_int,
+    contains_stake_op_codes, disasm_string, extract_script_hash, generate_ssgen_block_ref,
+    generate_ssgen_votes, get_precise_sig_op_count, get_sig_op_count, is_pay_to_script_hash,
+    is_push_only_script, is_small_int, is_unspendable,
 };
 pub use scriptnum::{
     CLTV_MAX_SCRIPT_NUM_LEN, CSV_MAX_SCRIPT_NUM_LEN, MATH_OP_CODE_MAX_SCRIPT_NUM_LEN, ScriptNum,

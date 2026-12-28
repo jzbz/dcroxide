@@ -180,6 +180,25 @@ pub(crate) trait Batch: Send + Sync + 'static {
     /// index is checked at most once, on whichever thread claims it.
     fn check(&self, index: usize) -> Result<(), RuleError>;
 
+    /// Maximum number of contiguous items a worker claims per step.  Defaults
+    /// to `1`, preserving single-item claiming and per-index [`Batch::claimed`]
+    /// hooks.
+    fn chunk_size(&self) -> usize {
+        1
+    }
+
+    /// Check a contiguous range `start..end` (`start < end <= len`), returning
+    /// `Ok(())` when every item passed or `Err((fail_idx, error))` naming the
+    /// **lowest** failing index inside `start..end`.
+    fn check_range(&self, start: usize, end: usize) -> Result<(), (usize, RuleError)> {
+        for idx in start..end {
+            if let Err(err) = self.check(idx) {
+                return Err((idx, err));
+            }
+        }
+        Ok(())
+    }
+
     /// Called in this crate's unit-test builds only, by a worker in the
     /// step that claims `index`, before it reads anything else: where a
     /// test holds a worker between a claim and its check.  `index` is
@@ -234,6 +253,7 @@ impl<B: Batch> Run<B> {
     /// does not decide which one stays.
     fn work(&self) {
         let mut ok = 0usize;
+        let step = self.batch.chunk_size().max(1);
         loop {
             if self.failed.load(Ordering::Relaxed) {
                 break;
@@ -242,21 +262,28 @@ impl<B: Batch> Run<B> {
             // turn this worker away from an item of the batch, the
             // failure flag least of all: a failure recorded meanwhile
             // may be of a higher index than this one.
-            let index = self.claim();
-            if index >= self.len {
+            let start = self.claim(step);
+            if start >= self.len {
                 break;
             }
-            match self.batch.check(index) {
+            let end = start.saturating_add(step).min(self.len);
+            let res = if step == 1 {
+                self.batch.check(start).map_err(|e| (start, e))
+            } else {
+                self.batch.check_range(start, end)
+            };
+            match res {
                 #[allow(
                     clippy::arithmetic_side_effects,
-                    reason = "one per claimed index, and every claimed index is below len"
+                    reason = "start < end <= self.len and each item is claimed at most once"
                 )]
-                Ok(()) => ok += 1,
-                Err(error) => {
+                Ok(()) => ok += end - start,
+                Err((fail_idx, error)) => {
+                    debug_assert!((start..end).contains(&fail_idx));
                     self.failed.store(true, Ordering::Relaxed);
                     let mut slot = self.failure.lock().expect("failure slot poisoned");
-                    if slot.as_ref().is_none_or(|(lowest, _)| index < *lowest) {
-                        *slot = Some((index, error));
+                    if slot.as_ref().is_none_or(|(lowest, _)| fail_idx < *lowest) {
+                        *slot = Some((fail_idx, error));
                     }
                     break;
                 }
@@ -265,16 +292,18 @@ impl<B: Batch> Run<B> {
         self.passed.fetch_add(ok, Ordering::SeqCst);
     }
 
-    /// Claim the next index.  It is the caller's from the counter's
-    /// step on, and an item of the batch when it is below `len`.
+    /// Claim the next `step` indices.  They are the caller's from the
+    /// counter's step on, and valid items of the batch when below `len`.
     ///
     /// The unit-test builds tell the batch of the claim here, in the
     /// same step (`Batch::claimed`), so that a test can hold a worker
     /// that has claimed an index and read nothing since.
-    fn claim(&self) -> usize {
-        let index = self.next.fetch_add(1, Ordering::Relaxed);
+    fn claim(&self, step: usize) -> usize {
+        let index = self.next.fetch_add(step, Ordering::Relaxed);
         #[cfg(test)]
-        self.batch.claimed(index);
+        if step == 1 {
+            self.batch.claimed(index);
+        }
         index
     }
 

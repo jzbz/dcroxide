@@ -2956,8 +2956,15 @@ mod tests {
             .expect("encode block");
             buf.reserve_exact(BlockRecord::SUFFIX_LEN);
             expected.push(Message::Block(b));
+            let header = dcroxide_wire::read_message_header_parsed(
+                &buf,
+                dcroxide_wire::PROTOCOL_VERSION,
+                NET,
+            )
+            .expect("header");
             frames.push_back(Ok(ReadFrame::RawBlock(RawBlockFrame {
                 buf,
+                header,
                 pver: dcroxide_wire::PROTOCOL_VERSION,
                 net: NET,
             })));
@@ -2973,15 +2980,29 @@ mod tests {
         let (_, mut bad_buf) = block_and_frame(500);
         bad_buf[MESSAGE_HEADER_SIZE] ^= 0xff;
         let bad_len = bad_buf.len() as u64;
+        let bad_header = dcroxide_wire::read_message_header_parsed(
+            &bad_buf,
+            dcroxide_wire::PROTOCOL_VERSION,
+            NET,
+        )
+        .expect("header");
         frames.push_back(Ok(ReadFrame::RawBlock(RawBlockFrame {
             buf: bad_buf,
+            header: bad_header,
             pver: dcroxide_wire::PROTOCOL_VERSION,
             net: NET,
         })));
         for tail in 501..505u32 {
             let (_, buf) = block_and_frame(tail);
+            let header = dcroxide_wire::read_message_header_parsed(
+                &buf,
+                dcroxide_wire::PROTOCOL_VERSION,
+                NET,
+            )
+            .expect("header");
             frames.push_back(Ok(ReadFrame::RawBlock(RawBlockFrame {
                 buf,
+                header,
                 pver: dcroxide_wire::PROTOCOL_VERSION,
                 net: NET,
             })));

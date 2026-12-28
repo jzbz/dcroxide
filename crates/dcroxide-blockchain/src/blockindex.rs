@@ -339,6 +339,20 @@ pub(crate) struct BlockVerWindow {
 #[derive(Default)]
 pub struct NodeStore {
     nodes: Vec<BlockNode>,
+    /// Length of the unbroken genesis-rooted linear prefix where
+    /// `nodes[i].height == i` and `nodes[i].parent == i - 1` (for `i > 0`),
+    /// enabling O(1) `ancestor` and `is_ancestor_of` lookups without walking
+    /// skip-list pointers.
+    linear_prefix_len: usize,
+    /// 1-entry cache of `(header.bits, calc_work_uint256(bits))` — difficulty
+    /// adjusts only every 144 blocks (>99.3% hit rate during header sync and
+    /// warm restarts).
+    last_work: Option<(u32, Uint256)>,
+    /// Lazily populated O(1) resolved agenda lookup table for the 14 statically
+    /// known consensus agendas (keyed by network/params pointer identity +
+    /// `known_agenda_slot`).
+    pub(crate) resolved_known_agendas:
+        core::cell::RefCell<Option<crate::agendas::ResolvedKnownAgendas>>,
     /// dcrd's per-deployment `thresholdStateCache`, keyed by the
     /// deployment's vote id and then its version and the
     /// interval-boundary block hash.
@@ -405,7 +419,7 @@ impl NodeStore {
     /// `newBlockNode`/`initBlockNode`).  The work sum accumulates from
     /// the parent when one is provided.
     pub fn new_node(&mut self, header: &BlockHeader, parent: Option<NodeId>) -> NodeId {
-        self.init_node(header, header.block_hash(), parent)
+        self.init_node(header, header.block_hash(), parent, None)
     }
 
     /// [`Self::new_node`] for a header whose block hash the caller has
@@ -427,17 +441,49 @@ impl NodeStore {
             dcroxide_chainhash::hash_h(&header.serialize()),
             "the hash handed to a new block node is not its header's"
         );
-        self.init_node(header, hash, parent)
+        self.init_node(header, hash, parent, None)
+    }
+
+    /// [`Self::new_node_with_hash`] with an active height-indexed chain hint
+    /// (used during startup `load_chain_state`) so `skip_to_ancestor` stays
+    /// O(1) even after a historical stale sibling breaks `linear_prefix_len`.
+    pub(crate) fn new_node_with_hash_and_chain(
+        &mut self,
+        header: &BlockHeader,
+        hash: Hash,
+        parent: Option<NodeId>,
+        active_chain: &[NodeId],
+    ) -> NodeId {
+        self.init_node(header, hash, parent, Some(active_chain))
+    }
+
+    #[inline]
+    fn calc_work_cached(&mut self, bits: u32) -> Uint256 {
+        if let Some((prev_bits, prev_work)) = self.last_work
+            && prev_bits == bits
+        {
+            return prev_work;
+        }
+        let work = calc_work_uint256(bits);
+        self.last_work = Some((bits, work));
+        work
     }
 
     /// The body of [`Self::new_node`] and [`Self::new_node_with_hash`]:
     /// the node for the header, under the given hash.
-    fn init_node(&mut self, header: &BlockHeader, hash: Hash, parent: Option<NodeId>) -> NodeId {
+    fn init_node(
+        &mut self,
+        header: &BlockHeader,
+        hash: Hash,
+        parent: Option<NodeId>,
+        active_chain: Option<&[NodeId]>,
+    ) -> NodeId {
+        let work_sum = self.calc_work_cached(header.bits);
         let mut node = BlockNode {
             parent: None,
             skip_to_ancestor: None,
             hash,
-            work_sum: calc_work_uint256(header.bits),
+            work_sum,
             height: i64::from(header.height),
             block_version: header.version,
             vote_bits: header.vote_bits,
@@ -467,19 +513,42 @@ impl NodeStore {
         };
         if let Some(parent_id) = parent {
             node.parent = Some(parent_id);
-            node.skip_to_ancestor = self.ancestor(parent_id, calc_skip_list_height(node.height));
+            let skip_h = calc_skip_list_height(node.height);
+            node.skip_to_ancestor = if let Some(chain) = active_chain
+                && let Ok(ph) = usize::try_from(self.node(parent_id).height)
+                && chain.get(ph).copied() == Some(parent_id)
+                && let Ok(sh) = usize::try_from(skip_h)
+                && let Some(&ancestor) = chain.get(sh)
+            {
+                debug_assert_eq!(self.ancestor(parent_id, skip_h), Some(ancestor));
+                Some(ancestor)
+            } else {
+                self.ancestor(parent_id, skip_h)
+            };
             let parent_work = self.node(parent_id).work_sum;
             node.work_sum.add(&parent_work);
         }
+        let idx = self.nodes.len();
         #[allow(
             clippy::arithmetic_side_effects,
             reason = "a Vec's len is at most isize::MAX, so len + 1 fits usize"
         )]
-        let id = u32::try_from(self.nodes.len() + 1)
+        let id = u32::try_from(idx + 1)
             .ok()
             .and_then(core::num::NonZeroU32::new)
             .map(NodeId)
             .expect("the block index holds fewer than u32::MAX nodes");
+        if idx == self.linear_prefix_len {
+            let extends_linear = if idx == 0 {
+                parent.is_none() && header.height == 0
+            } else {
+                parent.is_some_and(|p| p.index() == idx.saturating_sub(1))
+                    && header.height as usize == idx
+            };
+            if extends_linear {
+                self.linear_prefix_len = idx.saturating_add(1);
+            }
+        }
         self.nodes.push(node);
         id
     }
@@ -543,6 +612,16 @@ impl NodeStore {
         if height < 0 || height > self.node(id).height {
             return None;
         }
+        if id.index() < self.linear_prefix_len {
+            #[allow(
+                clippy::arithmetic_side_effects,
+                reason = "0 <= height <= id.index() < linear_prefix_len <= u32::MAX - 1"
+            )]
+            let ancestor = NodeId(
+                core::num::NonZeroU32::new((height as u32) + 1).expect("height + 1 is non-zero"),
+            );
+            return Some(ancestor);
+        }
 
         let mut n = Some(id);
         while let Some(cur) = n {
@@ -571,6 +650,9 @@ impl NodeStore {
     /// Whether this node is an ancestor of the target node; nodes are
     /// considered ancestors of themselves (dcrd `IsAncestorOf`).
     pub fn is_ancestor_of(&self, id: NodeId, target: NodeId) -> bool {
+        if target.index() < self.linear_prefix_len {
+            return id.index() <= target.index();
+        }
         self.ancestor(target, self.node(id).height) == Some(id)
     }
 

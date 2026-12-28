@@ -824,6 +824,99 @@ impl Immutable {
         true
     }
 
+    /// Single-pass in-place insert for monotonically non-decreasing priorities
+    /// (`value.height >= ancestor.priority`) on exclusively owned spine nodes:
+    /// updates `size` and `left_size` on the way down and attaches the leaf
+    /// directly without a read-only scout pass.  Falls back cleanly (undoing
+    /// any incremented spine counts) on shared nodes, non-monotonic priorities,
+    /// or duplicate keys.
+    pub fn put_new_monotonic_in_place(&mut self, key: Key, value: Value) -> bool {
+        let priority = value.height;
+        let head = key_head(&key);
+        let mut depth: usize = 0;
+        let mut duplicate = false;
+        let mut fallback = false;
+        let mut inserted = false;
+        {
+            let mut slot = &mut self.root;
+            #[allow(
+                clippy::arithmetic_side_effects,
+                reason = "subtree size is bounded by self.count + 1 (<< u32::MAX) and depth is \
+                          bounded by treap height"
+            )]
+            loop {
+                let Some(arc) = slot.as_ref() else {
+                    *slot = Some(Arc::new(TreapNode::new(
+                        key, value, priority, 1, None, None,
+                    )));
+                    inserted = true;
+                    break;
+                };
+                if arc.priority > priority || Arc::strong_count(arc) != 1 {
+                    fallback = true;
+                    break;
+                }
+                let n = Arc::make_mut(slot.as_mut().expect("checked above"));
+                match compare_key_with_node(head, &key, n) {
+                    Ordering::Equal => {
+                        duplicate = true;
+                        break;
+                    }
+                    Ordering::Less => {
+                        n.size += 1;
+                        n.left_size += 1;
+                        depth += 1;
+                        slot = &mut n.left;
+                    }
+                    Ordering::Greater => {
+                        n.size += 1;
+                        depth += 1;
+                        slot = &mut n.right;
+                    }
+                }
+            }
+        }
+        if inserted {
+            #[allow(
+                clippy::arithmetic_side_effects,
+                reason = "count and total_size are bounded as in `insert`"
+            )]
+            {
+                self.count += 1;
+                self.total_size += NODE_SIZE;
+            }
+            return true;
+        }
+        let _ = fallback;
+        if depth > 0 {
+            self.undo_monotonic_size_increments(head, &key, depth);
+        }
+        if duplicate {
+            return false;
+        }
+        self.put_new_in_place(key, value)
+    }
+
+    fn undo_monotonic_size_increments(&mut self, head: u64, key: &Key, depth: usize) {
+        let mut slot = &mut self.root;
+        #[allow(
+            clippy::arithmetic_side_effects,
+            reason = "reverses exact prior +1 increments along the same exclusive spine"
+        )]
+        for _ in 0..depth {
+            let n = Arc::make_mut(slot.as_mut().expect("undo path exists"));
+            n.size -= 1;
+            slot = match compare_key_with_node(head, key, n) {
+                Ordering::Less => {
+                    n.left_size -= 1;
+                    &mut n.left
+                }
+                Ordering::Greater => &mut n.right,
+                Ordering::Equal => unreachable!("undo depth stops before equal node"),
+            };
+        }
+    }
+
     /// Remove the key from this version and return the value it held:
     /// the version becomes the one [`Immutable::take`] returns.  When the
     /// key is missing, nothing changes and the answer is `None`.
@@ -2299,5 +2392,55 @@ mod tests {
         handle
             .join()
             .expect("deep spine drop must not overflow stack");
+    }
+
+    #[test]
+    fn put_new_monotonic_in_place_matches_general_across_fallbacks() {
+        let mut mono = Immutable::new();
+        let mut general = Immutable::new();
+        // Monotonic insertions (heights non-decreasing).
+        for i in 0u32..500 {
+            let k = counter_key(i.wrapping_mul(2654435761));
+            let v = Value::new(i / 5);
+            assert_eq!(
+                mono.put_new_monotonic_in_place(k, v),
+                general.put_new_in_place(k, v)
+            );
+        }
+        // Duplicate rejection at various depths.
+        for i in [0u32, 7, 123, 499] {
+            let k = counter_key(i.wrapping_mul(2654435761));
+            let v = Value::new(200);
+            assert!(!mono.put_new_monotonic_in_place(k, v));
+            assert!(!general.put_new_in_place(k, v));
+        }
+        // Non-monotonic priority fallback (smaller height than ancestors).
+        for i in 500u32..540 {
+            let k = counter_key(i.wrapping_mul(2654435761));
+            let v = Value::new(1);
+            assert_eq!(
+                mono.put_new_monotonic_in_place(k, v),
+                general.put_new_in_place(k, v)
+            );
+        }
+        // Shared snapshot CoW fallback must leave the snapshot untouched.
+        let snap_mono = mono.clone();
+        let snap_general = general.clone();
+        for i in 540u32..580 {
+            let k = counter_key(i.wrapping_mul(2654435761));
+            let v = Value::new(300);
+            assert_eq!(
+                mono.put_new_monotonic_in_place(k, v),
+                general.put_new_in_place(k, v)
+            );
+        }
+        for (a, b) in [(&mono, &general), (&snap_mono, &snap_general)] {
+            assert!(a.heap_invariant_ok());
+            assert_eq!(a.len(), b.len());
+            assert_eq!(a.size(), b.size());
+            for idx in 0..a.len() {
+                assert_eq!(a.get_by_index(idx), b.get_by_index(idx));
+            }
+        }
     }
 }

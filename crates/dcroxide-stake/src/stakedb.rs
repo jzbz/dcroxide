@@ -23,12 +23,13 @@ use dcroxide_database::{Bucket, Transaction};
 
 use crate::ticketdb::{
     BestChainState, CURRENT_DATABASE_VERSION, DatabaseInfo, LIVE_TICKETS_BUCKET_NAME,
-    MISSED_TICKETS_BUCKET_NAME, REVOKED_TICKETS_BUCKET_NAME, STAKE_BLOCK_UNDO_DATA_BUCKET_NAME,
-    STAKE_CHAIN_STATE_KEY_NAME, STAKE_DB_INFO_BUCKET_NAME, TICKETS_IN_BLOCK_BUCKET_NAME,
-    TicketDbError, TicketDbErrorKind, UndoTicketData, deserialize_best_chain_state,
-    deserialize_block_undo_data, deserialize_database_info, deserialize_ticket_hashes,
-    parse_ticket_value, serialize_best_chain_state, serialize_block_undo_data,
-    serialize_database_info, serialize_ticket_hashes, serialize_ticket_value, ticket_db_error,
+    MINIMUM_BEST_CHAIN_STATE_SIZE, MISSED_TICKETS_BUCKET_NAME, REVOKED_TICKETS_BUCKET_NAME,
+    STAKE_BLOCK_UNDO_DATA_BUCKET_NAME, STAKE_CHAIN_STATE_KEY_NAME, STAKE_DB_INFO_BUCKET_NAME,
+    TICKETS_IN_BLOCK_BUCKET_NAME, TicketDbError, TicketDbErrorKind, UNDO_TICKET_DATA_SIZE,
+    UndoTicketData, deserialize_best_chain_state, deserialize_block_undo_data,
+    deserialize_database_info, deserialize_ticket_hashes, parse_ticket_value,
+    serialize_best_chain_state_into, serialize_block_undo_data_into, serialize_database_info,
+    serialize_ticket_hashes_into, serialize_ticket_value, ticket_db_error,
 };
 use crate::ticketnode::{Node, StakeNodeParams};
 use crate::tickettreap::{Immutable, Key as TreapKey};
@@ -101,31 +102,35 @@ pub fn db_fetch_database_info(tx: &Transaction) -> Result<Option<DatabaseInfo>, 
     let Some(bucket) = meta.bucket(STAKE_DB_INFO_BUCKET_NAME) else {
         return Ok(None);
     };
-    match bucket.try_get(STAKE_DB_INFO_BUCKET_NAME)? {
+    match bucket.try_with_get(STAKE_DB_INFO_BUCKET_NAME, deserialize_database_info)? {
         None => Ok(None),
-        Some(v) => Ok(Some(deserialize_database_info(&v)?)),
+        Some(res) => Ok(Some(res?)),
     }
 }
 
 /// Fetch the best chain state (dcrd `DbFetchBestState`).
 pub fn db_fetch_best_state(tx: &Transaction) -> Result<BestChainState, StakeDbError> {
-    let v = tx
+    let res = tx
         .metadata()
-        .try_get(STAKE_CHAIN_STATE_KEY_NAME)?
+        .try_with_get(STAKE_CHAIN_STATE_KEY_NAME, deserialize_best_chain_state)?
         .ok_or_else(|| {
             ticket_db_error(
                 TicketDbErrorKind::MissingKey,
                 "missing key for chain state data",
             )
         })?;
-    Ok(deserialize_best_chain_state(&v)?)
+    Ok(res?)
 }
 
 /// Store the best chain state (dcrd `DbPutBestState`).
 pub fn db_put_best_state(tx: &Transaction, bcs: &BestChainState) -> Result<(), StakeDbError> {
+    let reserve = MINIMUM_BEST_CHAIN_STATE_SIZE
+        .saturating_add(32usize.saturating_mul(usize::from(bcs.per_block)));
     Ok(tx
         .metadata()
-        .put_owned(STAKE_CHAIN_STATE_KEY_NAME, serialize_best_chain_state(bcs))?)
+        .put_with(STAKE_CHAIN_STATE_KEY_NAME, reserve, |buf| {
+            serialize_best_chain_state_into(bcs, buf);
+        })?)
 }
 
 /// Fetch the block undo data for a height (dcrd
@@ -138,13 +143,15 @@ pub fn db_fetch_block_undo_data(
     let bucket = meta
         .bucket(STAKE_BLOCK_UNDO_DATA_BUCKET_NAME)
         .ok_or_else(|| missing_bucket(STAKE_BLOCK_UNDO_DATA_BUCKET_NAME))?;
-    let v = bucket.try_get(&height_key(height))?.ok_or_else(|| {
-        ticket_db_error(
-            TicketDbErrorKind::MissingKey,
-            "missing key for block undo data",
-        )
-    })?;
-    Ok(deserialize_block_undo_data(&v)?)
+    let res = bucket
+        .try_with_get(&height_key(height), deserialize_block_undo_data)?
+        .ok_or_else(|| {
+            ticket_db_error(
+                TicketDbErrorKind::MissingKey,
+                "missing key for block undo data",
+            )
+        })?;
+    Ok(res?)
 }
 
 /// Store the block undo data for a height (dcrd
@@ -158,7 +165,10 @@ pub fn db_put_block_undo_data(
     let bucket = meta
         .bucket(STAKE_BLOCK_UNDO_DATA_BUCKET_NAME)
         .ok_or_else(|| missing_bucket(STAKE_BLOCK_UNDO_DATA_BUCKET_NAME))?;
-    Ok(bucket.put_owned(&height_key(height), serialize_block_undo_data(utds))?)
+    let reserve = utds.len().saturating_mul(UNDO_TICKET_DATA_SIZE);
+    Ok(bucket.put_with(&height_key(height), reserve, |buf| {
+        serialize_block_undo_data_into(utds, buf);
+    })?)
 }
 
 /// Remove the block undo data for a height (dcrd
@@ -178,10 +188,12 @@ pub fn db_fetch_new_tickets(tx: &Transaction, height: u32) -> Result<Vec<Hash>, 
     let bucket = meta
         .bucket(TICKETS_IN_BLOCK_BUCKET_NAME)
         .ok_or_else(|| missing_bucket(TICKETS_IN_BLOCK_BUCKET_NAME))?;
-    let v = bucket.try_get(&height_key(height))?.ok_or_else(|| {
-        ticket_db_error(TicketDbErrorKind::MissingKey, "missing key for new tickets")
-    })?;
-    Ok(deserialize_ticket_hashes(&v)?)
+    let res = bucket
+        .try_with_get(&height_key(height), deserialize_ticket_hashes)?
+        .ok_or_else(|| {
+            ticket_db_error(TicketDbErrorKind::MissingKey, "missing key for new tickets")
+        })?;
+    Ok(res?)
 }
 
 /// Store the maturing ticket hashes for a height (dcrd
@@ -191,7 +203,10 @@ pub fn db_put_new_tickets(tx: &Transaction, height: u32, ths: &[Hash]) -> Result
     let bucket = meta
         .bucket(TICKETS_IN_BLOCK_BUCKET_NAME)
         .ok_or_else(|| missing_bucket(TICKETS_IN_BLOCK_BUCKET_NAME))?;
-    Ok(bucket.put_owned(&height_key(height), serialize_ticket_hashes(ths))?)
+    let reserve = ths.len().saturating_mul(32);
+    Ok(bucket.put_with(&height_key(height), reserve, |buf| {
+        serialize_ticket_hashes_into(ths, buf);
+    })?)
 }
 
 /// Remove the maturing ticket hashes for a height (dcrd
@@ -225,7 +240,7 @@ pub fn db_delete_ticket(
 fn delete_ticket(bucket: &Bucket<'_>, hash: &Hash) -> Result<(), StakeDbError> {
     // Check to see if the value exists before we delete it, propagating
     // any store read error rather than mistaking it for MissingKey.
-    if bucket.try_get(&hash.0)?.is_none() {
+    if !bucket.try_contains(&hash.0)? {
         return Err(ticket_db_error(
             TicketDbErrorKind::MissingKey,
             &format!("missing key {hash} to delete"),

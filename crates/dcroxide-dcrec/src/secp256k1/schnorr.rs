@@ -143,6 +143,18 @@ impl Signature {
         super::backend::schnorr_verify_fast(&self.r, &self.s, &e_bytes, pub_key)
     }
 
+    /// [`Signature::verify`] reusing precomputed odd-multiple tables on
+    /// `pub_key`.
+    pub fn verify_prepared(&self, hash: &[u8], pub_key: &super::PreparedPublicKey) -> bool {
+        if hash.len() != 32 {
+            return false;
+        }
+        let Some(e_bytes) = challenge_bytes(&self.r, hash) else {
+            return false;
+        };
+        super::backend::schnorr_verify_fast_prepared(&self.r, &self.s, &e_bytes, pub_key)
+    }
+
     /// Verification with the specific dcrd failure reason (mirrors dcrd's
     /// internal `schnorrVerify`; dcrd only exports the boolean form).
     pub fn verify_detailed(&self, hash: &[u8], pub_key: &PublicKey) -> Result<(), Error> {

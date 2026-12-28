@@ -3076,6 +3076,13 @@ impl<C: PoolChain> TxPool<C> {
         self.pool.len()
     }
 
+    /// Whether the main pool, stage pool, and orphan pool are all empty.
+    /// Used by connected-block notifications during IBD to skip per-transaction
+    /// pool maintenance in O(1) when nothing can match.
+    pub fn is_empty_with_orphans(&self) -> bool {
+        self.pool.is_empty() && self.staged.is_empty() && self.orphans.is_empty()
+    }
+
     /// The hashes of all transactions in the main pool (dcrd
     /// `TxHashes`).
     pub fn tx_hashes(&self) -> Vec<Hash> {

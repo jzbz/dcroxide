@@ -36,8 +36,9 @@ use crate::socktimeout::SocketTimeout;
 use dcroxide_database::BlockRecord;
 use dcroxide_peer::MsgTransport;
 use dcroxide_wire::{
-    CurrencyNet, MESSAGE_HEADER_SIZE, Message, read_message as wire_read_message,
-    read_message_header as wire_read_message_header, write_message as wire_write_message,
+    CurrencyNet, MESSAGE_HEADER_SIZE, Message, ParsedHeader,
+    read_message_header_parsed as wire_read_message_header_parsed,
+    read_message_payload as wire_read_message_payload, write_message as wire_write_message,
 };
 
 /// How long a single receive may block before the read loop comes back
@@ -341,7 +342,15 @@ pub struct WireTransport<S> {
     /// Lazy 256 KiB user-space read buffer coalescing header and small
     /// payload `recv(2)` syscalls during IBD.
     rx: ReadBuf,
+    /// Reusable payload scratch buffer for non-retained messages (`inv`,
+    /// `headers`, `ping`, `getdata`, etc.), eliminating per-message `Vec`
+    /// allocations on control traffic.
+    scratch_payload: Vec<u8>,
 }
+
+/// Cap retained capacity of `scratch_payload` after unusually large non-block
+/// messages so a single large `headers`/`inv` frame does not pin memory forever.
+const SCRATCH_PAYLOAD_MAX_RETAIN: usize = 256 * 1024;
 
 /// Capacity of [`WireTransport`]'s lazy user-space read buffer.
 const READ_BUF_CAPACITY: usize = 256 * 1024;
@@ -379,6 +388,7 @@ pub(crate) struct BlockFrame {
 /// decoding on a worker thread.
 pub(crate) struct RawBlockFrame {
     pub(crate) buf: Vec<u8>,
+    pub(crate) header: ParsedHeader,
     pub(crate) pver: u32,
     pub(crate) net: CurrencyNet,
 }
@@ -391,9 +401,10 @@ impl RawBlockFrame {
         self,
     ) -> Result<(dcroxide_wire::MsgBlock, BlockFrame, u64), dcroxide_peer::ReadError> {
         let began = Instant::now();
-        let decoded = wire_read_message(&self.buf, self.pver, self.net);
+        let payload = self.buf.get(MESSAGE_HEADER_SIZE..).unwrap_or(&[]);
+        let decoded = wire_read_message_payload(&self.header, payload, self.pver);
         let decode_nanos = u64::try_from(began.elapsed().as_nanos()).unwrap_or(u64::MAX);
-        let (msg, _) = decoded.map_err(|e| {
+        let msg = decoded.map_err(|e| {
             if e.kind_name().is_empty() {
                 dcroxide_peer::ReadError::io(e.to_string())
             } else {
@@ -446,6 +457,7 @@ impl<S> WireTransport<S> {
             decode_nanos: 0,
             block_frame: None,
             rx: ReadBuf::default(),
+            scratch_payload: Vec::new(),
         }
     }
 
@@ -937,14 +949,14 @@ impl<S: Read + Write + SocketTimeout> WireTransport<S> {
             }
             (Some(budget), BudgetStart::Waiter(since)) => ReadDeadline::After { since, budget },
         };
-        // Read the fixed-size header first so the payload length is
-        // known before any payload allocation (dcrd `readMessageHeader`
+        // Read the fixed-size header into a stack array first so the payload
+        // length is known before any heap allocation (dcrd `readMessageHeader`
         // then the payload read).
-        let mut buf = vec![0u8; MESSAGE_HEADER_SIZE];
+        let mut hdr_buf = [0u8; MESSAGE_HEADER_SIZE];
         read_exact_buffered(
             &mut self.stream,
             &mut self.rx,
-            &mut buf,
+            &mut hdr_buf,
             deadline,
             self.cancel.as_ref(),
             got,
@@ -952,32 +964,30 @@ impl<S: Read + Write + SocketTimeout> WireTransport<S> {
         )
         .map_err(|e| dcroxide_peer::ReadError::io(e.to_string()))?;
 
-        // Validate the header before reserving anything for the
-        // payload.  dcrd's `readMessageN` checks the global cap, the
-        // network magic, the command form, that the command is known,
-        // and the command's own maximum payload before it reaches
-        // `make([]byte, hdr.length)`.  Reserving on the global cap
-        // alone would let a peer name 32 MiB in 24 bytes and then
-        // never send the payload, holding that memory for the whole
-        // read budget on every one of `maxpeers` connections; the
-        // per-command maxima keep it to the message type's real bound.
-        let header = wire_read_message_header(&buf, self.pver, self.net)
+        // Validate the header before reserving anything for the payload
+        // (zero String allocation via `ParsedHeader`).
+        let header = wire_read_message_header_parsed(&hdr_buf, self.pver, self.net)
             .map_err(|e| dcroxide_peer::ReadError::wire(e.to_string()))?;
         let payload_len = header.payload_len as usize;
         let for_waiter = matches!(start, BudgetStart::Waiter(_));
-        if payload_len > 0 {
-            // Grow the payload buffer incrementally in bounded chunks as
-            // wire bytes actually arrive, instead of zero-faulting up to
-            // 26.3 MiB on a 24-byte header alone before any payload is
-            // sent.  For a block read for a waiter, reserve room for
-            // `BlockRecord::SUFFIX_LEN` on the final chunk so appending
-            // the block-file checksum does not move the completed buffer.
-            const INITIAL_PAYLOAD_CHUNK: usize = 64 * 1024;
+        let retain_block_frame = for_waiter && header.command_str() == "block";
+
+        const INITIAL_PAYLOAD_CHUNK: usize = 64 * 1024;
+        if retain_block_frame {
+            let initial_cap = MESSAGE_HEADER_SIZE
+                .saturating_add(payload_len.min(INITIAL_PAYLOAD_CHUNK))
+                .saturating_add(if payload_len <= INITIAL_PAYLOAD_CHUNK {
+                    BlockRecord::SUFFIX_LEN
+                } else {
+                    0
+                });
+            let mut buf = Vec::with_capacity(initial_cap);
+            buf.extend_from_slice(&hdr_buf);
             let mut remaining = payload_len;
             let mut step = payload_len.min(INITIAL_PAYLOAD_CHUNK);
             while remaining > 0 {
                 let take = remaining.min(step);
-                if for_waiter && header.command == "block" && take == remaining {
+                if take == remaining {
                     buf.reserve_exact(take.saturating_add(BlockRecord::SUFFIX_LEN));
                 }
                 let start_off = buf.len();
@@ -995,58 +1005,80 @@ impl<S: Read + Write + SocketTimeout> WireTransport<S> {
                 remaining = remaining.saturating_sub(take);
                 step = step.saturating_mul(2);
             }
+            if defer_block {
+                return Ok(ReadFrame::RawBlock(RawBlockFrame {
+                    buf,
+                    header,
+                    pver: self.pver,
+                    net: self.net,
+                }));
+            }
+            let timed = Some(Instant::now());
+            let decoded =
+                wire_read_message_payload(&header, &buf[MESSAGE_HEADER_SIZE..], self.pver);
+            if let Some(began) = timed {
+                let nanos = u64::try_from(began.elapsed().as_nanos()).unwrap_or(u64::MAX);
+                self.decode_nanos = self.decode_nanos.saturating_add(nanos);
+            }
+            let msg = decoded.map_err(|e| {
+                if e.kind_name().is_empty() {
+                    dcroxide_peer::ReadError::io(e.to_string())
+                } else {
+                    dcroxide_peer::ReadError::wire(e.to_string())
+                }
+            })?;
+            if matches!(msg, Message::Block(_)) {
+                self.block_frame = Some(BlockFrame {
+                    buf,
+                    payload_at: MESSAGE_HEADER_SIZE,
+                    net: self.net,
+                });
+            }
+            return Ok(ReadFrame::Decoded(msg));
         }
 
-        if defer_block && for_waiter && header.command == "block" {
-            return Ok(ReadFrame::RawBlock(RawBlockFrame {
-                buf,
-                pver: self.pver,
-                net: self.net,
-            }));
+        // Non-retained frame: reuse `self.scratch_payload` (zero alloc for
+        // header-only and repeated control frames).
+        self.scratch_payload.clear();
+        if payload_len > 0 {
+            let mut remaining = payload_len;
+            let mut step = payload_len.min(INITIAL_PAYLOAD_CHUNK);
+            while remaining > 0 {
+                let take = remaining.min(step);
+                let start_off = self.scratch_payload.len();
+                self.scratch_payload
+                    .resize(start_off.saturating_add(take), 0);
+                read_exact_buffered(
+                    &mut self.stream,
+                    &mut self.rx,
+                    &mut self.scratch_payload[start_off..],
+                    deadline,
+                    self.cancel.as_ref(),
+                    got,
+                    &mut self.read_timeout_armed,
+                )
+                .map_err(|e| dcroxide_peer::ReadError::io(e.to_string()))?;
+                remaining = remaining.saturating_sub(take);
+                step = step.saturating_mul(2);
+            }
         }
 
-        // A codec failure is a wire-protocol violation the daemon bans
-        // on -- but only when it carries a dcrd `wire.ErrorCode`.
-        // dcrd's `wire/message.go` returns `BtcDecode`'s error raw, so a
-        // truncated or malformed payload body surfaces as Go's
-        // `io.ErrUnexpectedEOF`, `errors.As(err, &errCode)` fails, and
-        // the peer is dropped without a ban.  Only dcrd's own
-        // `messageError` paths -- checksum, trailing bytes, the header
-        // checks, the coded limits inside the decoders -- ban.
-        //
-        // `kind_name()` is that test: it is empty exactly for
-        // `WireError::Eof` and `WireError::UnexpectedEof`, the two Go io
-        // errors.  Over-banning here would cost an honest peer 24 hours
-        // over a decoder parity gap, and the handshake reads below are
-        // unauthenticated.
-        //
-        // A read made for a waiter is timed here, over the checksum and
-        // the decode: two clock reads a message, on that reader's thread.
         let timed = for_waiter.then(Instant::now);
-        let decoded = wire_read_message(&buf, self.pver, self.net);
+        let decoded = wire_read_message_payload(&header, &self.scratch_payload, self.pver);
         if let Some(began) = timed {
             let nanos = u64::try_from(began.elapsed().as_nanos()).unwrap_or(u64::MAX);
             self.decode_nanos = self.decode_nanos.saturating_add(nanos);
         }
-        let (msg, _) = decoded.map_err(|e| {
+        if self.scratch_payload.capacity() > SCRATCH_PAYLOAD_MAX_RETAIN {
+            self.scratch_payload = Vec::new();
+        }
+        let msg = decoded.map_err(|e| {
             if e.kind_name().is_empty() {
                 dcroxide_peer::ReadError::io(e.to_string())
             } else {
                 dcroxide_peer::ReadError::wire(e.to_string())
             }
         })?;
-        // A block read for a waiter keeps the frame it was decoded from.
-        // The decode consumed the whole payload and nothing else
-        // (`dcroxide_wire::read_message` refuses trailing bytes, as
-        // dcrd's `ReadMessageN` does), so the payload is the bytes of
-        // this block and of nothing more.
-        if for_waiter && matches!(msg, Message::Block(_)) {
-            self.block_frame = Some(BlockFrame {
-                buf,
-                payload_at: MESSAGE_HEADER_SIZE,
-                net: self.net,
-            });
-        }
         Ok(ReadFrame::Decoded(msg))
     }
 

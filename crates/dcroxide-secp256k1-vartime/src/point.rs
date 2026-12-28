@@ -5,6 +5,7 @@
 //! and [`Fallback`], the answer of a step that declined.  All inputs are
 //! public; everything is variable time.
 
+pub use crate::ecmult::PreparedPoint;
 use crate::field::Fe;
 use crate::group::{Ge, Gej};
 use crate::scalar::Scalar;
@@ -100,6 +101,16 @@ impl Affine {
     pub fn y_is_odd(&self) -> bool {
         self.check();
         self.0.y.is_odd()
+    }
+
+    /// Precompute window-5 odd-multiple tables `(Q, lambda*Q)` sharing a
+    /// single `global_z` denominator for repeated [`ecmult_prepared_var`]
+    /// calls against this point.
+    #[inline]
+    #[must_use]
+    pub fn prepare(&self) -> PreparedPoint {
+        self.check();
+        PreparedPoint::from_ge(&self.0)
     }
 }
 
@@ -197,6 +208,14 @@ pub fn ecmult_var(a: &Affine, na: &Scalar, ng: &Scalar) -> Option<Point> {
     crate::ecmult::ecmult_var(&a.0, na, ng).map(Point)
 }
 
+/// `ng*G + na*A` reusing a precomputed [`PreparedPoint`] for `A` (produced by
+/// [`Affine::prepare`]).
+#[inline]
+#[must_use]
+pub fn ecmult_prepared_var(a: &PreparedPoint, na: &Scalar, ng: &Scalar) -> Option<Point> {
+    crate::ecmult::ecmult_prepared_var(a, na, ng).map(Point)
+}
+
 /// Batch multi-scalar multiplication `ng*G + sum_k(scalars[k] * points[k])`
 /// for up to [`MAX_BATCH_POINTS`] affine points, sharing a single 129-step
 /// Straus doubling loop and a single Montgomery batch field inversion.
@@ -209,10 +228,10 @@ pub fn ecmult_batch_var(points: &[Affine], scalars: &[Scalar], ng: &Scalar) -> O
     if points.len() != scalars.len() || points.len() > MAX_BATCH_POINTS {
         return None;
     }
-    let mut ges = [Ge::INFINITY; MAX_BATCH_POINTS];
-    for (dst, src) in ges.iter_mut().zip(points.iter()) {
+    let mut ge_pts = [Ge::INFINITY; MAX_BATCH_POINTS];
+    for (dst, src) in ge_pts.iter_mut().zip(points.iter()) {
         src.check();
         *dst = src.0;
     }
-    crate::ecmult::ecmult_batch_var(&ges[..points.len()], scalars, ng).map(Point)
+    crate::ecmult::ecmult_batch_var(&ge_pts[..points.len()], scalars, ng).map(Point)
 }

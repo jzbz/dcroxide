@@ -214,6 +214,32 @@ pub struct PublicKey {
     point: backend::KeyPoint,
 }
 
+/// A validated [`PublicKey`] together with precomputed window-5 odd-multiple
+/// tables (`Q` and `lambda*Q` sharing a single `global_z`), allowing repeated
+/// ECDSA and Schnorr verifications against recurring public keys to skip
+/// per-signature table construction.
+#[derive(Clone, Copy)]
+pub struct PreparedPublicKey {
+    pub_key: PublicKey,
+    prepared: backend::PreparedKeyPoint,
+}
+
+impl fmt::Debug for PreparedPublicKey {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        f.debug_tuple("PreparedPublicKey")
+            .field(&self.pub_key)
+            .finish()
+    }
+}
+
+impl PreparedPublicKey {
+    /// The underlying validated [`PublicKey`].
+    #[inline]
+    pub fn as_key(&self) -> &PublicKey {
+        &self.pub_key
+    }
+}
+
 impl fmt::Debug for PublicKey {
     fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
         f.write_str("PublicKey(")?;
@@ -318,6 +344,16 @@ impl PublicKey {
             return false;
         }
         backend::has_valid_x(x)
+    }
+
+    /// Precompute odd-multiple tables for repeated ECDSA and Schnorr
+    /// signature verifications against this public key.
+    #[inline]
+    pub fn prepare(&self) -> PreparedPublicKey {
+        PreparedPublicKey {
+            pub_key: *self,
+            prepared: backend::prepare_key(self),
+        }
     }
 
     /// The 33-byte compressed serialization (dcrd `SerializeCompressed`).

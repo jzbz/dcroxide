@@ -721,6 +721,26 @@ impl crate::thresholdstate::VoteChainView for NodeBranchView<'_> {
             }
         }
     }
+
+    fn resolve_known_agenda<'a>(
+        &self,
+        slot: usize,
+        params: &'a dcroxide_chaincfg::Params,
+    ) -> Option<crate::agendas::ConsensusAgenda<'a>> {
+        let historical = self.historical_agendas(params.net);
+        {
+            let cache = self.store.resolved_known_agendas.borrow();
+            if let Some(table) = cache.as_ref()
+                && table.matches(params, historical)
+            {
+                return table.get(slot, params);
+            }
+        }
+        let built = crate::agendas::ResolvedKnownAgendas::build(params, historical);
+        let result = built.get(slot, params);
+        *self.store.resolved_known_agendas.borrow_mut() = Some(built);
+        result
+    }
 }
 
 /// Build an exact sliding-window bitset for `min_ver` over up to

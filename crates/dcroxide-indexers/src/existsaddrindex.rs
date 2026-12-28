@@ -26,7 +26,8 @@ use crate::common::{
     db_put_indexer_tip, drop_flat_index, notify_sync_subscribers, tip,
 };
 use crate::error::{ErrorKind, IdxError, indexer_error};
-use crate::existsaddr::memtable::Candidate;
+use crate::existsaddr::memtable::PreparedPartitionRun;
+use crate::existsaddr::policy::PARTITIONS;
 use crate::existsaddr::policy::Policy;
 use crate::existsaddr::runs::{self, BASE, DELTA};
 use crate::existsaddr::store::{self, AddrStore};
@@ -153,10 +154,9 @@ struct PreparedConnect {
     block: Arc<MsgBlock>,
     /// The block's hash, for the tip row.
     hash: Hash,
-    /// The keys to hand to the memtable, each with its partition and the
-    /// version the partition had when the key was filtered, sorted, less
-    /// those the memtable held then.
-    candidates: Vec<Candidate>,
+    /// Pre-partitioned, pre-sorted, pre-filtered runs to move into the
+    /// memtable inside the `on_commit` hook without reallocating.
+    runs: Vec<PreparedPartitionRun>,
     /// The copy of the unconfirmed overlay the connect was queued with:
     /// what its hook removes from the overlay.
     copied: Vec<[u8; ADDR_KEY_SIZE]>,
@@ -169,7 +169,7 @@ struct PreparedConnectBatch {
     blocks: Vec<Arc<MsgBlock>>,
     last_hash: Hash,
     last_height: i32,
-    candidates: Vec<Candidate>,
+    runs: Vec<PreparedPartitionRun>,
     copied: Vec<[u8; ADDR_KEY_SIZE]>,
 }
 
@@ -686,34 +686,30 @@ impl ExistsAddrIndex {
         }
     }
 
-    /// The keys a connect hands to the memtable: the block's and the
-    /// copied overlay's, each with its partition and that partition's
-    /// version, less those the memtable holds now, sorted.
-    fn candidates(
+    /// Partition block and overlay keys directly into 256 buckets via 4-lane
+    /// SIMD SipHash-2-4, then sort/dedup each bucket with `cmp_keys` and filter
+    /// under a single read lock per non-empty partition.
+    fn prepare_partition_runs(
         &self,
-        mut used_addrs: Vec<[u8; ADDR_KEY_SIZE]>,
+        used_addrs: &[[u8; ADDR_KEY_SIZE]],
         copied: &[[u8; ADDR_KEY_SIZE]],
-    ) -> Vec<Candidate> {
-        used_addrs.extend_from_slice(copied);
-        used_addrs.sort_unstable();
-        used_addrs.dedup();
+    ) -> Vec<PreparedPartitionRun> {
         let part = self.store.partitioner();
-        // Partition keys 4 at a time via SIMD SipHash-2-4, then filter.
-        let mut tagged: Vec<(u8, [u8; ADDR_KEY_SIZE])> = Vec::with_capacity(used_addrs.len());
-        let (chunks, rem) = used_addrs.as_chunks::<4>();
-        for chunk in chunks {
-            let ps = part.of_x4(chunk);
-            for (p, k) in ps.into_iter().zip(*chunk) {
-                tagged.push((p, k));
+        let mut buckets: Box<[Vec<[u8; ADDR_KEY_SIZE]>; PARTITIONS]> =
+            Box::new(core::array::from_fn(|_| Vec::new()));
+        for slice in [used_addrs, copied] {
+            let (chunks, rem) = slice.as_chunks::<4>();
+            for chunk in chunks {
+                let ps = part.of_x4(chunk);
+                for (p, k) in ps.into_iter().zip(*chunk) {
+                    buckets[usize::from(p)].push(k);
+                }
+            }
+            for &k in rem {
+                buckets[usize::from(part.of(&k))].push(k);
             }
         }
-        for &k in rem {
-            tagged.push((part.of(&k), k));
-        }
-        // Sorted by partition, so the hook takes each partition's lock
-        // once and hashes nothing under the writer semaphore; and with the
-        // versions, so it searches only the partitions changed since.
-        self.store.mem.filter(tagged)
+        self.store.mem.filter_buckets(&mut buckets)
     }
 
     /// A connect's work for `block` that needs no transaction, with
@@ -768,12 +764,13 @@ impl ExistsAddrIndex {
         block: &Arc<MsgBlock>,
         copied: Vec<[u8; ADDR_KEY_SIZE]>,
     ) -> PreparedConnect {
-        let candidates = self.candidates(self.used_addrs(block), &copied);
+        let used_addrs = self.used_addrs(block);
+        let runs = self.prepare_partition_runs(&used_addrs, &copied);
         PreparedConnect {
             store: Arc::clone(&self.store),
             block: Arc::clone(block),
             hash: block.header.block_hash(),
-            candidates,
+            runs,
             copied,
         }
     }
@@ -812,16 +809,14 @@ impl ExistsAddrIndex {
             }
             blocks.push(Arc::clone(&ntfn.block));
         }
-        all_copied.sort_unstable();
-        all_copied.dedup();
-        let candidates = self.candidates(used_addrs, &all_copied);
+        let runs = self.prepare_partition_runs(&used_addrs, &all_copied);
         let last_block = &ntfns[ntfns.len().saturating_sub(1)].block;
         Some(PreparedConnectBatch {
             store: Arc::clone(&self.store),
             blocks,
             last_hash: last_block.header.block_hash(),
             last_height: block_height(last_block) as i32,
-            candidates,
+            runs,
             copied: all_copied,
         })
     }
@@ -862,7 +857,7 @@ impl ExistsAddrIndex {
         block: &Arc<MsgBlock>,
         prepared: Option<PreparedConnect>,
     ) -> Result<(), IdxError> {
-        let (hash, candidates, copied) = match prepared {
+        let (hash, runs, copied) = match prepared {
             // An index's store is never replaced, so the store's
             // allocation is the index's identity.
             Some(prepared)
@@ -874,24 +869,14 @@ impl ExistsAddrIndex {
                     .faults
                     .prepared_connects
                     .fetch_add(1, Ordering::SeqCst);
-                (prepared.hash, prepared.candidates, prepared.copied)
+                (prepared.hash, prepared.runs, prepared.copied)
             }
             _ => {
                 let used_addrs = self.used_addrs(block);
-                // Hand all the newly used addresses to the memtable,
-                // skipping any it already holds, along with any addresses
-                // seen in mempool at this time; the hook then removes
-                // those from the unconfirmed map.
-                // The copy made when this connect was queued, when one
-                // was (`ExistsAddrUnconfirmed::with_copy`): the overlay
-                // as it stood then, so a key the pool adds while the
-                // connect waits in the queue stays for the next one.
-                // Otherwise the overlay as it stands, which is what
-                // dcrd's connect drains.
                 let queued = self.mp_exists_addr.take_copy();
                 let copied = queued.unwrap_or_else(|| self.mp_exists_addr.keys());
-                let candidates = self.candidates(used_addrs, &copied);
-                (block.header.block_hash(), candidates, copied)
+                let runs = self.prepare_partition_runs(&used_addrs, &copied);
+                (block.header.block_hash(), runs, copied)
             }
         };
 
@@ -917,15 +902,12 @@ impl ExistsAddrIndex {
         let store = Arc::clone(&self.store);
         let overlay = Arc::clone(&self.mp_exists_addr);
         let hand_over = move || {
-            // A flush, this commit's own or an earlier one, may have
-            // merged some candidates' partitions since they were
-            // filtered, and a connect outside the subscriber may have
-            // handed some of them over; the insert searches again every
-            // partition whose version has moved since.
-            store.mem.insert_candidates(&candidates);
-            let mut overlay = overlay.write().expect("unconfirmed overlay lock poisoned");
-            for key in &copied {
-                overlay.remove(key);
+            store.mem.insert_prepared_runs(runs);
+            if !copied.is_empty() {
+                let mut overlay = overlay.write().expect("unconfirmed overlay lock poisoned");
+                for key in &copied {
+                    overlay.remove(key);
+                }
             }
         };
         #[cfg(test)]
@@ -989,15 +971,17 @@ impl ExistsAddrIndex {
             prepared.last_height,
         )?;
 
-        let candidates = prepared.candidates;
+        let runs = prepared.runs;
         let copied = prepared.copied;
         let store = Arc::clone(&self.store);
         let overlay = Arc::clone(&self.mp_exists_addr);
         let hand_over = move || {
-            store.mem.insert_candidates(&candidates);
-            let mut overlay = overlay.write().expect("unconfirmed overlay lock poisoned");
-            for key in &copied {
-                overlay.remove(key);
+            store.mem.insert_prepared_runs(runs);
+            if !copied.is_empty() {
+                let mut overlay = overlay.write().expect("unconfirmed overlay lock poisoned");
+                for key in &copied {
+                    overlay.remove(key);
+                }
             }
         };
         #[cfg(test)]

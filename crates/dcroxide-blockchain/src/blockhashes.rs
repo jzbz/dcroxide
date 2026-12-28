@@ -369,9 +369,64 @@ struct PredictedFilterInput {
 /// actual spent UTXO scripts on the connect thread.
 #[derive(Debug, Clone)]
 pub(crate) struct SpeculativeFilter {
-    filter: FilterV2,
+    filter: Arc<FilterV2>,
     filter_hash: Hash,
     preds: Vec<PredictedFilterInput>,
+    /// Number of leading `preds` entries belonging to the regular tree.
+    reg_preds_len: usize,
+}
+
+/// Streaming verifier for one tree's predicted committed inputs inside a
+/// [`SpeculativeFilter`], checked inline during transaction connection while
+/// spent UTXO entries are already resolved and hot in L1.
+pub(crate) struct InlineFilterVerifier<'a> {
+    preds: &'a [PredictedFilterInput],
+    cursor: usize,
+    ok: bool,
+}
+
+impl InlineFilterVerifier<'_> {
+    /// Verify the next committed input in block traversal order.
+    #[inline]
+    pub(crate) fn check_input(
+        &mut self,
+        tree: i8,
+        tx_idx: usize,
+        tx_in_idx: usize,
+        prev_out_tree: i8,
+        script_ver: u16,
+        pk_script: &[u8],
+    ) {
+        if !self.ok {
+            return;
+        }
+        let Some(pred) = self.preds.get(self.cursor) else {
+            self.ok = false;
+            return;
+        };
+        if pred.tree != tree
+            || pred.tx_idx as usize != tx_idx
+            || pred.tx_in_idx as usize != tx_in_idx
+            || !SpeculativeFilter::pred_matches(pred, prev_out_tree, script_ver, pk_script)
+        {
+            self.ok = false;
+            return;
+        }
+        self.cursor = self.cursor.wrapping_add(1);
+    }
+
+    /// Mark this inline verification as failed so the caller falls back to a
+    /// fresh filter build.
+    #[inline]
+    pub(crate) fn fail(&mut self) {
+        self.ok = false;
+    }
+
+    /// Whether every predicted input in this tree matched without extras.
+    #[inline]
+    pub(crate) fn is_complete(&self) -> bool {
+        self.ok && self.cursor == self.preds.len()
+    }
 }
 
 impl SpeculativeFilter {
@@ -486,11 +541,13 @@ impl SpeculativeFilter {
 
         // Visit regular non-coinbase inputs first, then stake SStx/TAdd inputs
         // (matching `dcroxide_gcs::blockcf2::build` traversal order).
+        let mut reg_preds_len = 0usize;
         for (i, tx) in block.transactions.iter().enumerate().skip(1) {
             for (tx_in_idx, tx_in) in tx.tx_in.iter().enumerate() {
                 if !push_input(TX_TREE_REGULAR, i, tx_in_idx, &tx_in.signature_script) {
                     return None;
                 }
+                reg_preds_len += 1;
             }
         }
         for (i, (tx, &tx_type)) in block.stransactions.iter().zip(tx_types.stake()).enumerate() {
@@ -581,10 +638,77 @@ impl SpeculativeFilter {
         }
         let filter_hash = filter.hash();
         Some(SpeculativeFilter {
-            filter,
+            filter: Arc::new(filter),
             filter_hash,
             preds,
+            reg_preds_len,
         })
+    }
+
+    #[inline]
+    fn pred_matches(
+        pred: &PredictedFilterInput,
+        prev_out_tree: i8,
+        script_ver: u16,
+        pk_script: &[u8],
+    ) -> bool {
+        if script_ver != 0
+            || pk_script.is_empty()
+            || pk_script.len() > dcroxide_txscript::MAX_SCRIPT_SIZE
+        {
+            return false;
+        }
+        let effective = if prev_out_tree == 1 && is_filter_stake_output_v0(pk_script) {
+            &pk_script[1..]
+        } else {
+            pk_script
+        };
+        match pred.kind {
+            PredFilterKind::EcdsaP2pkh => {
+                effective.len() == 25
+                    && effective[0] == dcroxide_txscript::OP_DUP
+                    && effective[1] == dcroxide_txscript::OP_HASH160
+                    && effective[2] == dcroxide_txscript::OP_DATA_20
+                    && effective[23] == dcroxide_txscript::OP_EQUALVERIFY
+                    && effective[24] == dcroxide_txscript::OP_CHECKSIG
+                    && effective[3..23] == pred.hash20
+            }
+            PredFilterKind::SchnorrP2pkh => {
+                effective.len() == 26
+                    && effective[0] == dcroxide_txscript::OP_DUP
+                    && effective[1] == dcroxide_txscript::OP_HASH160
+                    && effective[2] == dcroxide_txscript::OP_DATA_20
+                    && effective[23] == dcroxide_txscript::OP_EQUALVERIFY
+                    && effective[24] == dcroxide_txscript::OP_2
+                    && effective[25] == dcroxide_txscript::OP_CHECKSIGALT
+                    && effective[3..23] == pred.hash20
+            }
+            PredFilterKind::P2sh => {
+                effective.len() == 23
+                    && effective[0] == dcroxide_txscript::OP_HASH160
+                    && effective[1] == dcroxide_txscript::OP_DATA_20
+                    && effective[22] == dcroxide_txscript::OP_EQUAL
+                    && effective[2..22] == pred.hash20
+            }
+        }
+    }
+
+    /// Create a streaming verifier for the stake tree's predicted committed inputs.
+    pub(crate) fn stake_inline_verifier(&self) -> InlineFilterVerifier<'_> {
+        InlineFilterVerifier {
+            preds: &self.preds[self.reg_preds_len..],
+            cursor: 0,
+            ok: true,
+        }
+    }
+
+    /// Create a streaming verifier for the regular tree's predicted committed inputs.
+    pub(crate) fn regular_inline_verifier(&self) -> InlineFilterVerifier<'_> {
+        InlineFilterVerifier {
+            preds: &self.preds[..self.reg_preds_len],
+            cursor: 0,
+            ok: true,
+        }
     }
 
     /// Verify in O(inputs) that every committed input's actual spent script
@@ -614,54 +738,15 @@ impl SpeculativeFilter {
             ) else {
                 return false;
             };
-            if script_ver != 0
-                || pk_script.is_empty()
-                || pk_script.len() > dcroxide_txscript::MAX_SCRIPT_SIZE
-            {
-                return false;
-            }
-            let effective = if prev_out.tree == 1 && is_filter_stake_output_v0(pk_script) {
-                &pk_script[1..]
-            } else {
-                pk_script
-            };
-            let matched = match pred.kind {
-                PredFilterKind::EcdsaP2pkh => {
-                    effective.len() == 25
-                        && effective[0] == dcroxide_txscript::OP_DUP
-                        && effective[1] == dcroxide_txscript::OP_HASH160
-                        && effective[2] == dcroxide_txscript::OP_DATA_20
-                        && effective[23] == dcroxide_txscript::OP_EQUALVERIFY
-                        && effective[24] == dcroxide_txscript::OP_CHECKSIG
-                        && effective[3..23] == pred.hash20
-                }
-                PredFilterKind::SchnorrP2pkh => {
-                    effective.len() == 26
-                        && effective[0] == dcroxide_txscript::OP_DUP
-                        && effective[1] == dcroxide_txscript::OP_HASH160
-                        && effective[2] == dcroxide_txscript::OP_DATA_20
-                        && effective[23] == dcroxide_txscript::OP_EQUALVERIFY
-                        && effective[24] == dcroxide_txscript::OP_2
-                        && effective[25] == dcroxide_txscript::OP_CHECKSIGALT
-                        && effective[3..23] == pred.hash20
-                }
-                PredFilterKind::P2sh => {
-                    effective.len() == 23
-                        && effective[0] == dcroxide_txscript::OP_HASH160
-                        && effective[1] == dcroxide_txscript::OP_DATA_20
-                        && effective[22] == dcroxide_txscript::OP_EQUAL
-                        && effective[2..22] == pred.hash20
-                }
-            };
-            if !matched {
+            if !Self::pred_matches(pred, prev_out.tree, script_ver, pk_script) {
                 return false;
             }
         }
         true
     }
 
-    pub(crate) fn filter(&self) -> &FilterV2 {
-        &self.filter
+    pub(crate) fn filter_arc(&self) -> Arc<FilterV2> {
+        Arc::clone(&self.filter)
     }
 
     pub(crate) fn filter_hash(&self) -> Hash {
@@ -707,6 +792,10 @@ fn extract_p2sh_redeem_for_filter(sig_script: &[u8]) -> Option<&[u8]> {
 struct HashedBlockExtras {
     merkle_leaves: BlockMerkleLeaves,
     tx_types: Arc<BlockTxTypes>,
+    /// Precomputed DCP0005 combined merkle root of regular and stake roots.
+    combined_merkle_root: Hash,
+    /// Precomputed Hash256PRNG ticket-lottery IV for this block's header.
+    lottery_iv: Hash,
     /// Whether every output of every regular transaction in the block has
     /// `contains_stake_op_codes == Ok(false)`, for `(treasury_inactive, treasury_active)`.
     reg_outputs_stake_op_clean: (bool, bool),
@@ -714,47 +803,129 @@ struct HashedBlockExtras {
     speculative_filter: Option<Arc<SpeculativeFilter>>,
 }
 
-/// Check whether every output of every regular transaction in `block` parses
-/// cleanly and contains no stake opcodes, for `(treasury_inactive, treasury_active)`.
-fn regular_outputs_stake_op_clean(block: &MsgBlock) -> (bool, bool) {
+/// Compute `BlockSigOps` (both treasury states, both trees) and regular-output
+/// stake-opcode cleanliness in a single script scan over the block.
+fn analyze_block_sig_ops_and_stake(
+    block: &MsgBlock,
+    tx_types: &BlockTxTypes,
+) -> (BlockSigOps, (bool, bool)) {
+    let mut reg_inactive: Option<u32> = Some(0);
+    let mut reg_active: Option<u32> = Some(0);
     let mut clean_inactive = true;
     let mut clean_active = true;
-    for tx in &block.transactions {
-        for tx_out in &tx.tx_out {
-            if clean_active {
-                match dcroxide_txscript::contains_stake_op_codes(&tx_out.pk_script, true) {
-                    Ok(false) => {}
-                    _ => {
-                        clean_active = false;
-                        // If active found a stake opcode (possibly treasury) or parse err,
-                        // check inactive separately.
-                        if clean_inactive
-                            && !matches!(
-                                dcroxide_txscript::contains_stake_op_codes(
-                                    &tx_out.pk_script,
-                                    false
-                                ),
-                                Ok(false)
-                            )
-                        {
-                            clean_inactive = false;
-                        }
-                    }
+
+    let add_count = |acc: &mut Option<u32>, count: usize| {
+        if let Some(cur) = *acc {
+            *acc = u32::try_from(count).ok().and_then(|c| cur.checked_add(c));
+        }
+    };
+
+    for (tx, &tx_type) in block.transactions.iter().zip(tx_types.regular()) {
+        let is_cb_inactive = dcroxide_standalone::is_coin_base_tx(tx, false);
+        let is_cb_active = dcroxide_standalone::is_coin_base_tx(tx, true);
+        let is_tbase = dcroxide_stake::is_treasury_base(tx);
+        let is_ssgen = tx_type == TxType::SSGen;
+
+        let mut tx_inactive: Option<u32> = Some(0);
+        let mut tx_active: Option<u32> = Some(0);
+
+        for (j, tx_in) in tx.tx_in.iter().enumerate() {
+            let need_in_inactive = !is_cb_inactive && !(is_ssgen && j == 0);
+            let need_in_active = !is_tbase && !is_cb_active && !(is_ssgen && j == 0);
+            if need_in_inactive || need_in_active {
+                let a = dcroxide_txscript::analyze_v0_sig_ops_and_stake(&tx_in.signature_script);
+                if need_in_inactive {
+                    add_count(&mut tx_inactive, a.sig_ops_inactive);
                 }
-            } else if clean_inactive
-                && !matches!(
-                    dcroxide_txscript::contains_stake_op_codes(&tx_out.pk_script, false),
-                    Ok(false)
-                )
-            {
-                clean_inactive = false;
-            }
-            if !clean_inactive && !clean_active {
-                return (false, false);
+                if need_in_active {
+                    add_count(&mut tx_active, a.sig_ops_active);
+                }
             }
         }
+        for tx_out in &tx.tx_out {
+            let a = dcroxide_txscript::analyze_v0_sig_ops_and_stake(&tx_out.pk_script);
+            clean_inactive &= a.clean_inactive;
+            clean_active &= a.clean_active;
+            add_count(&mut tx_inactive, a.sig_ops_inactive);
+            if !is_tbase {
+                add_count(&mut tx_active, a.sig_ops_active);
+            }
+        }
+        reg_inactive = reg_inactive.and_then(|cur| cur.checked_add(tx_inactive?));
+        reg_active = reg_active.and_then(|cur| cur.checked_add(tx_active?));
     }
-    (clean_inactive, clean_active)
+
+    let mut stake_inactive: Option<u32> = Some(0);
+    let mut stake_active: Option<u32> = Some(0);
+
+    for (tx, &tx_type) in block.stransactions.iter().zip(tx_types.stake()) {
+        let is_cb_inactive = dcroxide_standalone::is_coin_base_tx(tx, false);
+        let is_cb_active = dcroxide_standalone::is_coin_base_tx(tx, true);
+        let is_tbase = dcroxide_stake::is_treasury_base(tx);
+        let is_ssgen = tx_type == TxType::SSGen;
+
+        let mut tx_inactive: Option<u32> = Some(0);
+        let mut tx_active: Option<u32> = Some(0);
+
+        for (j, tx_in) in tx.tx_in.iter().enumerate() {
+            let need_in_inactive = !is_cb_inactive && !(is_ssgen && j == 0);
+            let need_in_active = !is_tbase && !is_cb_active && !(is_ssgen && j == 0);
+            if need_in_inactive || need_in_active {
+                let a = dcroxide_txscript::analyze_v0_sig_ops_and_stake(&tx_in.signature_script);
+                if need_in_inactive {
+                    add_count(&mut tx_inactive, a.sig_ops_inactive);
+                }
+                if need_in_active {
+                    add_count(&mut tx_active, a.sig_ops_active);
+                }
+            }
+        }
+        for tx_out in &tx.tx_out {
+            let a = dcroxide_txscript::analyze_v0_sig_ops_and_stake(&tx_out.pk_script);
+            add_count(&mut tx_inactive, a.sig_ops_inactive);
+            if !is_tbase {
+                add_count(&mut tx_active, a.sig_ops_active);
+            }
+        }
+        stake_inactive = stake_inactive.and_then(|cur| cur.checked_add(tx_inactive?));
+        stake_active = stake_active.and_then(|cur| cur.checked_add(tx_active?));
+    }
+
+    let sig_ops = BlockSigOps {
+        reg_inactive: BlockSigOps::encode_opt(reg_inactive),
+        stake_inactive: BlockSigOps::encode_opt(stake_inactive),
+        reg_active: BlockSigOps::encode_opt(reg_active),
+        stake_active: BlockSigOps::encode_opt(stake_active),
+    };
+    let clean = (clean_inactive, clean_active);
+    debug_assert_eq!(
+        sig_ops,
+        BlockSigOps::compute_with_types(block, tx_types),
+        "single-pass BlockSigOps disagreed with reference"
+    );
+    #[cfg(debug_assertions)]
+    {
+        let mut ref_inactive = true;
+        let mut ref_active = true;
+        for tx in &block.transactions {
+            for tx_out in &tx.tx_out {
+                ref_inactive &= matches!(
+                    dcroxide_txscript::contains_stake_op_codes(&tx_out.pk_script, false),
+                    Ok(false)
+                );
+                ref_active &= matches!(
+                    dcroxide_txscript::contains_stake_op_codes(&tx_out.pk_script, true),
+                    Ok(false)
+                );
+            }
+        }
+        debug_assert_eq!(
+            clean,
+            (ref_inactive, ref_active),
+            "single-pass reg_outputs_stake_op_clean disagreed with reference"
+        );
+    }
+    (sig_ops, clean)
 }
 
 /// The verdict of the context-free checks of one block's data
@@ -877,10 +1048,13 @@ impl HashedBlock {
     pub fn new(block: Arc<MsgBlock>) -> HashedBlock {
         let (tx_hashes, merkle_leaves) = BlockTxHashes::compute_with_merkle_leaves(&block);
         let merkle_roots = BlockMerkleRoots::compute(&merkle_leaves);
+        let combined_merkle_root =
+            dcroxide_standalone::combine_merkle_roots(merkle_roots.regular(), merkle_roots.stake());
         let tx_types = Arc::new(BlockTxTypes::compute(&block));
-        let sig_ops = BlockSigOps::compute_with_types(&block, &tx_types);
-        let reg_outputs_stake_op_clean = regular_outputs_stake_op_clean(&block);
-        let hash = block.header.block_hash();
+        let (sig_ops, reg_outputs_stake_op_clean) =
+            analyze_block_sig_ops_and_stake(&block, &tx_types);
+        let (hash, raw_hdr) = block.header.block_hash_with_bytes();
+        let lottery_iv = dcroxide_stake::calc_hash256_prng_iv_180(&raw_hdr);
         HashedBlock {
             block,
             hash,
@@ -888,6 +1062,8 @@ impl HashedBlock {
             extras: Box::new(HashedBlockExtras {
                 merkle_leaves,
                 tx_types,
+                combined_merkle_root,
+                lottery_iv,
                 reg_outputs_stake_op_clean,
                 speculative_filter: None,
             }),
@@ -1085,6 +1261,16 @@ impl HashedBlock {
     /// The pre-classified transaction types of the block.
     pub(crate) fn tx_types(&self) -> &Arc<BlockTxTypes> {
         &self.extras.tx_types
+    }
+
+    /// The precomputed Hash256PRNG lottery IV of this block's header.
+    pub(crate) fn lottery_iv(&self) -> Hash {
+        self.extras.lottery_iv
+    }
+
+    /// The precomputed DCP0005 combined merkle root of this block.
+    pub(crate) fn combined_merkle_root(&self) -> Hash {
+        self.extras.combined_merkle_root
     }
 
     /// Whether every regular-tree output script parses cleanly with no stake

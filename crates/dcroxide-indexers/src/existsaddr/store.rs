@@ -342,7 +342,7 @@ impl FlushParticipant for AddrStore {
             } else {
                 let base = runs::read_level(w, &part, p, BASE)?;
                 check_count(&base, meta.b_keys[pi], p, BASE)?;
-                let keys = runs::union(&runs::union(&base.keys, &delta.keys), &held);
+                let keys = runs::union3(&base.keys, &delta.keys, &held);
                 drop(held);
                 pages += runs::write_level(w, p, BASE, &base, &keys)?;
                 runs::remove_level(w, &delta)?;

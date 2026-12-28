@@ -3,6 +3,7 @@
 //! `utxoentry.go`).
 
 use alloc::boxed::Box;
+use alloc::sync::Arc;
 use alloc::vec::Vec;
 
 use dcroxide_stake::TxType;
@@ -56,11 +57,12 @@ pub struct UtxoEntry {
     pub(crate) pk_script: PkScript,
     /// The serialized minimal outputs of the ticket purchase, kept when
     /// this entry is a ticket submission output (dcrd
-    /// `ticketMinimalOutputs.data`).  Double-boxed so the `Option` is an
-    /// 8-byte thin pointer (with niche) instead of a 16-byte fat pointer,
-    /// shrinking `UtxoEntry` from 72 B to a single 64-byte cache line for
-    /// the >95% of entries that are not ticket submissions.
-    pub(crate) ticket_min_outs: Option<Box<Box<[u8]>>>,
+    /// `ticketMinimalOutputs.data`).  Wrapped in `Arc<Box<[u8]>>` so the
+    /// `Option` is an 8-byte thin pointer (with niche) instead of a 16-byte
+    /// fat pointer (preserving the 64-byte `UtxoEntry` cache line) AND
+    /// cloning a cached ticket entry into a block view is a zero-alloc,
+    /// zero-copy atomic refcount bump.
+    pub(crate) ticket_min_outs: Option<Arc<Box<[u8]>>>,
     pub(crate) block_height: u32,
     pub(crate) block_index: u32,
     pub(crate) script_version: u16,
@@ -137,7 +139,7 @@ impl UtxoEntry {
         UtxoEntry {
             amount,
             pk_script,
-            ticket_min_outs: ticket_min_outs.map(Box::new),
+            ticket_min_outs: ticket_min_outs.map(Arc::new),
             block_height,
             block_index,
             script_version,

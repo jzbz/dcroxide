@@ -546,6 +546,58 @@ impl Transaction {
         }))
     }
 
+    /// [`Self::try_fetch_raw`] without copying the value bytes: invokes `f`
+    /// with a borrowed `&[u8]` from the winning layer (pending changes, cache
+    /// snapshot, or redb read transaction) and propagates any store read error.
+    pub(crate) fn try_with_raw<R>(
+        &self,
+        key: &[u8],
+        f: impl FnOnce(&[u8]) -> R,
+    ) -> Result<Option<R>, Error> {
+        let state = self.state.borrow();
+        if state.pending_removes.contains(key) {
+            return Ok(None);
+        }
+        if let Some(v) = state.pending_keys.get(key) {
+            return Ok(Some(f(v.as_slice(&state.pending_arena))));
+        }
+        if let Some(entry) = state.cache_snap.as_ref().and_then(|snap| snap.get(key)) {
+            return Ok(entry.as_ref().map(|v| f(v.as_slice())));
+        }
+        if state.kv.is_none() {
+            return Ok(None);
+        }
+        let Some(table) = state.table.as_ref() else {
+            return Ok(None);
+        };
+        Ok(table
+            .get(key)
+            .map_err(crate::storage_error)?
+            .map(|g| f(g.value())))
+    }
+
+    /// [`Self::has_raw`] with store read errors propagated rather than mapped
+    /// to `false`.
+    fn try_has_raw(&self, key: &[u8]) -> Result<bool, Error> {
+        let state = self.state.borrow();
+        if state.pending_removes.contains(key) {
+            return Ok(false);
+        }
+        if state.pending_keys.contains_key(key) {
+            return Ok(true);
+        }
+        if let Some(entry) = state.cache_snap.as_ref().and_then(|snap| snap.get(key)) {
+            return Ok(entry.is_some());
+        }
+        if state.kv.is_none() {
+            return Ok(false);
+        }
+        let Some(table) = state.table.as_ref() else {
+            return Ok(false);
+        };
+        Ok(table.get(key).map_err(crate::storage_error)?.is_some())
+    }
+
     /// Whether [`Self::fetch_raw`] would find the key, answered without
     /// copying the value it finds.  The walk is that of
     /// [`Self::try_fetch_raw`] and [`Self::fetch_committed`], level by
@@ -553,23 +605,72 @@ impl Transaction {
     /// it is to `fetch_raw`.  The store is asked for the row exactly as
     /// they ask for it, so a failing read leaves redb as theirs does.
     fn has_raw(&self, key: &[u8]) -> bool {
-        let state = self.state.borrow();
-        if state.pending_removes.contains(key) {
-            return false;
+        self.try_has_raw(key).unwrap_or(false)
+    }
+
+    /// Stage a put by encoding directly into this transaction's pending arena,
+    /// avoiding a temporary caller `Vec<u8>` and an extra copy.  If `encode`
+    /// returns `Ok(false)` or `Err(e)`, any bytes appended to the arena are
+    /// truncated back and no key is staged.
+    pub(crate) fn try_put_raw_with<E>(
+        &self,
+        key: LayerKey,
+        reserve_hint: usize,
+        encode: impl FnOnce(&mut Vec<u8>) -> Result<bool, E>,
+    ) -> Result<Result<bool, E>, Error> {
+        let mut state = self.state.borrow_mut();
+        if state.kv.is_none() || !self.writable {
+            return Err(db_error(ErrorKind::TxNotWritable, "tx not writable"));
         }
-        if state.pending_keys.contains_key(key) {
-            return true;
+        let start = state.pending_arena.len();
+        if reserve_hint > INLINE_VAL_MAX {
+            state.pending_arena.reserve(reserve_hint);
         }
-        if let Some(entry) = state.cache_snap.as_ref().and_then(|snap| snap.get(key)) {
-            return entry.is_some();
+        match encode(&mut state.pending_arena) {
+            Ok(true) => {}
+            Ok(false) => {
+                state.pending_arena.truncate(start);
+                return Ok(Ok(false));
+            }
+            Err(err) => {
+                state.pending_arena.truncate(start);
+                return Ok(Err(err));
+            }
         }
-        if state.kv.is_none() {
-            return false;
-        }
-        let Some(table) = state.table.as_ref() else {
-            return false;
+        let len = state.pending_arena.len().saturating_sub(start);
+        let val = if len <= INLINE_VAL_MAX {
+            let mut bytes = [0u8; INLINE_VAL_MAX];
+            bytes[..len].copy_from_slice(&state.pending_arena[start..]);
+            state.pending_arena.truncate(start);
+            PendingVal::Inline {
+                len: len as u8,
+                bytes,
+            }
+        } else if let (Ok(offset), Ok(len_u32)) = (u32::try_from(start), u32::try_from(len))
+            && offset.checked_add(len_u32).is_some()
+        {
+            PendingVal::Arena {
+                offset,
+                len: len_u32,
+            }
+        } else {
+            PendingVal::Owned(state.pending_arena.split_off(start))
         };
-        matches!(table.get(key), Ok(Some(_)))
+        if key.as_bytes().starts_with(BUCKET_INDEX_PREFIX) {
+            state.staged_bucket_index = true;
+        }
+        if may_hold(state.pending_removes.last(), &key) {
+            #[cfg(test)]
+            {
+                state.cross_searches = state.cross_searches.saturating_add(1);
+            }
+            state.pending_removes.remove(&key);
+        }
+        if let Some(PendingVal::Arena { len, .. }) = state.pending_keys.insert(key, val) {
+            state.pending_arena_dead = state.pending_arena_dead.saturating_add(len as usize);
+            Self::maybe_compact_pending_arena(&mut state);
+        }
+        Ok(Ok(true))
     }
 
     /// Stage a put from a borrowed value slice, storing small values
@@ -1674,7 +1775,14 @@ impl Transaction {
             )
         };
         let mut arena = arena;
-        arena.shrink_to_fit();
+        // Avoid reallocating and copying large multi-MB flush arenas for small
+        // capacity slack; keep small arenas tight so small cache budgets stay
+        // exact, and let `SlabBuf` track true capacity when modest slack is kept.
+        const SKIP_SHRINK_MIN_LEN: usize = 256 * 1024;
+        let slack = arena.capacity().saturating_sub(arena.len());
+        if arena.len() < SKIP_SHRINK_MIN_LEN || slack > arena.len() / 4 {
+            arena.shrink_to_fit();
+        }
         let shared = Arc::new(SlabBuf::new(arena));
         let live_puts = puts.into_iter().map(|(k, v)| (k, v.into_live(&shared)));
         {
@@ -2233,6 +2341,48 @@ impl<'tx> Bucket<'tx> {
         self.tx.put_raw_slice(bucketized_key(self.id, key), &value)
     }
 
+    /// Stage a key/value pair by appending the encoded value directly into the
+    /// transaction's pending arena, eliminating a temporary `Vec<u8>` and copy.
+    ///
+    /// `encode` must be pure serialization and must not touch the database
+    /// transaction while running.
+    pub fn put_with(
+        &self,
+        key: &[u8],
+        reserve_hint: usize,
+        encode: impl FnOnce(&mut Vec<u8>),
+    ) -> Result<(), Error> {
+        self.check_put(key)?;
+        let Ok(Ok(_)) = self.tx.try_put_raw_with::<core::convert::Infallible>(
+            bucketized_key(self.id, key),
+            reserve_hint,
+            |buf| {
+                encode(buf);
+                Ok(true)
+            },
+        ) else {
+            return Err(db_error(
+                ErrorKind::TxNotWritable,
+                "setting a key requires a writable database transaction",
+            ));
+        };
+        Ok(())
+    }
+
+    /// Fallible version of [`Self::put_with`].  When `encode` returns
+    /// `Ok(false)` or `Err(e)`, no bytes remain in the pending arena and no key
+    /// is staged.
+    pub fn try_put_with<E>(
+        &self,
+        key: &[u8],
+        reserve_hint: usize,
+        encode: impl FnOnce(&mut Vec<u8>) -> Result<bool, E>,
+    ) -> Result<Result<bool, E>, Error> {
+        self.check_put(key)?;
+        self.tx
+            .try_put_raw_with(bucketized_key(self.id, key), reserve_hint, encode)
+    }
+
     /// The checks of dcrd's `Put`, in its order (`ffldb/db.go:877-893`).
     fn check_put(&self, key: &[u8]) -> Result<(), Error> {
         self.tx.check_closed()?;
@@ -2279,6 +2429,32 @@ impl<'tx> Bucket<'tx> {
         }
         self.tx
             .try_fetch_raw(bucketized_key(self.id, key).as_bytes())
+    }
+
+    /// [`Self::try_get`] without allocating or copying the value bytes: calls
+    /// `f` with the borrowed `&[u8]` slice directly from the pending arena,
+    /// cache overlay, or redb page cache.  `f` must not mutate the transaction.
+    pub fn try_with_get<R>(
+        &self,
+        key: &[u8],
+        f: impl FnOnce(&[u8]) -> R,
+    ) -> Result<Option<R>, Error> {
+        self.tx.check_closed()?;
+        if key.is_empty() {
+            return Ok(None);
+        }
+        self.tx
+            .try_with_raw(bucketized_key(self.id, key).as_bytes(), f)
+    }
+
+    /// [`Self::contains`] with store read errors propagated rather than mapped
+    /// to `false`, avoiding a value copy when callers only test existence.
+    pub fn try_contains(&self, key: &[u8]) -> Result<bool, Error> {
+        self.tx.check_closed()?;
+        if key.is_empty() {
+            return Ok(false);
+        }
+        self.tx.try_has_raw(bucketized_key(self.id, key).as_bytes())
     }
 
     /// Whether the bucket holds the key: what `self.get(key).is_some()`

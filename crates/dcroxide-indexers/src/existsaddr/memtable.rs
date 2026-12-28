@@ -274,10 +274,20 @@ pub(crate) fn merge_sorted(a: &[Key], b: &[Key]) -> Vec<Key> {
     out
 }
 
+/// A partition-grouped, pre-sorted, pre-filtered run prepared outside the
+/// database writer lock for zero-allocation hand-over inside the `on_commit`
+/// hook.
+pub(crate) struct PreparedPartitionRun {
+    pub(crate) p: u8,
+    pub(crate) seen: u64,
+    pub(crate) keys: Vec<Key>,
+}
+
 /// A key [`Memtable::filter`] found its partition not to hold.
 ///
 /// The order is by partition and then by the key's bytes; no two
 /// candidates of one filter share both, so the version never decides it.
+#[cfg(test)]
 #[derive(Debug, Clone, Copy, PartialEq, Eq, PartialOrd, Ord)]
 pub(crate) struct Candidate {
     /// The key's partition.
@@ -368,6 +378,7 @@ impl Memtable {
     /// A version read after the search could be the one that followed
     /// another connect's insert of this very key, and the hook would then
     /// put the key in a second time.
+    #[cfg(test)]
     pub(crate) fn filter(&self, keys: impl IntoIterator<Item = (u8, Key)>) -> Vec<Candidate> {
         let mut candidates: Vec<Candidate> = keys
             .into_iter()
@@ -379,6 +390,89 @@ impl Memtable {
             .collect();
         candidates.sort_unstable();
         candidates
+    }
+
+    /// Sort, deduplicate (via [`cmp_keys`]), and filter pre-partitioned
+    /// buckets against the memtable taking at most ONE partition read guard
+    /// per non-empty partition (<= 256 locks total instead of one per key),
+    /// returning owned sorted runs ready for zero-copy move in
+    /// [`Self::insert_prepared_runs`].
+    pub(crate) fn filter_buckets(
+        &self,
+        buckets: &mut [Vec<Key>; PARTITIONS],
+    ) -> Vec<PreparedPartitionRun> {
+        let mut runs = Vec::new();
+        for (p, bucket) in buckets.iter_mut().enumerate() {
+            if bucket.is_empty() {
+                continue;
+            }
+            bucket.sort_unstable_by(cmp_keys);
+            bucket.dedup_by(|a, b| cmp_keys(a, b) == core::cmp::Ordering::Equal);
+            let seen = {
+                let part = self.part(p);
+                let v = part.version;
+                bucket.retain(|k| !part.contains(k));
+                v
+            };
+            if !bucket.is_empty() {
+                runs.push(PreparedPartitionRun {
+                    p: p as u8,
+                    seen,
+                    keys: std::mem::take(bucket),
+                });
+            }
+        }
+        runs
+    }
+
+    /// Insert pre-filtered partition runs prepared by [`Self::filter_buckets`]
+    /// while holding the database writer semaphore.  When a partition's version
+    /// is unchanged, its owned `Vec<Key>` moves directly into the partition
+    /// with zero reallocation, zero copy, and zero key-by-key search.
+    pub(crate) fn insert_prepared_runs(&self, runs: Vec<PreparedPartitionRun>) -> usize {
+        let mut added = 0usize;
+        let mut copied = 0usize;
+        #[cfg(test)]
+        let mut unsearched = 0usize;
+        for PreparedPartitionRun { p, seen, mut keys } in runs {
+            if keys.is_empty() {
+                continue;
+            }
+            let mut part = self.part_mut(usize::from(p));
+            let stands = seen == part.version;
+            #[cfg(test)]
+            let stands = stands && !self.search_always.load(Ordering::SeqCst);
+            if stands {
+                debug_assert!(
+                    keys.windows(2).all(|w| cmp_keys(&w[0], &w[1]).is_lt()),
+                    "prepared run for partition {p} must be strictly ascending"
+                );
+                debug_assert!(
+                    keys.iter().all(|k| !part.search(k)),
+                    "partition {p} holds a key its version says it does not"
+                );
+                #[cfg(test)]
+                {
+                    unsearched = unsearched.saturating_add(keys.len());
+                }
+            } else {
+                keys.retain(|k| !part.contains(k));
+                if keys.is_empty() {
+                    continue;
+                }
+            }
+            added = added.saturating_add(keys.len());
+            copied = copied.saturating_add(part.add_run(keys));
+        }
+        #[cfg(test)]
+        {
+            self.copied.fetch_add(copied, Ordering::SeqCst);
+            self.unsearched.fetch_add(unsearched, Ordering::SeqCst);
+        }
+        let _ = copied;
+        self.len.fetch_add(added, Ordering::SeqCst);
+        self.unjournaled.fetch_add(added, Ordering::SeqCst);
+        added
     }
 
     /// Insert every key not already held; returns how many were new.
@@ -410,6 +504,7 @@ impl Memtable {
     /// so it may land beside that flush's `contribute`, which reads only
     /// the journaled and sealed keys, and before or beside its
     /// `finished`.
+    #[cfg(test)]
     pub(crate) fn insert_candidates(&self, keys: &[Candidate]) -> usize {
         debug_assert!(
             keys.windows(2).all(|w| w[0].p <= w[1].p),

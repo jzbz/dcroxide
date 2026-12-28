@@ -20,6 +20,7 @@
 //! disagree.  libsecp256k1's proof of the split's bounds (scalar_impl.h,
 //! :182-286) says `None` never happens; the caller falls back if it does.
 
+#[cfg(test)]
 use crate::scalar::Scalar;
 
 /// Positions in the wNAF of a 128-bit half: `WNAF_BITS + 1`
@@ -28,7 +29,7 @@ pub(crate) const WNAF_LEN: usize = 129;
 
 /// A wNAF digit type: `i8` for the key's window, `i16` for the
 /// generator's.  A digit's magnitude is at most 2^(w-1) - 1.
-pub(crate) trait Digit: Copy {
+pub(crate) trait Digit: Copy + PartialEq {
     /// Zero.
     const ZERO: Self;
     /// The largest window whose digits fit.
@@ -68,44 +69,32 @@ impl Digit for i16 {
     }
 }
 
-/// `ecmult_wnaf` (ecmult_impl.h:162-221) over [`WNAF_LEN`] positions with
-/// window `w` (2 to `T::MAX_W`): writes digits with sum(2^i * wnaf\[i\]) =
-/// a mod N (the sign folded in as the C folds it) and returns the number
-/// of positions up to the last nonzero digit.  `None` when, after the
-/// fold, the value has a bit set at or above 128, or the final carry is
-/// nonzero.
+/// `ecmult_wnaf` over [`WNAF_LEN`] positions for an already-split 128-bit
+/// magnitude `raw` and sign `neg`, writing directly into a zero-initialized
+/// `wnaf` buffer and skipping work completely when `raw == 0`.
 #[inline]
 #[allow(
     clippy::arithmetic_side_effects,
     reason = "the C's int arithmetic: bit <= 129, now <= w <= 16, and word \
               below 2^16 + 1, so nothing leaves i32 or u32"
 )]
-pub(crate) fn try_wnaf<T: Digit>(wnaf: &mut [T; WNAF_LEN], a: &Scalar, w: u32) -> Option<usize> {
+pub(crate) fn try_wnaf_u128_zeroed<T: Digit>(
+    wnaf: &mut [T; WNAF_LEN],
+    raw: u128,
+    neg: bool,
+    w: u32,
+) -> Option<usize> {
     debug_assert!((2..=31).contains(&w) && w <= T::MAX_W);
+    debug_assert!(wnaf.iter().all(|&d| d == T::ZERO));
+    if raw == 0 {
+        return Some(0);
+    }
+
     let len = WNAF_LEN as u32;
     let mut last_set_bit: i32 = -1;
-    let mut sign: i32 = 1;
+    let sign: i32 = if neg { -1 } else { 1 };
     let mut carry: u32 = 0;
 
-    for d in wnaf.iter_mut() {
-        *d = T::ZERO;
-    }
-
-    let mut s = *a;
-    if s.get_bits_limb32(255, 1) != 0 {
-        s = s.negate();
-        sign = -1;
-    }
-
-    // The guard: after the fold the half must be below 2^128.
-    if (s.limbs()[2] | s.limbs()[3]) != 0 {
-        return None;
-    }
-
-    // Pack the 128-bit half and skip zero/one runs matching `carry` with
-    // `trailing_zeros()`, iterating only once per nonzero digit (~10-20
-    // iterations instead of 129).
-    let raw = u128::from(s.limbs()[0]) | (u128::from(s.limbs()[1]) << 64);
     let mask_w = (1u32 << w) - 1;
     let half_w = 1i32 << (w - 1);
     let full_w = 1i32 << w;
@@ -158,4 +147,32 @@ pub(crate) fn try_wnaf<T: Digit>(wnaf: &mut [T; WNAF_LEN], a: &Scalar, w: u32) -
         return None;
     }
     Some((last_set_bit + 1) as usize)
+}
+
+/// `ecmult_wnaf` (ecmult_impl.h:162-221) over [`WNAF_LEN`] positions with
+/// window `w` (2 to `T::MAX_W`): writes digits with sum(2^i * wnaf\[i\]) =
+/// a mod N (the sign folded in as the C folds it) and returns the number
+/// of positions up to the last nonzero digit.  `None` when, after the
+/// fold, the value has a bit set at or above 128, or the final carry is
+/// nonzero.
+#[cfg(test)]
+#[inline]
+pub(crate) fn try_wnaf<T: Digit>(wnaf: &mut [T; WNAF_LEN], a: &Scalar, w: u32) -> Option<usize> {
+    wnaf.fill(T::ZERO);
+
+    let mut s = *a;
+    let neg = if s.get_bits_limb32(255, 1) != 0 {
+        s = s.negate();
+        true
+    } else {
+        false
+    };
+
+    // The guard: after the fold the half must be below 2^128.
+    if (s.limbs()[2] | s.limbs()[3]) != 0 {
+        return None;
+    }
+
+    let raw = u128::from(s.limbs()[0]) | (u128::from(s.limbs()[1]) << 64);
+    try_wnaf_u128_zeroed(wnaf, raw, neg, w)
 }

@@ -224,6 +224,25 @@ impl Signature {
         self.verify_detailed(hash, pub_key).accepts()
     }
 
+    /// [`Signature::verify`] reusing precomputed odd-multiple tables on
+    /// `pub_key`.
+    pub fn verify_prepared(&self, hash: &[u8; 32], pub_key: &super::PreparedPublicKey) -> bool {
+        if is_zero(&self.r) || is_zero(&self.s) {
+            return false;
+        }
+        let big_x = super::backend::ecdsa_mul_g_add_prepared(hash, &self.r, &self.s, pub_key);
+        if big_x.is_infinity() {
+            return false;
+        }
+        if big_x.x_equals(&self.r) {
+            return true;
+        }
+        if self.r >= PRIME_MINUS_ORDER_BYTES {
+            return false;
+        }
+        big_x.x_equals(&add_group_order(&self.r))
+    }
+
     /// Batch-verify ECDSA signatures while amortizing modular inversions
     /// `s^-1 mod N` via Montgomery's trick, writing each verdict into `out`.
     ///
@@ -232,6 +251,38 @@ impl Signature {
     /// If `items.len() != out.len()`.
     pub fn verify_batch(items: &[(&Signature, &[u8; 32], &PublicKey)], out: &mut [bool]) {
         super::backend::ecdsa_verify_batch_invs(items, out);
+    }
+
+    /// Batch-verify ECDSA signatures over [`super::PreparedPublicKey`]s while
+    /// amortizing modular inversions `s^-1 mod N` via Montgomery's trick and
+    /// skipping per-signature odd-multiple table construction.
+    ///
+    /// # Panics
+    ///
+    /// If `items.len() != out.len()`.
+    pub fn verify_batch_prepared(
+        items: &[(&Signature, &[u8; 32], &super::PreparedPublicKey)],
+        out: &mut [bool],
+    ) {
+        super::backend::ecdsa_verify_batch_prepared_invs(items, out);
+    }
+
+    /// Batch-verify ECDSA signatures while amortizing modular inversions
+    /// `s^-1 mod N` across up to 32 items and letting `check_one` resolve each
+    /// item's key (for example, borrowing a [`super::PreparedPublicKey`] from
+    /// a thread-local cache) at verification time.
+    ///
+    /// # Panics
+    ///
+    /// If `items.len() != out.len()`.
+    pub fn verify_batch_each(
+        items: &[(&Signature, &[u8; 32])],
+        out: &mut [bool],
+        mut check_one: impl FnMut(usize, BatchCheck<'_>) -> bool,
+    ) {
+        super::backend::ecdsa_verify_batch_each(items, out, |idx, inner| {
+            check_one(idx, BatchCheck { inner })
+        });
     }
 
     /// dcrd's `Signature.Verify` (ecdsa/signature.go:169-294) step by step,
@@ -289,6 +340,29 @@ impl Signature {
         } else {
             VerifyStep::Step10Reject
         }
+    }
+}
+
+/// Pre-inverted ECDSA verification context handed to the callback of
+/// [`Signature::verify_batch_each`], carrying `s^-1 mod N` from the batch
+/// Montgomery inversion so callers can verify against a
+/// [`super::PreparedPublicKey`] or [`PublicKey`] without copying tables.
+pub struct BatchCheck<'a> {
+    inner: super::backend::PreInvertedEcdsa<'a>,
+}
+
+impl BatchCheck<'_> {
+    /// Complete ECDSA verification using a precomputed
+    /// [`super::PreparedPublicKey`].
+    #[inline]
+    pub fn verify_prepared(&self, pub_key: &super::PreparedPublicKey) -> bool {
+        self.inner.verify_prepared(pub_key)
+    }
+
+    /// Complete ECDSA verification using an unprepared [`PublicKey`].
+    #[inline]
+    pub fn verify(&self, pub_key: &PublicKey) -> bool {
+        self.inner.verify(pub_key)
     }
 }
 

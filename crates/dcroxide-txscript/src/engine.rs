@@ -600,69 +600,11 @@ impl<'a> Engine<'a> {
             return false;
         };
 
-        let tag_ok = |tag: u8| -> bool {
-            (OP_SSTX..=OP_SSTXCHANGE).contains(&tag)
-                || ((OP_TADD..=OP_TGEN).contains(&tag)
-                    && (self.has_flag(ScriptFlags::VERIFY_TREASURY)
-                        || !self.has_flag(ScriptFlags::DISCOURAGE_UPGRADABLE_NOPS)))
-        };
-
         if !self.is_p2sh {
-            // Canonical P2PKH (ECDSA 25B/26B or Schnorr 26B/27B).
-            let (is_schnorr, h20): (bool, &[u8]) = match script_pub_key.len() {
-                25 if is_standard_p2pkh_v0(script_pub_key) => (false, &script_pub_key[3..23]),
-                26 if is_standard_schnorr_p2pkh_v0(script_pub_key) => {
-                    (true, &script_pub_key[3..23])
-                }
-                26 if tag_ok(script_pub_key[0]) && is_standard_p2pkh_v0(&script_pub_key[1..]) => {
-                    (false, &script_pub_key[4..24])
-                }
-                27 if tag_ok(script_pub_key[0])
-                    && is_standard_schnorr_p2pkh_v0(&script_pub_key[1..]) =>
-                {
-                    (true, &script_pub_key[4..24])
-                }
-                _ => return false,
-            };
-
-            let Some((&sig_op, rest)) = script_sig.split_first() else {
+            let Some(view) = match_canonical_p2pkh(script_sig, script_pub_key, self.flags) else {
                 return false;
             };
-            if !(OP_DATA_1..=OP_DATA_75).contains(&sig_op) {
-                return false;
-            }
-            let Some((full_sig, rest)) = rest.split_at_checked(usize::from(sig_op)) else {
-                return false;
-            };
-            // Guarantee minimal push (len >= 2) and that `remove_opcode_by_data`
-            // on the 25..27-byte `script_pub_key` cannot match `<h20>`.
-            if full_sig.len() < script_pub_key.len()
-                || full_sig[full_sig.len() - 1] != SIG_HASH_ALL.0
-            {
-                return false;
-            }
-            let sig_bytes = &full_sig[..full_sig.len() - 1];
-
-            let Some((&pk_op, pk_bytes)) = rest.split_first() else {
-                return false;
-            };
-            if (pk_op != OP_DATA_33 && (is_schnorr || pk_op != OP_DATA_65))
-                || pk_bytes.len() != usize::from(pk_op)
-            {
-                return false;
-            }
-
-            if is_schnorr {
-                if full_sig.len() != 65 {
-                    return false;
-                }
-            } else if check_signature_encoding(sig_bytes).is_err()
-                || check_pub_key_encoding(pk_bytes).is_err()
-            {
-                return false;
-            }
-
-            if dcroxide_crypto::ripemd160::hash160(pk_bytes) != h20 {
+            if dcroxide_crypto::ripemd160::hash160(view.pk_bytes) != view.pubkey_hash20 {
                 return false;
             }
 
@@ -685,45 +627,35 @@ impl<'a> Engine<'a> {
                 },
             };
 
-            let valid = if is_schnorr {
-                self.verify_sig_with_cache(
+            let valid = match view.kind {
+                CanonicalP2pkhKind::Schnorr => self.verify_sig_with_cache(
                     crate::SigCacheSuite::SchnorrSecp256k1,
                     &sig_hash,
-                    sig_bytes,
-                    pk_bytes,
+                    view.sig_bytes,
+                    view.pk_bytes,
                     || {
-                        let Ok(pub_key) =
-                            dcroxide_dcrec::secp256k1::schnorr::parse_pub_key(pk_bytes)
-                        else {
-                            return false;
-                        };
                         let Ok(sig) =
-                            dcroxide_dcrec::secp256k1::schnorr::parse_signature(sig_bytes)
+                            dcroxide_dcrec::secp256k1::schnorr::parse_signature(view.sig_bytes)
                         else {
                             return false;
                         };
-                        sig.verify(&sig_hash, &pub_key)
+                        verify_schnorr_with_pk_bytes(&sig, &sig_hash, view.pk_bytes)
                     },
-                )
-            } else {
-                self.verify_sig_with_cache(
+                ),
+                CanonicalP2pkhKind::Ecdsa => self.verify_sig_with_cache(
                     crate::SigCacheSuite::EcdsaSecp256k1,
                     &sig_hash,
-                    sig_bytes,
-                    pk_bytes,
+                    view.sig_bytes,
+                    view.pk_bytes,
                     || {
-                        let Ok(pub_key) = dcroxide_dcrec::secp256k1::PublicKey::parse(pk_bytes)
-                        else {
-                            return false;
-                        };
                         let Ok(sig) =
-                            dcroxide_dcrec::secp256k1::ecdsa::parse_der_signature(sig_bytes)
+                            dcroxide_dcrec::secp256k1::ecdsa::parse_der_signature(view.sig_bytes)
                         else {
                             return false;
                         };
-                        sig.verify(&sig_hash, &pub_key)
+                        verify_ecdsa_with_pk_bytes(&sig, &sig_hash, view.pk_bytes)
                     },
-                )
+                ),
             };
 
             if valid {
@@ -733,6 +665,8 @@ impl<'a> Engine<'a> {
             }
             return false;
         }
+
+        let tag_ok = |tag: u8| -> bool { canonical_tag_allowed(tag, self.flags) };
 
         // Canonical P2SH 1..=3-of-3 ECDSA SigHashAll multisig.
         let h20: &[u8] = match script_pub_key.len() {
@@ -903,10 +837,7 @@ impl<'a> Engine<'a> {
                         s
                     }
                 };
-                let Ok(parsed_pk) = dcroxide_dcrec::secp256k1::PublicKey::parse(pk_bytes) else {
-                    continue;
-                };
-                let ok = parsed_sig.verify(&sig_hash, &parsed_pk);
+                let ok = verify_ecdsa_with_pk_bytes(&parsed_sig, &sig_hash, pk_bytes);
                 if ok
                     && self.write_sig_cache
                     && let Some(sig_cache) = self.sig_cache
@@ -1170,6 +1101,16 @@ fn is_known_valid_v0_pk_script(script: &[u8]) -> bool {
         || is_standard_stake_tagged_v0(script, true)
 }
 
+/// Whether a leading stake/treasury tag opcode is accepted on a canonical
+/// version-0 output script under `flags`.
+#[inline]
+fn canonical_tag_allowed(tag: u8, flags: ScriptFlags) -> bool {
+    (OP_SSTX..=OP_SSTXCHANGE).contains(&tag)
+        || ((OP_TADD..=OP_TGEN).contains(&tag)
+            && ((flags.0 & ScriptFlags::VERIFY_TREASURY.0) != 0
+                || (flags.0 & ScriptFlags::DISCOURAGE_UPGRADABLE_NOPS.0) == 0))
+}
+
 /// Signature algorithm for a canonical `SigHashAll` P2PKH verification item.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum CanonicalP2pkhKind {
@@ -1179,6 +1120,192 @@ pub enum CanonicalP2pkhKind {
     Schnorr,
 }
 
+/// Parsed components of a canonical `SigHashAll` version-0 P2PKH spend
+/// (ECDSA 25/26B or Schnorr 26/27B, untagged or stake-tagged).
+#[derive(Debug, Clone, Copy)]
+pub struct CanonicalP2pkhView<'a> {
+    /// Signature algorithm (`Ecdsa` or `Schnorr`).
+    pub kind: CanonicalP2pkhKind,
+    /// 20-byte pubkey hash slice inside `script_pub_key`.
+    pub pubkey_hash20: &'a [u8],
+    /// Raw signature bytes WITHOUT the trailing `SIG_HASH_ALL` byte.
+    pub sig_bytes: &'a [u8],
+    /// Raw public key bytes (33B or 65B for ECDSA; 33B for Schnorr).
+    pub pk_bytes: &'a [u8],
+}
+
+/// Match a version-0 `(script_sig, script_pub_key)` pair against canonical
+/// `SigHashAll` P2PKH (ECDSA or Schnorr, untagged or stake-tagged under
+/// `flags`) and check strict signature and public-key encoding rules.
+///
+/// Does not verify `hash160(pk_bytes) == pubkey_hash20` or the cryptographic
+/// signature so batch callers can run SIMD `hash160` and batched verification.
+#[allow(
+    clippy::arithmetic_side_effects,
+    reason = "full_sig.len() >= script_pub_key.len() >= 25 guarantees len - 1 cannot underflow"
+)]
+pub fn match_canonical_p2pkh<'a>(
+    script_sig: &'a [u8],
+    script_pub_key: &'a [u8],
+    flags: ScriptFlags,
+) -> Option<CanonicalP2pkhView<'a>> {
+    let (kind, pubkey_hash20): (CanonicalP2pkhKind, &[u8]) = match script_pub_key.len() {
+        25 if is_standard_p2pkh_v0(script_pub_key) => {
+            (CanonicalP2pkhKind::Ecdsa, &script_pub_key[3..23])
+        }
+        26 if is_standard_schnorr_p2pkh_v0(script_pub_key) => {
+            (CanonicalP2pkhKind::Schnorr, &script_pub_key[3..23])
+        }
+        26 if canonical_tag_allowed(script_pub_key[0], flags)
+            && is_standard_p2pkh_v0(&script_pub_key[1..]) =>
+        {
+            (CanonicalP2pkhKind::Ecdsa, &script_pub_key[4..24])
+        }
+        27 if canonical_tag_allowed(script_pub_key[0], flags)
+            && is_standard_schnorr_p2pkh_v0(&script_pub_key[1..]) =>
+        {
+            (CanonicalP2pkhKind::Schnorr, &script_pub_key[4..24])
+        }
+        _ => return None,
+    };
+
+    let (&sig_op, rest) = script_sig.split_first()?;
+    if !(OP_DATA_1..=OP_DATA_75).contains(&sig_op) {
+        return None;
+    }
+    let (full_sig, rest) = rest.split_at_checked(usize::from(sig_op))?;
+    // Guarantee minimal push (len >= 2) and that `remove_opcode_by_data` on
+    // the 25..=27-byte `script_pub_key` cannot match `<pubkey_hash20>`.
+    if full_sig.len() < script_pub_key.len() || full_sig[full_sig.len() - 1] != SIG_HASH_ALL.0 {
+        return None;
+    }
+    let sig_bytes = &full_sig[..full_sig.len() - 1];
+
+    let (&pk_op, pk_bytes) = rest.split_first()?;
+    let is_schnorr = kind == CanonicalP2pkhKind::Schnorr;
+    if (pk_op != OP_DATA_33 && (is_schnorr || pk_op != OP_DATA_65))
+        || pk_bytes.len() != usize::from(pk_op)
+    {
+        return None;
+    }
+
+    if is_schnorr {
+        if full_sig.len() != 65 {
+            return None;
+        }
+    } else if check_signature_encoding(sig_bytes).is_err()
+        || check_pub_key_encoding(pk_bytes).is_err()
+    {
+        return None;
+    }
+
+    Some(CanonicalP2pkhView {
+        kind,
+        pubkey_hash20,
+        sig_bytes,
+        pk_bytes,
+    })
+}
+
+/// Lock-free 128-slot direct-mapped per-thread cache of prepared secp256k1
+/// 33-byte compressed public keys (~140 KiB, L2-resident, lazily allocated on
+/// first verification per thread).  Invalid public keys are never cached.
+#[cfg(any(test, feature = "std"))]
+const PREP_PK_CACHE_SLOTS: usize = 128;
+
+#[cfg(any(test, feature = "std"))]
+struct PrepPkCacheEntry {
+    key: [u8; 33],
+    prepared: Option<dcroxide_dcrec::secp256k1::PreparedPublicKey>,
+}
+
+#[cfg(any(test, feature = "std"))]
+std::thread_local! {
+    static PREPARED_PK_CACHE: core::cell::RefCell<
+        Option<alloc::boxed::Box<[PrepPkCacheEntry; PREP_PK_CACHE_SLOTS]>>,
+    > = const { core::cell::RefCell::new(None) };
+}
+
+/// Borrow a cached [`PreparedPublicKey`] for a 33-byte compressed key on the
+/// current thread, parsing and preparing on a miss.  Returns `None` if `pk33`
+/// is not a valid compressed secp256k1 public key (never cached).
+#[cfg(any(test, feature = "std"))]
+#[inline]
+fn with_prepared_pk33<R>(
+    pk33: &[u8; 33],
+    f: impl FnOnce(&dcroxide_dcrec::secp256k1::PreparedPublicKey) -> R,
+) -> Option<R> {
+    PREPARED_PK_CACHE.with(|cell| {
+        let mut opt = cell.borrow_mut();
+        let entries = opt.get_or_insert_with(|| {
+            let v: Vec<PrepPkCacheEntry> = (0..PREP_PK_CACHE_SLOTS)
+                .map(|_| PrepPkCacheEntry {
+                    key: [0u8; 33],
+                    prepared: None,
+                })
+                .collect();
+            v.into_boxed_slice()
+                .try_into()
+                .ok()
+                .expect("exact prepared pubkey cache slot count")
+        });
+        let idx = usize::from(pk33[1] ^ pk33[17] ^ pk33[32] ^ pk33[0].wrapping_shl(5))
+            & (PREP_PK_CACHE_SLOTS - 1);
+        let entry = &mut entries[idx];
+        if let Some(prep) = entry.prepared.as_ref()
+            && entry.key == *pk33
+        {
+            return Some(f(prep));
+        }
+        let pk = dcroxide_dcrec::secp256k1::PublicKey::parse(pk33).ok()?;
+        let prep = pk.prepare();
+        entry.key = *pk33;
+        entry.prepared = Some(prep);
+        Some(f(entry.prepared.as_ref().expect("just inserted")))
+    })
+}
+
+#[inline]
+fn verify_ecdsa_with_pk_bytes(
+    sig: &dcroxide_dcrec::secp256k1::ecdsa::Signature,
+    hash: &[u8; 32],
+    pk_bytes: &[u8],
+) -> bool {
+    #[cfg(any(test, feature = "std"))]
+    if let Ok(pk33) = <&[u8; 33]>::try_from(pk_bytes) {
+        return with_prepared_pk33(pk33, |prep| sig.verify_prepared(hash, prep)).unwrap_or(false);
+    }
+    let Ok(pk) = dcroxide_dcrec::secp256k1::PublicKey::parse(pk_bytes) else {
+        return false;
+    };
+    sig.verify(hash, &pk)
+}
+
+#[inline]
+fn verify_schnorr_with_pk_bytes(
+    sig: &dcroxide_dcrec::secp256k1::schnorr::Signature,
+    hash: &[u8; 32],
+    pk_bytes: &[u8],
+) -> bool {
+    #[cfg(any(test, feature = "std"))]
+    if let Ok(pk33) = <&[u8; 33]>::try_from(pk_bytes) {
+        return with_prepared_pk33(pk33, |prep| sig.verify_prepared(hash, prep)).unwrap_or(false);
+    }
+    let Ok(pk) = dcroxide_dcrec::secp256k1::schnorr::parse_pub_key(pk_bytes) else {
+        return false;
+    };
+    sig.verify(hash, &pk)
+}
+
+#[inline]
+fn parse_schnorr_pk_cached(pk_bytes: &[u8]) -> Option<dcroxide_dcrec::secp256k1::PublicKey> {
+    #[cfg(any(test, feature = "std"))]
+    if let Ok(pk33) = <&[u8; 33]>::try_from(pk_bytes) {
+        return with_prepared_pk33(pk33, |prep| *prep.as_key());
+    }
+    dcroxide_dcrec::secp256k1::schnorr::parse_pub_key(pk_bytes).ok()
+}
+
 /// One canonical `SigHashAll` P2PKH verification item for
 /// [`verify_canonical_p2pkh_batch`].
 ///
@@ -1186,6 +1313,7 @@ pub enum CanonicalP2pkhKind {
 /// standard 25/26-byte ECDSA or 26/27-byte Schnorr P2PKH script whose 20-byte
 /// pubkey hash equals `hash160(pk_bytes)` and that `tx_hash` equals
 /// `tx.tx_hash()`.
+#[derive(Clone, Copy)]
 pub struct CanonicalP2pkhItem<'a> {
     /// Signature suite (`Ecdsa` or `Schnorr`).
     pub kind: CanonicalP2pkhKind,
@@ -1204,8 +1332,10 @@ pub struct CanonicalP2pkhItem<'a> {
 }
 
 /// Batch-verify canonical `SigHashAll` P2PKH items using `SigCache` lookup
-/// before parsing and 16-wide batched ECDSA (`Scalar::batch_inv_var`) /
-/// Schnorr (`ecmult_batch_var`) verification on cache misses.
+/// before parsing, 32-wide batched ECDSA (`Scalar::batch_inv_var` + per-thread
+/// 128-slot prepared pubkey cache), and 16-wide batched Schnorr
+/// (`ecmult_batch_var` for `n >= 4`, prepared single verify for `1..=3`), with
+/// zero heap allocations.
 ///
 /// `out_valid` must have the same length as `items`; every entry is set to
 /// `true` only when the item passed all strict encoding checks and verified
@@ -1214,7 +1344,8 @@ pub struct CanonicalP2pkhItem<'a> {
 /// `SigCache::add` crate-private.
 #[allow(
     clippy::arithmetic_side_effects,
-    reason = "batch counts are bounded by BATCH_CAP = 16 and slice lengths are checked up front"
+    reason = "batch counts are bounded by ECDSA_BATCH_CAP = 32 / SCHNORR_BATCH_CAP = 16 and \
+              slice lengths are checked up front"
 )]
 pub fn verify_canonical_p2pkh_batch(
     items: &[CanonicalP2pkhItem<'_>],
@@ -1225,55 +1356,65 @@ pub fn verify_canonical_p2pkh_batch(
     assert_eq!(items.len(), out_valid.len());
     out_valid.fill(false);
 
-    const BATCH_CAP: usize = 16;
+    const ECDSA_BATCH_CAP: usize = 32;
+    const SCHNORR_BATCH_CAP: usize = 16;
+    const MIN_SCHNORR_BATCH: usize = 4;
 
-    let mut ecdsa_idx = [0usize; BATCH_CAP];
-    let mut ecdsa_hashes = [[0u8; 32]; BATCH_CAP];
-    let mut ecdsa_parsed: [Option<(
-        dcroxide_dcrec::secp256k1::ecdsa::Signature,
-        dcroxide_dcrec::secp256k1::PublicKey,
-    )>; BATCH_CAP] = [None; BATCH_CAP];
+    let mut ecdsa_idx = [0usize; ECDSA_BATCH_CAP];
+    let mut ecdsa_hashes = [[0u8; 32]; ECDSA_BATCH_CAP];
+    let mut ecdsa_sigs: [Option<dcroxide_dcrec::secp256k1::ecdsa::Signature>; ECDSA_BATCH_CAP] =
+        [None; ECDSA_BATCH_CAP];
     let mut ecdsa_len = 0usize;
 
-    let mut schnorr_idx = [0usize; BATCH_CAP];
-    let mut schnorr_hashes = [[0u8; 32]; BATCH_CAP];
+    let mut schnorr_idx = [0usize; SCHNORR_BATCH_CAP];
+    let mut schnorr_hashes = [[0u8; 32]; SCHNORR_BATCH_CAP];
     let mut schnorr_parsed: [Option<(
         dcroxide_dcrec::secp256k1::schnorr::Signature,
         dcroxide_dcrec::secp256k1::PublicKey,
-    )>; BATCH_CAP] = [None; BATCH_CAP];
+    )>; SCHNORR_BATCH_CAP] = [None; SCHNORR_BATCH_CAP];
     let mut schnorr_len = 0usize;
 
     let flush_ecdsa = |len: &mut usize,
-                       idxs: &[usize; BATCH_CAP],
-                       hashes: &[[u8; 32]; BATCH_CAP],
-                       parsed: &mut [Option<(
-        dcroxide_dcrec::secp256k1::ecdsa::Signature,
-        dcroxide_dcrec::secp256k1::PublicKey,
-    )>; BATCH_CAP],
+                       idxs: &[usize; ECDSA_BATCH_CAP],
+                       hashes: &[[u8; 32]; ECDSA_BATCH_CAP],
+                       sigs: &mut [Option<dcroxide_dcrec::secp256k1::ecdsa::Signature>;
+                                ECDSA_BATCH_CAP],
                        items: &[CanonicalP2pkhItem<'_>],
                        out_valid: &mut [bool]| {
         let n = *len;
         if n == 0 {
             return;
         }
-        let mut results = [false; BATCH_CAP];
+        let mut results = [false; ECDSA_BATCH_CAP];
         if n == 1 {
-            let (sig, pk) = parsed[0].expect("populated slot");
-            results[0] = sig.verify(&hashes[0], &pk);
+            let sig = sigs[0].as_ref().expect("populated slot");
+            results[0] = verify_ecdsa_with_pk_bytes(sig, &hashes[0], items[idxs[0]].pk_bytes);
         } else {
-            let mut batch: Vec<(
-                &dcroxide_dcrec::secp256k1::ecdsa::Signature,
-                &[u8; 32],
-                &dcroxide_dcrec::secp256k1::PublicKey,
-            )> = Vec::with_capacity(n);
-            for i in 0..n {
-                let (sig, pk) = parsed[i].as_ref().expect("populated slot");
-                batch.push((sig, &hashes[i], pk));
+            let s0 = sigs[0].as_ref().expect("populated slot");
+            let mut batch: [(&dcroxide_dcrec::secp256k1::ecdsa::Signature, &[u8; 32]);
+                ECDSA_BATCH_CAP] = [(s0, &hashes[0]); ECDSA_BATCH_CAP];
+            for i in 1..n {
+                batch[i] = (sigs[i].as_ref().expect("populated slot"), &hashes[i]);
             }
-            dcroxide_dcrec::secp256k1::ecdsa::Signature::verify_batch(&batch, &mut results[..n]);
+            dcroxide_dcrec::secp256k1::ecdsa::Signature::verify_batch_each(
+                &batch[..n],
+                &mut results[..n],
+                |i, check| {
+                    let pk_bytes = items[idxs[i]].pk_bytes;
+                    #[cfg(any(test, feature = "std"))]
+                    if let Ok(pk33) = <&[u8; 33]>::try_from(pk_bytes) {
+                        return with_prepared_pk33(pk33, |prep| check.verify_prepared(prep))
+                            .unwrap_or(false);
+                    }
+                    let Ok(pk) = dcroxide_dcrec::secp256k1::PublicKey::parse(pk_bytes) else {
+                        return false;
+                    };
+                    check.verify(&pk)
+                },
+            );
         }
         for i in 0..n {
-            parsed[i] = None;
+            sigs[i] = None;
             if results[i] {
                 let orig = idxs[i];
                 out_valid[orig] = true;
@@ -1291,38 +1432,42 @@ pub fn verify_canonical_p2pkh_batch(
     };
 
     let flush_schnorr = |len: &mut usize,
-                         idxs: &[usize; BATCH_CAP],
-                         hashes: &[[u8; 32]; BATCH_CAP],
+                         idxs: &[usize; SCHNORR_BATCH_CAP],
+                         hashes: &[[u8; 32]; SCHNORR_BATCH_CAP],
                          parsed: &mut [Option<(
         dcroxide_dcrec::secp256k1::schnorr::Signature,
         dcroxide_dcrec::secp256k1::PublicKey,
-    )>; BATCH_CAP],
+    )>; SCHNORR_BATCH_CAP],
                          items: &[CanonicalP2pkhItem<'_>],
                          out_valid: &mut [bool]| {
         let n = *len;
         if n == 0 {
             return;
         }
-        let mut results = [false; BATCH_CAP];
-        if n == 1 {
-            let (sig, pk) = parsed[0].expect("populated slot");
-            results[0] = sig.verify(&hashes[0], &pk);
+        let mut results = [false; SCHNORR_BATCH_CAP];
+        if n < MIN_SCHNORR_BATCH {
+            for i in 0..n {
+                let (sig, _) = parsed[i].as_ref().expect("populated slot");
+                results[i] = verify_schnorr_with_pk_bytes(sig, &hashes[i], items[idxs[i]].pk_bytes);
+            }
         } else {
-            let mut batch: Vec<(
+            let (s0, p0) = parsed[0].as_ref().expect("populated slot");
+            let mut batch: [(
                 &dcroxide_dcrec::secp256k1::schnorr::Signature,
                 &[u8; 32],
                 &dcroxide_dcrec::secp256k1::PublicKey,
-            )> = Vec::with_capacity(n);
-            for i in 0..n {
+            ); SCHNORR_BATCH_CAP] = [(s0, &hashes[0], p0); SCHNORR_BATCH_CAP];
+            for i in 1..n {
                 let (sig, pk) = parsed[i].as_ref().expect("populated slot");
-                batch.push((sig, &hashes[i], pk));
+                batch[i] = (sig, &hashes[i], pk);
             }
-            if dcroxide_dcrec::secp256k1::schnorr::verify_batch(&batch) {
+            if dcroxide_dcrec::secp256k1::schnorr::verify_batch(&batch[..n]) {
                 results[..n].fill(true);
             } else {
                 for i in 0..n {
-                    let (sig, pk) = parsed[i].as_ref().expect("populated slot");
-                    results[i] = sig.verify(&hashes[i], pk);
+                    let (sig, _) = parsed[i].as_ref().expect("populated slot");
+                    results[i] =
+                        verify_schnorr_with_pk_bytes(sig, &hashes[i], items[idxs[i]].pk_bytes);
                 }
             }
         }
@@ -1412,31 +1557,27 @@ pub fn verify_canonical_p2pkh_batch(
 
         match item.kind {
             CanonicalP2pkhKind::Ecdsa => {
-                let Ok(pk) = dcroxide_dcrec::secp256k1::PublicKey::parse(item.pk_bytes) else {
-                    continue;
-                };
                 let Ok(sig) = dcroxide_dcrec::secp256k1::ecdsa::parse_der_signature(item.sig_bytes)
                 else {
                     continue;
                 };
                 ecdsa_idx[ecdsa_len] = i;
                 ecdsa_hashes[ecdsa_len] = sig_hash;
-                ecdsa_parsed[ecdsa_len] = Some((sig, pk));
+                ecdsa_sigs[ecdsa_len] = Some(sig);
                 ecdsa_len += 1;
-                if ecdsa_len == BATCH_CAP {
+                if ecdsa_len == ECDSA_BATCH_CAP {
                     flush_ecdsa(
                         &mut ecdsa_len,
                         &ecdsa_idx,
                         &ecdsa_hashes,
-                        &mut ecdsa_parsed,
+                        &mut ecdsa_sigs,
                         items,
                         out_valid,
                     );
                 }
             }
             CanonicalP2pkhKind::Schnorr => {
-                let Ok(pk) = dcroxide_dcrec::secp256k1::schnorr::parse_pub_key(item.pk_bytes)
-                else {
+                let Some(pk) = parse_schnorr_pk_cached(item.pk_bytes) else {
                     continue;
                 };
                 let Ok(sig) = dcroxide_dcrec::secp256k1::schnorr::parse_signature(item.sig_bytes)
@@ -1447,7 +1588,7 @@ pub fn verify_canonical_p2pkh_batch(
                 schnorr_hashes[schnorr_len] = sig_hash;
                 schnorr_parsed[schnorr_len] = Some((sig, pk));
                 schnorr_len += 1;
-                if schnorr_len == BATCH_CAP {
+                if schnorr_len == SCHNORR_BATCH_CAP {
                     flush_schnorr(
                         &mut schnorr_len,
                         &schnorr_idx,
@@ -1465,7 +1606,7 @@ pub fn verify_canonical_p2pkh_batch(
         &mut ecdsa_len,
         &ecdsa_idx,
         &ecdsa_hashes,
-        &mut ecdsa_parsed,
+        &mut ecdsa_sigs,
         items,
         out_valid,
     );

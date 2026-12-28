@@ -904,6 +904,121 @@ pub fn make_agendas<'a>(
     Ok(agendas)
 }
 
+/// Compact, lifetime-free resolved representation of one statically known
+/// consensus agenda, indexing into `params.deployments` so [`NodeStore`] can
+/// cache all [`KNOWN_AGENDA_COUNT`] agendas in O(1) without self-referential
+/// borrows.
+#[derive(Copy, Clone, Debug)]
+struct ResolvedAgendaSlot {
+    forced_state: Option<ThresholdStateTuple>,
+    historical_state: Option<HistoricalActivationState>,
+    /// `(group_index, deployment_index)` into `params.deployments`, when
+    /// `forced_state.is_none()`.
+    deployment_idx: Option<(usize, usize)>,
+}
+
+/// Cached O(1) lookup table for the [`KNOWN_AGENDA_COUNT`] statically known
+/// consensus agendas, keyed by the `(Params, historical)` identity it was
+/// resolved from.
+#[derive(Clone, Debug)]
+pub(crate) struct ResolvedKnownAgendas {
+    net: CurrencyNet,
+    genesis_hash: Hash,
+    deployments_ptr: usize,
+    deployments_len: usize,
+    hist_ptr: usize,
+    hist_len: usize,
+    slots: [Option<ResolvedAgendaSlot>; KNOWN_AGENDA_COUNT],
+}
+
+impl ResolvedKnownAgendas {
+    /// Build the resolved table for `(params, historical)`.
+    pub(crate) fn build(
+        params: &Params,
+        historical: &[(&'static str, HistoricalActivationState)],
+    ) -> Self {
+        const KNOWN_IDS: [&str; KNOWN_AGENDA_COUNT] = [
+            VOTE_ID_MAX_BLOCK_SIZE,
+            VOTE_ID_SDIFF_ALGORITHM,
+            VOTE_ID_LN_SUPPORT,
+            VOTE_ID_LN_FEATURES,
+            VOTE_ID_FIX_LN_SEQ_LOCKS,
+            VOTE_ID_HEADER_COMMITMENTS,
+            VOTE_ID_TREASURY,
+            VOTE_ID_REVERT_TREASURY_POLICY,
+            VOTE_ID_EXPLICIT_VERSION_UPGRADES,
+            VOTE_ID_AUTO_REVOCATIONS,
+            VOTE_ID_CHANGE_SUBSIDY_SPLIT,
+            VOTE_ID_BLAKE3_POW,
+            VOTE_ID_CHANGE_SUBSIDY_SPLIT_R2,
+            VOTE_ID_MAX_TREASURY_SPEND,
+        ];
+        let mut slots = [None; KNOWN_AGENDA_COUNT];
+        for (slot, &id) in KNOWN_IDS.iter().enumerate() {
+            if let Ok(agenda) = lookup_agenda(params, historical, id) {
+                let deployment_idx = agenda.deployment.and_then(|(ver, dep)| {
+                    params
+                        .deployments
+                        .iter()
+                        .enumerate()
+                        .find_map(|(gi, (v, deps))| {
+                            if *v != ver {
+                                return None;
+                            }
+                            deps.iter()
+                                .position(|d| core::ptr::eq(d, dep))
+                                .map(|di| (gi, di))
+                        })
+                });
+                slots[slot] = Some(ResolvedAgendaSlot {
+                    forced_state: agenda.forced_state,
+                    historical_state: agenda.historical_state,
+                    deployment_idx,
+                });
+            }
+        }
+        Self {
+            net: params.net,
+            genesis_hash: params.genesis_hash,
+            deployments_ptr: params.deployments.as_ptr() as usize,
+            deployments_len: params.deployments.len(),
+            hist_ptr: historical.as_ptr() as usize,
+            hist_len: historical.len(),
+            slots,
+        }
+    }
+
+    /// Whether this cached table was built for the same `(params, historical)`.
+    #[inline]
+    pub(crate) fn matches(
+        &self,
+        params: &Params,
+        historical: &[(&'static str, HistoricalActivationState)],
+    ) -> bool {
+        self.net == params.net
+            && self.genesis_hash == params.genesis_hash
+            && self.deployments_ptr == params.deployments.as_ptr() as usize
+            && self.deployments_len == params.deployments.len()
+            && self.hist_ptr == historical.as_ptr() as usize
+            && self.hist_len == historical.len()
+    }
+
+    /// Reconstruct the [`ConsensusAgenda`] for `slot` in O(1).
+    #[inline]
+    pub(crate) fn get<'a>(&self, slot: usize, params: &'a Params) -> Option<ConsensusAgenda<'a>> {
+        let resolved = self.slots.get(slot).copied().flatten()?;
+        let deployment = resolved.deployment_idx.and_then(|(gi, di)| {
+            let (ver, deps) = params.deployments.get(gi)?;
+            Some((*ver, deps.get(di)?))
+        });
+        Some(ConsensusAgenda {
+            forced_state: resolved.forced_state,
+            historical_state: resolved.historical_state,
+            deployment,
+        })
+    }
+}
+
 /// Locate the deployment with the given vote ID along with its version
 /// (the deployment `makeAgendas` builds the ID's agenda from).
 pub fn find_deployment<'a>(
@@ -1047,7 +1162,12 @@ pub fn is_agenda_active_positional_by_id(
     agenda_id: &str,
     params: &Params,
 ) -> Result<AgendaActiveInfo, RuleError> {
-    let agenda = lookup_agenda(params, view.historical_agendas(params.net), agenda_id)?;
+    let agenda = match known_agenda_slot(agenda_id)
+        .and_then(|slot| view.resolve_known_agenda(slot, params))
+    {
+        Some(cached) => cached,
+        None => lookup_agenda(params, view.historical_agendas(params.net), agenda_id)?,
+    };
     Ok(is_agenda_active_positional(
         view,
         prev_height,
@@ -1072,7 +1192,12 @@ pub fn is_agenda_active(
     agenda_id: &str,
     params: &Params,
 ) -> Result<bool, RuleError> {
-    let agenda = lookup_agenda(params, view.historical_agendas(params.net), agenda_id)?;
+    let agenda = match known_agenda_slot(agenda_id)
+        .and_then(|slot| view.resolve_known_agenda(slot, params))
+    {
+        Some(cached) => cached,
+        None => lookup_agenda(params, view.historical_agendas(params.net), agenda_id)?,
+    };
 
     // Agendas are never active for the genesis block.
     if prev_height.is_none() {

@@ -150,9 +150,16 @@ impl BlockHeader {
 
     /// The BLAKE-256 block identifier hash (dcrd `BlockHash`).
     pub fn block_hash(&self) -> Hash {
+        self.block_hash_with_bytes().0
+    }
+
+    /// Serialize the block header once and return both its BLAKE-256 block hash
+    /// and the 180-byte serialized representation.
+    pub fn block_hash_with_bytes(&self) -> (Hash, [u8; MAX_BLOCK_HEADER_PAYLOAD]) {
         #[cfg(any(test, feature = "count-header-hashes"))]
         HEADER_HASHES.set(HEADER_HASHES.get().wrapping_add(1));
-        hash_h(&self.serialize())
+        let raw = self.serialize();
+        (hash_h(&raw), raw)
     }
 
     /// Hash eight headers simultaneously across 8-way multi-buffer BLAKE-256.

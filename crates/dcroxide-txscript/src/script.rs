@@ -400,6 +400,153 @@ fn count_sig_ops_v0(script: &[u8], precise: bool, is_treasury_enabled: bool) -> 
     num_sig_ops
 }
 
+/// Combined version-0 sigop count and stake-opcode cleanliness result for
+/// both treasury-agenda states (`inactive`, `active`), computed in a single
+/// script pass.
+#[derive(Copy, Clone, Debug, PartialEq, Eq)]
+pub struct ScriptSigOpAndStakeAnalysis {
+    /// Non-precise sigop count with treasury inactive (`get_sig_op_count(s, false)`).
+    pub sig_ops_inactive: usize,
+    /// Non-precise sigop count with treasury active (`get_sig_op_count(s, true)`).
+    pub sig_ops_active: usize,
+    /// Equivalent to `matches!(contains_stake_op_codes(s, false), Ok(false))`.
+    pub clean_inactive: bool,
+    /// Equivalent to `matches!(contains_stake_op_codes(s, true), Ok(false))`.
+    pub clean_active: bool,
+}
+
+/// Analyze a version-0 script in a single pass, returning both treasury-state
+/// non-precise sigop counts and stake-opcode cleanliness flags matching
+/// [`get_sig_op_count`] and [`contains_stake_op_codes`] identically.
+#[allow(
+    clippy::arithmetic_side_effects,
+    reason = "each opcode adds at most MAX_PUB_KEYS_PER_MULTI_SIG = 20, bounded by 20 * script.len()"
+)]
+pub fn analyze_v0_sig_ops_and_stake(script: &[u8]) -> ScriptSigOpAndStakeAnalysis {
+    match script.len() {
+        25 if is_standard_p2pkh_v0(script) => {
+            return ScriptSigOpAndStakeAnalysis {
+                sig_ops_inactive: 1,
+                sig_ops_active: 1,
+                clean_inactive: true,
+                clean_active: true,
+            };
+        }
+        23 if is_script_hash_script(script) => {
+            return ScriptSigOpAndStakeAnalysis {
+                sig_ops_inactive: 0,
+                sig_ops_active: 0,
+                clean_inactive: true,
+                clean_active: true,
+            };
+        }
+        26 if is_standard_schnorr_p2pkh_v0(script) => {
+            return ScriptSigOpAndStakeAnalysis {
+                sig_ops_inactive: 1,
+                sig_ops_active: 1,
+                clean_inactive: true,
+                clean_active: true,
+            };
+        }
+        26 if is_zero_sigop_stake_tag(script[0], false) && is_standard_p2pkh_v0(&script[1..]) => {
+            return ScriptSigOpAndStakeAnalysis {
+                sig_ops_inactive: 1,
+                sig_ops_active: 1,
+                clean_inactive: false,
+                clean_active: false,
+            };
+        }
+        26 if (script[0] == OP_TADD || script[0] == OP_TGEN)
+            && is_standard_p2pkh_v0(&script[1..]) =>
+        {
+            return ScriptSigOpAndStakeAnalysis {
+                sig_ops_inactive: 1,
+                sig_ops_active: 1,
+                clean_inactive: true,
+                clean_active: false,
+            };
+        }
+        24 if is_zero_sigop_stake_tag(script[0], false) && is_script_hash_script(&script[1..]) => {
+            return ScriptSigOpAndStakeAnalysis {
+                sig_ops_inactive: 0,
+                sig_ops_active: 0,
+                clean_inactive: false,
+                clean_active: false,
+            };
+        }
+        24 if (script[0] == OP_TADD || script[0] == OP_TGEN)
+            && is_script_hash_script(&script[1..]) =>
+        {
+            return ScriptSigOpAndStakeAnalysis {
+                sig_ops_inactive: 0,
+                sig_ops_active: 0,
+                clean_inactive: true,
+                clean_active: false,
+            };
+        }
+        27 if is_zero_sigop_stake_tag(script[0], false)
+            && is_standard_schnorr_p2pkh_v0(&script[1..]) =>
+        {
+            return ScriptSigOpAndStakeAnalysis {
+                sig_ops_inactive: 1,
+                sig_ops_active: 1,
+                clean_inactive: false,
+                clean_active: false,
+            };
+        }
+        27 if (script[0] == OP_TADD || script[0] == OP_TGEN)
+            && is_standard_schnorr_p2pkh_v0(&script[1..]) =>
+        {
+            return ScriptSigOpAndStakeAnalysis {
+                sig_ops_inactive: 1,
+                sig_ops_active: 1,
+                clean_inactive: true,
+                clean_active: false,
+            };
+        }
+        _ => {}
+    }
+
+    const SCRIPT_VERSION: u16 = 0;
+    let mut sig_ops_inactive = 0usize;
+    let mut sig_ops_active = 0usize;
+    let mut has_stake_inactive = false;
+    let mut has_stake_active = false;
+    let mut tokenizer = ScriptTokenizer::new(SCRIPT_VERSION, script);
+    while tokenizer.next() {
+        let op = tokenizer.opcode();
+        match op {
+            OP_SSTX..=OP_SSTXCHANGE => {
+                has_stake_inactive = true;
+                has_stake_active = true;
+            }
+            OP_TADD | OP_TGEN => {
+                has_stake_active = true;
+            }
+            OP_TSPEND => {
+                sig_ops_active += 1;
+                has_stake_active = true;
+            }
+            OP_CHECKSIG | OP_CHECKSIGVERIFY | OP_CHECKSIGALT | OP_CHECKSIGALTVERIFY => {
+                sig_ops_inactive += 1;
+                sig_ops_active += 1;
+            }
+            OP_CHECKMULTISIG | OP_CHECKMULTISIGVERIFY => {
+                sig_ops_inactive += MAX_PUB_KEYS_PER_MULTI_SIG;
+                sig_ops_active += MAX_PUB_KEYS_PER_MULTI_SIG;
+            }
+            _ => {}
+        }
+    }
+    let parse_ok = tokenizer.into_err().is_none();
+    ScriptSigOpAndStakeAnalysis {
+        sig_ops_inactive,
+        sig_ops_active,
+        clean_inactive: parse_ok && !has_stake_inactive,
+        clean_active: parse_ok && !has_stake_active,
+    }
+}
+
 /// A quick count of the number of signature operations in a script (dcrd
 /// `GetSigOpCount`): CHECKSIG counts as 1 and CHECKMULTISIG as 20; counts
 /// up to the point of any parse failure.

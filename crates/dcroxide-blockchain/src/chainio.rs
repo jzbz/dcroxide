@@ -212,15 +212,18 @@ pub fn block_index_entry_serialize_size(entry: &BlockIndexEntry) -> usize {
     BLOCK_HDR_SIZE + 1 + serialize_size_vlq(entry.vote_info.len() as u64) + vote_info_size
 }
 
-/// Serialize the block index entry (dcrd `serializeBlockIndexEntry`):
-/// header || status || VLQ vote count || VLQ (version, bits) pairs.
+/// Append the serialized block index entry onto `out` (dcrd
+/// `serializeBlockIndexEntry`): header || status || VLQ vote count || VLQ (version, bits) pairs.
 #[allow(
     clippy::arithmetic_side_effects,
-    reason = "offset <= serialized.len(): it starts at BLOCK_HDR_SIZE and grows only by the \
-              status byte and the bytes each put_vlq writes inside serialized[offset..]"
+    reason = "start + size is bounded by the entry's serialized length; offset walks through the \
+              180-byte header, status byte, and VLQs inside out[start..]"
 )]
-pub fn serialize_block_index_entry(entry: &BlockIndexEntry) -> Vec<u8> {
-    let mut serialized = vec![0u8; block_index_entry_serialize_size(entry)];
+pub fn serialize_block_index_entry_into(entry: &BlockIndexEntry, out: &mut Vec<u8>) {
+    let size = block_index_entry_serialize_size(entry);
+    let start = out.len();
+    out.resize(start + size, 0);
+    let serialized = &mut out[start..];
     serialized[..BLOCK_HDR_SIZE].copy_from_slice(&entry.header.serialize());
     let mut offset = BLOCK_HDR_SIZE;
     serialized[offset] = entry.status;
@@ -231,6 +234,12 @@ pub fn serialize_block_index_entry(entry: &BlockIndexEntry) -> Vec<u8> {
         offset += put_vlq(&mut serialized[offset..], u64::from(*bits));
     }
     debug_assert_eq!(offset, serialized.len());
+}
+
+/// Serialize a block index entry (dcrd `serializeBlockIndexEntry`).
+pub fn serialize_block_index_entry(entry: &BlockIndexEntry) -> Vec<u8> {
+    let mut serialized = Vec::with_capacity(block_index_entry_serialize_size(entry));
+    serialize_block_index_entry_into(entry, &mut serialized);
     serialized
 }
 
@@ -570,7 +579,7 @@ pub fn deserialize_spend_journal_entry<T: core::borrow::Borrow<MsgTx>>(
 // Header commitments.
 // ----------------------------------------------------------------------
 
-/// Serialize the header commitment hashes (dcrd
+/// Append the serialized header commitments onto `out` (dcrd
 /// `serializeHeaderCommitments`); an empty list serializes to nothing.
 #[allow(
     clippy::arithmetic_side_effects,
@@ -578,19 +587,29 @@ pub fn deserialize_spend_journal_entry<T: core::borrow::Borrow<MsgTx>>(
               <= isize::MAX leaves room for the VLQ, and offset walks one hash per commitment \
               up to exactly serialized_len"
 )]
-pub fn serialize_header_commitments(commitments: &[Hash]) -> Vec<u8> {
+pub fn serialize_header_commitments_into(commitments: &[Hash], out: &mut Vec<u8>) {
     if commitments.is_empty() {
-        return Vec::new();
+        return;
     }
-
     let serialized_len =
         serialize_size_vlq(commitments.len() as u64) + commitments.len() * HASH_SIZE;
-    let mut serialized = vec![0u8; serialized_len];
-    let mut offset = put_vlq(&mut serialized, commitments.len() as u64);
+    let start = out.len();
+    out.resize(start + serialized_len, 0);
+    let serialized = &mut out[start..];
+    let mut offset = put_vlq(serialized, commitments.len() as u64);
     for commitment in commitments {
         serialized[offset..offset + HASH_SIZE].copy_from_slice(&commitment.0);
         offset += HASH_SIZE;
     }
+}
+
+/// Serialize the header commitments (dcrd `serializeHeaderCommitments`).
+pub fn serialize_header_commitments(commitments: &[Hash]) -> Vec<u8> {
+    if commitments.is_empty() {
+        return Vec::new();
+    }
+    let mut serialized = Vec::new();
+    serialize_header_commitments_into(commitments, &mut serialized);
     serialized
 }
 
@@ -657,12 +676,9 @@ pub struct BestChainState {
     pub work_sum: Uint256,
 }
 
-/// Serialize the best chain state (dcrd `serializeBestChainState`):
-/// hash || LE height || LE total txns || LE total subsidy || LE work
-/// byte length || big-endian work bytes with leading zeros stripped
-/// (an all-zero work sum keeps all 32 zero bytes, matching dcrd's
-/// first-nonzero scan).
-pub fn serialize_best_chain_state(state: &BestChainState) -> Vec<u8> {
+/// Append the serialized best chain state onto `serialized` (dcrd
+/// `serializeBestChainState`).
+pub fn serialize_best_chain_state_into(state: &BestChainState, serialized: &mut Vec<u8>) {
     let work_sum_bytes_array = state.work_sum.to_be_bytes();
     let mut first_nonzero = 0usize;
     for (i, b) in work_sum_bytes_array.iter().enumerate() {
@@ -677,13 +693,23 @@ pub fn serialize_best_chain_state(state: &BestChainState) -> Vec<u8> {
         clippy::arithmetic_side_effects,
         reason = "HASH_SIZE + 24 fixed bytes plus at most the 32 work sum bytes"
     )]
-    let mut serialized = Vec::with_capacity(HASH_SIZE + 4 + 8 + 8 + 4 + work_sum_bytes.len());
+    serialized.reserve(HASH_SIZE + 4 + 8 + 8 + 4 + work_sum_bytes.len());
     serialized.extend_from_slice(&state.hash.0);
     serialized.extend_from_slice(&state.height.to_le_bytes());
     serialized.extend_from_slice(&state.total_txns.to_le_bytes());
     serialized.extend_from_slice(&(state.total_subsidy as u64).to_le_bytes());
     serialized.extend_from_slice(&(work_sum_bytes.len() as u32).to_le_bytes());
     serialized.extend_from_slice(work_sum_bytes);
+}
+
+/// Serialize the best chain state (dcrd `serializeBestChainState`):
+/// hash || LE height || LE total txns || LE total subsidy || LE work
+/// byte length || big-endian work bytes with leading zeros stripped
+/// (an all-zero work sum keeps all 32 zero bytes, matching dcrd's
+/// first-nonzero scan).
+pub fn serialize_best_chain_state(state: &BestChainState) -> Vec<u8> {
+    let mut serialized = Vec::with_capacity(HASH_SIZE + 24 + 32);
+    serialize_best_chain_state_into(state, &mut serialized);
     serialized
 }
 

@@ -30,14 +30,10 @@ use dcroxide_wire::OutPoint;
 
 use crate::chainio::{
     BestChainState, BlockIndexEntry, block_index_key, decode_block_index_entry,
-    deserialize_best_chain_state, deserialize_header_commitments, serialize_best_chain_state,
-    serialize_block_index_entry, serialize_header_commitments,
+    deserialize_best_chain_state, deserialize_header_commitments,
 };
 use crate::utxoentry::UtxoEntry;
-use crate::utxoio::{
-    UtxoSetState, deserialize_utxo_entry, deserialize_utxo_set_state, serialize_utxo_entry_into,
-    serialize_utxo_set_state,
-};
+use crate::utxoio::{UtxoSetState, deserialize_utxo_entry, deserialize_utxo_set_state};
 
 /// The current chain database version: dcrd's `currentDatabaseVersion`
 /// (14, `chainio.go:29`) plus one, for dcroxide's height-first
@@ -338,18 +334,18 @@ pub fn db_put_best_state(
         total_subsidy,
         work_sum,
     };
-    Ok(tx
-        .metadata()
-        .put_owned(CHAIN_STATE_KEY_NAME, serialize_best_chain_state(&state))?)
+    Ok(tx.metadata().put_with(CHAIN_STATE_KEY_NAME, 88, |buf| {
+        crate::chainio::serialize_best_chain_state_into(&state, buf);
+    })?)
 }
 
 /// Fetch the best chain state row (dcrd `dbFetchBestState`).
 pub fn db_fetch_best_state(tx: &Transaction) -> Result<BestChainState, ChainDbError> {
-    let v = tx
+    let res = tx
         .metadata()
-        .try_get(CHAIN_STATE_KEY_NAME)?
+        .try_with_get(CHAIN_STATE_KEY_NAME, deserialize_best_chain_state)?
         .ok_or_else(|| ChainDbError::Corrupt("missing chain state".into()))?;
-    Ok(deserialize_best_chain_state(&v)?)
+    Ok(res?)
 }
 
 /// Store a block index row (dcrd `dbPutBlockNode`).
@@ -363,10 +359,11 @@ pub fn db_put_block_index_entry(
     let bucket = meta
         .bucket(BLOCK_INDEX_BUCKET_NAME)
         .ok_or_else(|| ChainDbError::Corrupt("missing block index bucket".into()))?;
-    Ok(bucket.put_owned(
-        &block_index_key(block_hash, block_height),
-        serialize_block_index_entry(entry),
-    )?)
+    let key = block_row_key_arr(block_hash, block_height);
+    let hint = crate::chainio::block_index_entry_serialize_size(entry);
+    Ok(bucket.put_with(&key, hint, |buf| {
+        crate::chainio::serialize_block_index_entry_into(entry, buf);
+    })?)
 }
 
 /// Hand every block index entry to `fn_` in height order, decoding
@@ -567,7 +564,10 @@ pub fn db_put_header_commitments(
         .bucket(HEADER_CMTS_BUCKET_NAME)
         .ok_or_else(|| ChainDbError::Corrupt("missing header commitments bucket".into()))?;
     let key = block_row_key_arr(block_hash, block_height);
-    Ok(bucket.put_owned(&key, serialize_header_commitments(commitments))?)
+    let hint = commitments.len().saturating_mul(32).saturating_add(4);
+    Ok(bucket.put_with(&key, hint, |buf| {
+        crate::chainio::serialize_header_commitments_into(commitments, buf);
+    })?)
 }
 
 /// Fetch the header commitment leaves for a block (dcrd
@@ -582,9 +582,9 @@ pub fn db_fetch_header_commitments(
         .bucket(HEADER_CMTS_BUCKET_NAME)
         .ok_or_else(|| ChainDbError::Corrupt("missing header commitments bucket".into()))?;
     let key = block_row_key_arr(block_hash, block_height);
-    match bucket.try_get(&key)? {
+    match bucket.try_with_get(&key, deserialize_header_commitments)? {
         None => Ok(Vec::new()),
-        Some(v) => Ok(deserialize_header_commitments(&v)?),
+        Some(res) => Ok(res?),
     }
 }
 
@@ -614,7 +614,6 @@ pub fn db_put_utxos<'a>(
         .bucket(UTXO_SET_BUCKET_NAME)
         .ok_or_else(|| ChainDbError::Corrupt("missing utxo set bucket".into()))?;
     let mut key_buf = [0u8; crate::utxoio::MAX_OUTPOINT_KEY_LEN];
-    let mut val_buf = Vec::with_capacity(64);
     for (outpoint, entry) in rows {
         let key = crate::utxoio::outpoint_key_into(&outpoint, &mut key_buf);
         match entry {
@@ -622,12 +621,18 @@ pub fn db_put_utxos<'a>(
                 bucket.delete(key)?;
             }
             Some(entry) => {
-                if !serialize_utxo_entry_into(entry, &mut val_buf) {
+                let hint = 48usize
+                    .saturating_add(entry.ticket_minimal_outputs_data().map_or(0, <[u8]>::len));
+                let ok = bucket
+                    .try_put_with::<core::convert::Infallible>(key, hint, |buf| {
+                        Ok(crate::utxoio::append_serialized_utxo_entry(entry, buf))
+                    })?
+                    .expect("infallible");
+                if !ok {
                     return Err(ChainDbError::Corrupt(
                         "serializing a spent utxo entry".into(),
                     ));
                 }
-                bucket.put(key, &val_buf)?;
             }
         }
     }
@@ -639,7 +644,7 @@ pub fn db_put_utxos<'a>(
 /// `None`, an empty row is an entry for a spent output — which should
 /// never exist — and both it and an undecodable row are corruption.
 /// A store read error is returned, not read as a missing row: the row
-/// is read with `Bucket::try_get`, as dcrd's backend `Get` keeps
+/// is read with `Bucket::try_with_get`, as dcrd's backend `Get` keeps
 /// `ErrNotFound` apart from a real error.
 pub fn db_fetch_utxo_entry(
     tx: &Transaction,
@@ -651,16 +656,54 @@ pub fn db_fetch_utxo_entry(
         .ok_or_else(|| ChainDbError::Corrupt("missing utxo set bucket".into()))?;
     let mut key_buf = [0u8; crate::utxoio::MAX_OUTPOINT_KEY_LEN];
     let key = crate::utxoio::outpoint_key_into(outpoint, &mut key_buf);
-    let Some(serialized) = bucket.try_get(key)? else {
+    let Some(res) = bucket.try_with_get(key, |serialized| -> Result<UtxoEntry, ChainDbError> {
+        if serialized.is_empty() {
+            return Err(ChainDbError::Corrupt(format!(
+                "database contains entry for spent tx output {}:{}",
+                outpoint.hash, outpoint.index
+            )));
+        }
+        Ok(deserialize_utxo_entry(serialized, outpoint.index)?)
+    })?
+    else {
         return Ok(None);
     };
-    if serialized.is_empty() {
-        return Err(ChainDbError::Corrupt(format!(
-            "database contains entry for spent tx output {}:{}",
-            outpoint.hash, outpoint.index
-        )));
+    Ok(Some(res?))
+}
+
+/// Fetch a batch of UTXO set rows by outpoint into a caller-reused vector
+/// without allocating intermediate byte `Vec`s per row.
+pub fn db_fetch_utxo_entries_into(
+    tx: &Transaction,
+    outpoints: &[OutPoint],
+    out: &mut Vec<Option<UtxoEntry>>,
+) -> Result<(), ChainDbError> {
+    let meta = tx.metadata();
+    let bucket = meta
+        .bucket(UTXO_SET_BUCKET_NAME)
+        .ok_or_else(|| ChainDbError::Corrupt("missing utxo set bucket".into()))?;
+    out.clear();
+    out.reserve(outpoints.len());
+    let mut key_buf = [0u8; crate::utxoio::MAX_OUTPOINT_KEY_LEN];
+    for outpoint in outpoints {
+        let key = crate::utxoio::outpoint_key_into(outpoint, &mut key_buf);
+        let Some(res) =
+            bucket.try_with_get(key, |serialized| -> Result<UtxoEntry, ChainDbError> {
+                if serialized.is_empty() {
+                    return Err(ChainDbError::Corrupt(format!(
+                        "database contains entry for spent tx output {}:{}",
+                        outpoint.hash, outpoint.index
+                    )));
+                }
+                Ok(deserialize_utxo_entry(serialized, outpoint.index)?)
+            })?
+        else {
+            out.push(None);
+            continue;
+        };
+        out.push(Some(res?));
     }
-    Ok(Some(deserialize_utxo_entry(&serialized, outpoint.index)?))
+    Ok(())
 }
 
 /// Fetch a batch of UTXO set rows by outpoint within one database
@@ -673,34 +716,16 @@ pub fn db_fetch_utxo_entries(
     tx: &Transaction,
     outpoints: &[OutPoint],
 ) -> Result<Vec<Option<UtxoEntry>>, ChainDbError> {
-    let meta = tx.metadata();
-    let bucket = meta
-        .bucket(UTXO_SET_BUCKET_NAME)
-        .ok_or_else(|| ChainDbError::Corrupt("missing utxo set bucket".into()))?;
     let mut entries = Vec::with_capacity(outpoints.len());
-    let mut key_buf = [0u8; crate::utxoio::MAX_OUTPOINT_KEY_LEN];
-    for outpoint in outpoints {
-        let key = crate::utxoio::outpoint_key_into(outpoint, &mut key_buf);
-        let Some(serialized) = bucket.try_get(key)? else {
-            entries.push(None);
-            continue;
-        };
-        if serialized.is_empty() {
-            return Err(ChainDbError::Corrupt(format!(
-                "database contains entry for spent tx output {}:{}",
-                outpoint.hash, outpoint.index
-            )));
-        }
-        entries.push(Some(deserialize_utxo_entry(&serialized, outpoint.index)?));
-    }
+    db_fetch_utxo_entries_into(tx, outpoints, &mut entries)?;
     Ok(entries)
 }
 
 /// Store the UTXO set state row.
 pub fn db_put_utxo_set_state(tx: &Transaction, state: &UtxoSetState) -> Result<(), ChainDbError> {
-    Ok(tx
-        .metadata()
-        .put_owned(UTXO_SET_STATE_KEY_NAME, serialize_utxo_set_state(state))?)
+    Ok(tx.metadata().put_with(UTXO_SET_STATE_KEY_NAME, 40, |buf| {
+        crate::utxoio::serialize_utxo_set_state_into(state, buf);
+    })?)
 }
 
 /// Fetch the UTXO set state row when present.
@@ -728,13 +753,16 @@ pub fn db_put_utxo_set_state(tx: &Transaction, state: &UtxoSetState) -> Result<(
 /// a 32-byte hash, 33 bytes minimum), so only corruption or an
 /// out-of-band writer produces one.
 ///
-/// Read with `Bucket::try_get` for the same reason as
+/// Read with `Bucket::try_with_get` for the same reason as
 /// [`db_fetch_utxo_entry`]: dcrd's `FetchState` reads through the
 /// backend `Get`, which propagates a read error.
 pub fn db_fetch_utxo_set_state(tx: &Transaction) -> Result<Option<UtxoSetState>, ChainDbError> {
-    match tx.metadata().try_get(UTXO_SET_STATE_KEY_NAME)? {
+    match tx
+        .metadata()
+        .try_with_get(UTXO_SET_STATE_KEY_NAME, deserialize_utxo_set_state)?
+    {
         None => Ok(None),
-        Some(v) => Ok(Some(deserialize_utxo_set_state(&v)?)),
+        Some(res) => Ok(Some(res?)),
     }
 }
 

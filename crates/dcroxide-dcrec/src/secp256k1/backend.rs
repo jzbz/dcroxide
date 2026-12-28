@@ -37,7 +37,7 @@ use k256::elliptic_curve::point::{AffineCoordinates, BatchNormalize, DecompressP
 use k256::elliptic_curve::subtle::Choice;
 use k256::{AffinePoint, FieldBytes, ProjectivePoint, Scalar};
 
-use super::{PublicKey, PublicPoint};
+use super::{PreparedPublicKey, PublicKey, PublicPoint};
 
 /// A public key's point on the vartime crate: on the curve, never
 /// infinity, both coordinates normalized.  dcrec's `PublicKey` holds it,
@@ -46,6 +46,17 @@ use super::{PublicKey, PublicPoint};
 /// public.  Only this module names the crate, so the key type lives here.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub(crate) struct KeyPoint(vartime::Affine);
+
+/// Precomputed window-5 odd-multiple tables for a validated [`PublicKey`]
+/// on the vartime crate.
+#[derive(Clone, Copy, Debug)]
+pub(crate) struct PreparedKeyPoint(vartime::PreparedPoint);
+
+/// Precompute odd-multiple tables for a validated public key.
+#[inline]
+pub(crate) fn prepare_key(q: &PublicKey) -> PreparedKeyPoint {
+    PreparedKeyPoint(q.point.0.prepare())
+}
 
 impl KeyPoint {
     /// (x, y), each big-endian and below P.
@@ -201,6 +212,50 @@ fn vartime_sum(
 /// verification share it.
 fn mul_g_add(u1: &vartime::Scalar, u2: &vartime::Scalar, q: &PublicKey) -> Option<vartime::Point> {
     vartime::ecmult_var(&q.point.0, u2, u1)
+}
+
+/// [`ecdsa_mul_g_add`] reusing precomputed [`PreparedPublicKey`] tables.
+pub(crate) fn ecdsa_mul_g_add_prepared(
+    hash: &[u8; 32],
+    r: &[u8; 32],
+    s: &[u8; 32],
+    q: &PreparedPublicKey,
+) -> Sum {
+    if !forced_fallback() {
+        let x = vartime_sum_prepared(hash, r, s, q).filter(|_| !forced_decline());
+        debug_assert!(
+            x.is_some(),
+            "the vartime crate declined prepared ECDSA verification's sum"
+        );
+        if let Some(x) = x {
+            let sum = Sum(SumInner::Vt(x));
+            #[cfg(debug_assertions)]
+            cross_check(&sum, &k256_sum(hash, r, s, q.as_key()));
+            return sum;
+        }
+    }
+    k256_sum(hash, r, s, q.as_key())
+}
+
+#[allow(
+    clippy::arithmetic_side_effects,
+    reason = "the vartime crate's Scalar operators are arithmetic mod N"
+)]
+fn vartime_sum_prepared(
+    hash: &[u8; 32],
+    r: &[u8; 32],
+    s: &[u8; 32],
+    q: &PreparedPublicKey,
+) -> Option<vartime::Point> {
+    let r = vartime::Scalar::from_be_bytes(r)?;
+    let s = vartime::Scalar::from_be_bytes(s)?;
+    let e = vartime::Scalar::reduce_be_bytes(hash);
+    let w = s.try_inverse_var()?;
+    let u1 = e * w;
+    let u2 = r * w;
+    #[cfg(test)]
+    let u2 = if skewed_sum() { u2 + vt_one() } else { u2 };
+    vartime::ecmult_prepared_var(&q.prepared.0, &u2, &u1)
 }
 
 /// Steps 2 to 5 on k256, the code G3 soaked and stage 2a's fallback: its
@@ -459,6 +514,60 @@ fn vartime_schnorr_verify_fast(
     }
 }
 
+/// Fast boolean verification for EC-Schnorr-DCRv0 reusing precomputed
+/// [`PreparedPublicKey`] tables.
+pub(crate) fn schnorr_verify_fast_prepared(
+    r: &[u8; 32],
+    s: &[u8; 32],
+    e: &[u8; 32],
+    q: &PreparedPublicKey,
+) -> bool {
+    if !forced_fallback() {
+        let v = vartime_schnorr_verify_fast_prepared(r, s, e, q).filter(|_| !forced_decline());
+        debug_assert!(
+            v.is_some(),
+            "the vartime crate declined prepared fast Schnorr verification"
+        );
+        if let Some(ok) = v {
+            #[cfg(debug_assertions)]
+            {
+                let k_ok = matches!(k256_schnorr(s, e, q.as_key()), Some((x, false)) if x == *r);
+                assert_eq!(ok, k_ok, "prepared fast Schnorr verdict differs from k256");
+            }
+            return ok;
+        }
+    }
+    matches!(k256_schnorr(s, e, q.as_key()), Some((x, false)) if x == *r)
+}
+
+#[allow(
+    clippy::arithmetic_side_effects,
+    reason = "the vartime crate's Scalar operators are arithmetic mod N"
+)]
+fn vartime_schnorr_verify_fast_prepared(
+    r: &[u8; 32],
+    s: &[u8; 32],
+    e: &[u8; 32],
+    q: &PreparedPublicKey,
+) -> Option<bool> {
+    let s = vartime::Scalar::from_be_bytes(s)?;
+    let e = vartime::Scalar::from_be_bytes(e)?;
+    #[cfg(test)]
+    let e = if skewed_sum() { e + vt_one() } else { e };
+    let pt = vartime::ecmult_prepared_var(&q.prepared.0, &e, &s)?;
+    if pt.is_infinity() {
+        return Some(false);
+    }
+    if !pt.x_equals_var(r) {
+        return Some(false);
+    }
+    match pt.affine_y_is_odd_var() {
+        Ok(Some(is_odd)) => Some(!is_odd),
+        Ok(None) => Some(false),
+        Err(vartime::Fallback) => None,
+    }
+}
+
 /// Deterministic batch verification for EC-Schnorr-DCRv0 in chunks of up to
 /// `MAX_BATCH_POINTS / 2` (16) signatures using [`vartime::ecmult_batch_var`].
 #[allow(
@@ -560,16 +669,16 @@ pub(crate) fn schnorr_verify_batch(
 }
 
 /// Batch ECDSA verification amortizing modular scalar inversions `s_i^-1 mod N`
-/// via Montgomery's trick (`Scalar::batch_inv_var`) across up to 16 signatures.
+/// via Montgomery's trick (`Scalar::batch_inv_var`) across up to 32 signatures.
 #[allow(
     clippy::arithmetic_side_effects,
-    reason = "chunk size m <= 16 and Scalar operators are mod N"
+    reason = "chunk size m <= 32 and Scalar operators are mod N"
 )]
 pub(crate) fn ecdsa_verify_batch_invs(
     items: &[(&super::ecdsa::Signature, &[u8; 32], &PublicKey)],
     out: &mut [bool],
 ) {
-    const MAX_BATCH: usize = 16;
+    const MAX_BATCH: usize = 32;
     assert_eq!(items.len(), out.len());
     if forced_fallback() || forced_decline() {
         for (slot, (sig, hash, pk)) in out.iter_mut().zip(items.iter()) {
@@ -639,6 +748,282 @@ pub(crate) fn ecdsa_verify_batch_invs(
                 let r_plus_n = super::add_group_order(rb);
                 out_chunk[i] = pt.x_equals_var(&r_plus_n);
             }
+        }
+        off += m;
+    }
+}
+
+/// Batch ECDSA verification over [`PreparedPublicKey`]s amortizing modular
+/// scalar inversions `s_i^-1 mod N` via Montgomery's trick across up to 32
+/// signatures while skipping per-verify odd-multiple table construction.
+#[allow(
+    clippy::arithmetic_side_effects,
+    reason = "chunk size m <= 32 and Scalar operators are mod N"
+)]
+pub(crate) fn ecdsa_verify_batch_prepared_invs(
+    items: &[(&super::ecdsa::Signature, &[u8; 32], &PreparedPublicKey)],
+    out: &mut [bool],
+) {
+    const MAX_BATCH: usize = 32;
+    assert_eq!(items.len(), out.len());
+    if forced_fallback() || forced_decline() {
+        for (slot, (sig, hash, pk)) in out.iter_mut().zip(items.iter()) {
+            *slot = sig.verify_prepared(hash, pk);
+        }
+        return;
+    }
+
+    let mut off = 0usize;
+    while off < items.len() {
+        let m = MAX_BATCH.min(items.len() - off);
+        let chunk = &items[off..off + m];
+        let out_chunk = &mut out[off..off + m];
+
+        let mut s_arr = [vartime::Scalar::ZERO; MAX_BATCH];
+        let mut r_arr = [vartime::Scalar::ZERO; MAX_BATCH];
+        let mut valid_inputs = [false; MAX_BATCH];
+        for (i, (sig, _, _)) in chunk.iter().enumerate() {
+            let rb = sig.r_bytes();
+            let sb = sig.s_bytes();
+            if *rb == [0u8; 32] || *sb == [0u8; 32] {
+                continue;
+            }
+            if let (Some(r_sc), Some(s_sc)) = (
+                vartime::Scalar::from_be_bytes(rb),
+                vartime::Scalar::from_be_bytes(sb),
+            ) {
+                r_arr[i] = r_sc;
+                s_arr[i] = s_sc;
+                valid_inputs[i] = true;
+            }
+        }
+
+        let mut w_arr = [vartime::Scalar::ZERO; MAX_BATCH];
+        if vartime::Scalar::batch_inv_var(&s_arr[..m], &mut w_arr[..m]).is_none() {
+            for (slot, (sig, hash, pk)) in out_chunk.iter_mut().zip(chunk.iter()) {
+                *slot = sig.verify_prepared(hash, pk);
+            }
+            off += m;
+            continue;
+        }
+
+        for i in 0..m {
+            let (sig, hash, pk) = chunk[i];
+            if !valid_inputs[i] {
+                out_chunk[i] = false;
+                continue;
+            }
+            let e = vartime::Scalar::reduce_be_bytes(hash);
+            let w = w_arr[i];
+            let u1 = e * w;
+            let u2 = r_arr[i] * w;
+            let Some(pt) = vartime::ecmult_prepared_var(&pk.prepared.0, &u2, &u1) else {
+                out_chunk[i] = sig.verify_prepared(hash, pk);
+                continue;
+            };
+            if pt.is_infinity() {
+                out_chunk[i] = false;
+                continue;
+            }
+            let rb = sig.r_bytes();
+            let ok = if pt.x_equals_var(rb) {
+                true
+            } else if *rb >= super::PRIME_MINUS_ORDER_BYTES {
+                false
+            } else {
+                let r_plus_n = super::add_group_order(rb);
+                pt.x_equals_var(&r_plus_n)
+            };
+            debug_assert_eq!(
+                ok,
+                sig.verify(hash, pk.as_key()),
+                "prepared ECDSA batch verdict disagreed with single verify"
+            );
+            out_chunk[i] = ok;
+        }
+        off += m;
+    }
+}
+
+/// Pre-inverted ECDSA verification context (`w = s^-1 mod N`) handed to
+/// callers of [`ecdsa_verify_batch_each`] so each item can borrow a
+/// [`PreparedPublicKey`] from a thread-local cache right when verified without
+/// copying 1 KiB tables or aliasing direct-mapped cache slots.
+pub(crate) struct PreInvertedEcdsa<'a> {
+    sig: &'a super::ecdsa::Signature,
+    hash: &'a [u8; 32],
+    r_sc: vartime::Scalar,
+    w_sc: vartime::Scalar,
+    valid_inputs: bool,
+    fallback: bool,
+}
+
+impl PreInvertedEcdsa<'_> {
+    #[allow(
+        clippy::arithmetic_side_effects,
+        reason = "the vartime crate's Scalar operators are arithmetic mod N"
+    )]
+    pub(crate) fn verify_prepared(&self, pub_key: &PreparedPublicKey) -> bool {
+        if self.fallback {
+            return self.sig.verify_prepared(self.hash, pub_key);
+        }
+        if !self.valid_inputs {
+            return false;
+        }
+        let e = vartime::Scalar::reduce_be_bytes(self.hash);
+        let u1 = e * self.w_sc;
+        let u2 = self.r_sc * self.w_sc;
+        let Some(pt) = vartime::ecmult_prepared_var(&pub_key.prepared.0, &u2, &u1) else {
+            return self.sig.verify_prepared(self.hash, pub_key);
+        };
+        let ok = if pt.is_infinity() {
+            false
+        } else {
+            let rb = self.sig.r_bytes();
+            if pt.x_equals_var(rb) {
+                true
+            } else if *rb >= super::PRIME_MINUS_ORDER_BYTES {
+                false
+            } else {
+                let r_plus_n = super::add_group_order(rb);
+                pt.x_equals_var(&r_plus_n)
+            }
+        };
+        debug_assert_eq!(
+            ok,
+            self.sig.verify(self.hash, pub_key.as_key()),
+            "pre-inverted prepared ECDSA verdict disagreed with single verify"
+        );
+        ok
+    }
+
+    #[allow(
+        clippy::arithmetic_side_effects,
+        reason = "the vartime crate's Scalar operators are arithmetic mod N"
+    )]
+    pub(crate) fn verify(&self, pub_key: &PublicKey) -> bool {
+        if self.fallback {
+            return self.sig.verify(self.hash, pub_key);
+        }
+        if !self.valid_inputs {
+            return false;
+        }
+        let e = vartime::Scalar::reduce_be_bytes(self.hash);
+        let u1 = e * self.w_sc;
+        let u2 = self.r_sc * self.w_sc;
+        let Some(pt) = mul_g_add(&u1, &u2, pub_key) else {
+            return self.sig.verify(self.hash, pub_key);
+        };
+        let ok = if pt.is_infinity() {
+            false
+        } else {
+            let rb = self.sig.r_bytes();
+            if pt.x_equals_var(rb) {
+                true
+            } else if *rb >= super::PRIME_MINUS_ORDER_BYTES {
+                false
+            } else {
+                let r_plus_n = super::add_group_order(rb);
+                pt.x_equals_var(&r_plus_n)
+            }
+        };
+        debug_assert_eq!(
+            ok,
+            self.sig.verify(self.hash, pub_key),
+            "pre-inverted ECDSA verdict disagreed with single verify"
+        );
+        ok
+    }
+}
+
+/// Batch ECDSA verification amortizing modular scalar inversions `s_i^-1 mod N`
+/// across up to 32 signatures while letting `check_one` resolve each item's
+/// key (e.g., borrowing from a thread-local prepared-key cache) at verify time.
+#[allow(
+    clippy::arithmetic_side_effects,
+    reason = "chunk size m <= 32 and Scalar operators are mod N"
+)]
+pub(crate) fn ecdsa_verify_batch_each(
+    items: &[(&super::ecdsa::Signature, &[u8; 32])],
+    out: &mut [bool],
+    mut check_one: impl FnMut(usize, PreInvertedEcdsa<'_>) -> bool,
+) {
+    const MAX_BATCH: usize = 32;
+    assert_eq!(items.len(), out.len());
+    if forced_fallback() || forced_decline() {
+        for (idx, (slot, &(sig, hash))) in out.iter_mut().zip(items.iter()).enumerate() {
+            *slot = check_one(
+                idx,
+                PreInvertedEcdsa {
+                    sig,
+                    hash,
+                    r_sc: vartime::Scalar::ZERO,
+                    w_sc: vartime::Scalar::ZERO,
+                    valid_inputs: false,
+                    fallback: true,
+                },
+            );
+        }
+        return;
+    }
+
+    let mut off = 0usize;
+    while off < items.len() {
+        let m = MAX_BATCH.min(items.len() - off);
+        let chunk = &items[off..off + m];
+        let out_chunk = &mut out[off..off + m];
+
+        let mut s_arr = [vartime::Scalar::ZERO; MAX_BATCH];
+        let mut r_arr = [vartime::Scalar::ZERO; MAX_BATCH];
+        let mut valid_inputs = [false; MAX_BATCH];
+        for (i, &(sig, _)) in chunk.iter().enumerate() {
+            let rb = sig.r_bytes();
+            let sb = sig.s_bytes();
+            if *rb == [0u8; 32] || *sb == [0u8; 32] {
+                continue;
+            }
+            if let (Some(r_sc), Some(s_sc)) = (
+                vartime::Scalar::from_be_bytes(rb),
+                vartime::Scalar::from_be_bytes(sb),
+            ) {
+                r_arr[i] = r_sc;
+                s_arr[i] = s_sc;
+                valid_inputs[i] = true;
+            }
+        }
+
+        let mut w_arr = [vartime::Scalar::ZERO; MAX_BATCH];
+        if vartime::Scalar::batch_inv_var(&s_arr[..m], &mut w_arr[..m]).is_none() {
+            for (i, (slot, &(sig, hash))) in out_chunk.iter_mut().zip(chunk.iter()).enumerate() {
+                *slot = check_one(
+                    off + i,
+                    PreInvertedEcdsa {
+                        sig,
+                        hash,
+                        r_sc: vartime::Scalar::ZERO,
+                        w_sc: vartime::Scalar::ZERO,
+                        valid_inputs: false,
+                        fallback: true,
+                    },
+                );
+            }
+            off += m;
+            continue;
+        }
+
+        for i in 0..m {
+            let (sig, hash) = chunk[i];
+            out_chunk[i] = check_one(
+                off + i,
+                PreInvertedEcdsa {
+                    sig,
+                    hash,
+                    r_sc: r_arr[i],
+                    w_sc: w_arr[i],
+                    valid_inputs: valid_inputs[i],
+                    fallback: false,
+                },
+            );
         }
         off += m;
     }

@@ -246,7 +246,7 @@ impl RebroadcastSink {
     /// dcrd's handler can take the two in, and the one in which the
     /// command does nothing.  A remove or a prune that follows an add
     /// on any thread reads a count the add has already raised.
-    fn tracks_nothing(&self) -> bool {
+    pub(crate) fn tracks_nothing(&self) -> bool {
         self.tracked.load(Ordering::SeqCst) == 0
     }
 }
