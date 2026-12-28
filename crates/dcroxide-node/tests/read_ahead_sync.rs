@@ -14,7 +14,7 @@
 //! reach the miner's tip, neither has its sync peer dropped, and the
 //! line the one that read ahead logs as it shuts down says how many
 //! blocks its reader thread read and hashed, and that no more than
-//! sixteen frames were ever queued.  The reader thread also hands each
+//! sixty-four frames were ever queued.  The reader thread also hands each
 //! block on with the payload it arrived in laid out as its block-file
 //! record, which the daemon writes as it stands: the block files of the
 //! two syncing daemons are the same byte for byte, and are the miner's.
@@ -32,10 +32,14 @@ use std::process::{Child, Command, Stdio};
 use std::sync::{Arc, Mutex};
 use std::time::{Duration, Instant};
 
+/// The read-ahead's bound, the most frames read and not yet taken
+/// (`READ_AHEAD_MAX_ITEMS`, private to the crate).
+const DEPTH: u64 = 64;
+
 /// The blocks the miner mines: enough for the reader thread to run with
 /// its queue full, and short of the height from which simnet blocks need
 /// votes (144).
-const NUM_BLOCKS: i64 = 64;
+const NUM_BLOCKS: i64 = 80;
 
 /// Kills a daemon however the test ends.
 struct KillOnDrop(Child);
@@ -333,7 +337,7 @@ fn a_daemon_syncs_a_chain_with_and_without_read_ahead() {
     );
     assert_eq!(number_before(line, " connections;"), 1, "{line}");
     let queued = number_before(line, " items queued;");
-    assert!((1..=16).contains(&queued), "{line}");
+    assert!((1..=DEPTH).contains(&queued), "{line}");
     // Every block the reader thread read went on with its payload laid
     // out as its block-file record, and the daemon's database wrote
     // every one of those records as it stood: it laid out none of them
